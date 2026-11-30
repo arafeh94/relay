@@ -43,6 +43,11 @@ fn main() {
         println!("fake/alpha-free\nfake/beta\nfake/gamma-free");
         return;
     }
+    if args.first().map(String::as_str) == Some("usage") {
+        out(json!({"sessions": 3, "prompts": 9, "tokens": {"input": 1500, "output": 200, "cache": {"read": 9000}}, "cost": 0.25,
+                   "models": [{"model": {"id": "m1", "providerID": "fake"}, "steps": 4, "cost": 0.2}]}));
+        return;
+    }
     if args.first().map(String::as_str) == Some("touch") {
         let _ = std::fs::write(args.get(1).cloned().unwrap_or_default(), args.get(2..).map(|a| a.join(" ")).unwrap_or_default());
         return;
@@ -69,7 +74,12 @@ fn main() {
         let first = lines.next().and_then(|l| l.ok()).unwrap_or_default();
         let v: Value = serde_json::from_str(&first).unwrap_or(Value::Null);
         stdin_lines = Some(());
-        text_of(&v)
+        let images = v.pointer("/message/content").and_then(|c| c.as_array()).map(|a| a.iter().filter(|b| b["type"] == "image").count()).unwrap_or(0);
+        if images > 0 {
+            format!("{} images:{images}", text_of(&v))
+        } else {
+            text_of(&v)
+        }
     } else if flag("--stdin") {
         let mut s = String::new();
         let _ = std::io::stdin().read_to_string(&mut s);

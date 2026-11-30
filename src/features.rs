@@ -1,41 +1,155 @@
-//! Attachments and structured output (filled in R3).
+//! Attachments (images and files by path) and structured output (JSON Schema).
 
 use crate::app::Target;
 use crate::perms::ModeChoice;
 use crate::provider::Provider;
-use crate::run::Outcome;
+use crate::run::{FailKind, Outcome};
 use crate::tools::{Attachment, RelayServer};
-use serde_json::Value;
+use base64::Engine;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+const MAX_INLINE: u64 = 256 * 1024;
+const MAX_IMAGE: u64 = 20 * 1024 * 1024;
+pub const SCHEMA_RETRIES: usize = 2;
+
 pub struct Prepared {
-    pub attachments: Vec<Attachment>,
+    pub images: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
     pub schema: Option<Value>,
+}
+
+fn media_type(p: &Path) -> Option<&'static str> {
+    match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
 }
 
 impl Prepared {
     pub fn new(attachments: Vec<Attachment>, schema: Option<Value>) -> Result<Prepared, String> {
-        if !attachments.is_empty() || schema.is_some() {
-            return Err("attachments and schema arrive in R3".into());
+        let mut images = vec![];
+        let mut files = vec![];
+        for a in attachments {
+            let p = PathBuf::from(&a.path);
+            let md = std::fs::metadata(&p).map_err(|e| format!("attachment {}: {e}", a.path))?;
+            if !md.is_file() {
+                return Err(format!("attachment {} is not a file", a.path));
+            }
+            if media_type(&p).is_some() {
+                if md.len() > MAX_IMAGE {
+                    return Err(format!("image {} is over 20 MB", a.path));
+                }
+                images.push(p);
+            } else {
+                files.push(p);
+            }
         }
-        Ok(Prepared { attachments, schema })
+        if let Some(s) = &schema {
+            jsonschema::validator_for(s).map_err(|e| format!("schema is not a valid JSON Schema: {e}"))?;
+        }
+        Ok(Prepared { images, files, schema })
     }
+
     pub fn none() -> Prepared {
-        Prepared { attachments: vec![], schema: None }
+        Prepared { images: vec![], files: vec![], schema: None }
     }
-    pub fn supports(&self, _p: &Provider) -> Result<(), String> {
+
+    fn image_mode(p: &Provider) -> Option<&str> {
+        if p.is_builtin_runner() {
+            return Some("ollama");
+        }
+        p.attach.as_ref().and_then(|a| a.images.as_deref())
+    }
+
+    /// Can this provider take these attachments? (Routes skip it if not.)
+    pub fn supports(&self, p: &Provider) -> Result<(), String> {
+        if !self.images.is_empty() {
+            match Self::image_mode(p) {
+                Some("stdin-jsonl") if p.prompt == crate::provider::PromptMode::StdinJsonl => {}
+                Some("args") | Some("ollama") => {}
+                _ => return Err(format!("images are not supported by {}", p.name)),
+            }
+        }
+        if !self.files.is_empty() {
+            if let Some(a) = &p.attach {
+                if a.files.as_deref() == Some("args") && a.file_args.is_empty() {
+                    return Err(format!("{}: [attach] files = \"args\" but no file_args", p.name));
+                }
+            }
+        }
         Ok(())
     }
-    /// Adjust prompt/args/vars for this provider; returns (prompt, extra stdin blocks).
+
+    pub fn structured_spec(&self, p: &Provider) -> Option<String> {
+        self.schema.as_ref()?;
+        p.schema.as_ref().and_then(|s| s.result.clone())
+    }
+
+    fn native_schema(&self, p: &Provider) -> bool {
+        self.schema.is_some() && (p.is_builtin_runner() || p.schema.as_ref().is_some_and(|s| !s.args.is_empty()))
+    }
+
+    /// Adjust prompt, args and vars for this provider. Returns (prompt, stdin blocks).
     pub fn apply(
         &self,
-        _p: &Provider,
+        p: &Provider,
         prompt: &str,
         _work: &Path,
-        _section: &mut Vec<String>,
-        _vars: &mut Vec<(String, String)>,
+        section: &mut Vec<String>,
+        vars: &mut Vec<(String, String)>,
     ) -> Result<(String, Vec<Value>), String> {
-        Ok((prompt.to_string(), vec![]))
+        let mut prompt = prompt.to_string();
+        let mut blocks = vec![];
+        let file_mode = p.attach.as_ref().and_then(|a| a.files.as_deref()).unwrap_or("inline");
+        for f in &self.files {
+            if file_mode == "args" {
+                let a = p.attach.as_ref().unwrap();
+                for x in &a.file_args {
+                    section.push(x.replace("{path}", &f.to_string_lossy()));
+                }
+                continue;
+            }
+            let md = std::fs::metadata(f).map_err(|e| e.to_string())?;
+            if md.len() > MAX_INLINE {
+                return Err(format!("{} is too big to inline ({} KB > 256 KB)", f.display(), md.len() / 1024));
+            }
+            let bytes = std::fs::read(f).map_err(|e| e.to_string())?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("{} is not a text file; only text files can be inlined", f.display()))?;
+            prompt.push_str(&format!("\n\n--- file: {} ---\n{}\n--- end of file ---", f.display(), text));
+        }
+        for img in &self.images {
+            match Self::image_mode(p) {
+                Some("args") => {
+                    let a = p.attach.as_ref().unwrap();
+                    let args = if a.image_args.is_empty() { vec!["{path}".to_string()] } else { a.image_args.clone() };
+                    for x in args {
+                        section.push(x.replace("{path}", &img.to_string_lossy()));
+                    }
+                }
+                _ => {
+                    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(img).map_err(|e| e.to_string())?);
+                    blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": media_type(img).unwrap_or("image/png"), "data": data}}));
+                }
+            }
+        }
+        if let Some(schema) = &self.schema {
+            let compact = schema.to_string();
+            vars.push(("schema_json".into(), compact.clone()));
+            if self.native_schema(p) {
+                if let Some(s) = &p.schema {
+                    section.extend(s.args.iter().cloned());
+                }
+            } else {
+                prompt.push_str(&format!(
+                    "\n\nReply with only one JSON value that matches this JSON Schema. No prose, no code fences.\nSchema: {compact}"
+                ));
+            }
+        }
+        Ok((prompt, blocks))
     }
 }
 
@@ -48,8 +162,57 @@ pub fn strip_fences(s: &str) -> String {
     t.to_string()
 }
 
+/// The JSON an outcome carries: native structured output, else the answer parsed.
+pub fn json_of(o: &Outcome) -> Result<Value, String> {
+    if let Some(v) = &o.structured {
+        return Ok(v.clone());
+    }
+    serde_json::from_str(&strip_fences(&o.answer)).map_err(|e| format!("the answer is not JSON ({e})"))
+}
+
+pub fn validate(schema: &Value, v: &Value) -> Result<(), String> {
+    let val = jsonschema::validator_for(schema).map_err(|e| e.to_string())?;
+    let errs: Vec<String> = val.iter_errors(v).map(|e| format!("{} at {}", e, e.instance_path())).take(5).collect();
+    if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
+}
+
 impl RelayServer {
+    /// One call; with a schema, validate and retry up to 2 times with the error.
     pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared) -> Outcome {
-        self.one_shot(t, choice, prompt.to_string(), cwd, None, prep).await
+        let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), None, prep).await;
+        let Some(schema) = &prep.schema else { return out };
+        let mut attempt = 0;
+        loop {
+            if !out.ok() {
+                return out;
+            }
+            let err = match json_of(&out).and_then(|v| validate(schema, &v).map(|_| v)) {
+                Ok(v) => {
+                    out.structured = Some(v.clone());
+                    out.answer = v.to_string();
+                    return out;
+                }
+                Err(e) => e,
+            };
+            if attempt >= SCHEMA_RETRIES {
+                let tokens = (out.tokens_in, out.tokens_out);
+                let mut f = Outcome::fail(FailKind::Error, format!("schema_invalid after {} retries: {err}", SCHEMA_RETRIES));
+                f.tokens_in = tokens.0;
+                f.tokens_out = tokens.1;
+                f.answer = out.answer;
+                f.any_output = true;
+                f.tool_seen = true; // don't fall back: the provider answered, just badly
+                return f;
+            }
+            attempt += 1;
+            let retry = format!(
+                "{prompt}\n\nYour previous answer was:\n{}\n\nIt did not match the schema: {err}\nReply again with only the corrected JSON.",
+                out.answer.chars().take(4000).collect::<String>()
+            );
+            let (tin, tout) = (out.tokens_in, out.tokens_out);
+            out = self.one_shot(t, choice, retry, cwd.clone(), None, prep).await;
+            out.tokens_in += tin;
+            out.tokens_out += tout;
+        }
     }
 }

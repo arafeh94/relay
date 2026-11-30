@@ -64,10 +64,6 @@ files  = "inline"
 args   = ["--json-schema", "{schema_json}"]
 result = "type=result:structured_output"
 
-[usage]
-run   = ["ori", "operations", "usage", "--json"]
-parse = "ori-usage"
-
 [auth]
 run        = ["ori", "auth"]
 ok         = "json:data.authenticated=true"

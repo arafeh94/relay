@@ -66,6 +66,9 @@ pub struct Outcome {
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
     pub failure: Option<Failure>,
+    /// Native structured output (the provider's `[schema] result` field).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured: Option<Value>,
     #[serde(skip)]
     pub stderr_tail: String,
 }
@@ -98,6 +101,8 @@ pub struct RunRequest {
     pub env: std::collections::BTreeMap<String, String>,
     pub work_dir: PathBuf,
     pub timeout: Duration,
+    /// Field spec for native structured output (from `[schema] result`).
+    pub structured_spec: Option<String>,
 }
 
 pub struct RunControl {
@@ -190,6 +195,8 @@ struct OutState {
     err_text: Vec<String>,
     tool_seen: bool,
     text_last: bool,
+    structured_spec: Option<FieldSpec>,
+    structured: Option<Value>,
 }
 
 impl OutState {
@@ -218,6 +225,8 @@ impl OutState {
             err_text: vec![],
             tool_seen: false,
             text_last: o.text_last,
+            structured_spec: None,
+            structured: None,
         }
     }
 
@@ -249,6 +258,11 @@ impl OutState {
         }
         if fieldpath::any_match(&self.tool, ev) {
             self.tool_seen = true;
+        }
+        if let Some(sp) = &self.structured_spec {
+            if let Some(v) = sp.extract(ev).into_iter().next() {
+                self.structured = Some(v.clone());
+            }
         }
         (pieces, fieldpath::any_match(&self.done, ev))
     }
@@ -408,6 +422,7 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
     });
 
     let mut st = OutState::new(&p);
+    st.structured_spec = req.structured_spec.as_deref().map(FieldSpec::parse);
     let format = p.output.format.clone();
     let mut raw_all = String::new(); // json / text formats
     let mut raw_tail = String::new();
@@ -513,6 +528,7 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
         exit_code: status.and_then(|s| s.code()),
         duration_ms: started.elapsed().as_millis() as u64,
         failure: None,
+        structured: st.structured.clone(),
         stderr_tail: tail(&stderr_text, 4000),
     };
     let exit_ok = status.map(|s| s.success()).unwrap_or(false);
@@ -575,6 +591,7 @@ mod tests {
             env: Default::default(),
             work_dir: PathBuf::from("."),
             timeout: Duration::from_secs(1),
+            structured_spec: None,
         };
         let mut v = base_vars(&p, None, &req.cwd);
         v.set("session", "s1").set("prompt", "hi");
