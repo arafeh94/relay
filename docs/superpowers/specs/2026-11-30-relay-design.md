@@ -162,13 +162,20 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
   WSL). Placeholders: `{session} {task} {pid}`.
 - **Remote models, local agents** (user's decision): there is no SSH
   transport for CLIs. Agents always run on this PC so their tools act here;
-  only the model may be remote. A provider can declare a `[tunnel]` that
-  Relay keeps alive while the provider is in use (restarts on drop, shown in
-  `providers`):
-  ```toml
-  [tunnel] run = ["ssh", "-N", "-L", "11434:127.0.0.1:11434", "<user@ollama-host>"]
-           check = "http://127.0.0.1:11434/api/version"
-  ```
+  only the model may be remote. Relay does **not** start or manage tunnels or
+  model servers: the user opens the SSH tunnel and runs Ollama themselves.
+- **Unreachable providers fail loudly** (user's decision). A provider may
+  declare `[check]` (`url = "http://127.0.0.1:11434/api/version"` or
+  `run = [...]`), run before every call with a short timeout; spawn failures
+  (binary missing) and connection refused count too.
+  - Direct call to that provider: immediate error
+    `provider_unreachable: <name>: <reason>` (e.g. "nothing listening on
+    127.0.0.1:11434 - is the tunnel open?"), no retries, no waiting.
+  - In a route: skipped, the reason listed in `skipped`; if every hop fails,
+    the error lists each provider's reason.
+  - `providers` shows it as unreachable with the last reason.
+  - Unreachable is not benched (it's checked fresh each call), unlike model
+    failures and limits.
 - Process tree is in a Windows Job Object so cancel kills everything.
 - `PWD` is forced to the real cwd (OpenCode trusts an inherited `PWD`).
 
@@ -309,7 +316,7 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 ## 9. Build phases (one PR each, branch `claude/<phase>`)
 
 1. **R1 Core**: service + HTTP MCP + stdio shim, keys, config loading,
-   provider files, spawning (npm-shim resolution, Job Objects, tunnels
+   provider files, spawning (npm-shim resolution, Job Objects, `[check]`
    transports), `providers`, `models`, `auth_status`, `ask`, routes, fallback,
    bench, limit detection, secrets, `provider_test`, starter providers,
    `install`.
@@ -326,7 +333,7 @@ Shipped in the repo (`skills/relay-provider/SKILL.md`) and installed for
 Claude Code by `relay install`. The calling agent, not Relay, does the work:
 ask the user for the full command (WSL, containers, env included), read the
 CLI's `--help`, draft the TOML (model flag, output parsing, resume, sessions,
-`path_map`, `relay_url`, `[cancel]`, `[tunnel]` as needed), show it, apply
+`path_map`, `relay_url`, `[cancel]`, `[check]` as needed), show it, apply
 the user's changes, `provider_save`, then `provider_test`. It reports success
 only when `provider_test` passes. Relay never calls a model to add a provider.
 
