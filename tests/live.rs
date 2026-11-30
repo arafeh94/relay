@@ -92,3 +92,55 @@ async fn live_claude_needs_input() {
     assert_eq!(std::fs::read_to_string(dir.join("probe.txt")).unwrap_or_default().trim(), "relay-ok-42");
     assert_eq!(r["changes"]["added"], json!(["probe.txt"]));
 }
+
+/// Real Claude + OpenCode: native schema, task, btw fork, transcript, sessions, steer.
+#[tokio::test]
+#[ignore]
+async fn live_r3() {
+    use serde_json::json;
+    let starter = |n: &str| relay::install::STARTERS.iter().find(|(f, _)| *f == format!("{n}.toml")).unwrap().1.to_string();
+    let h = common::H::start(&[("claude", starter("claude")), ("opencode", starter("opencode"))], "").await;
+    let dir = common::tmpdir("live-r3");
+    let schema = json!({"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"]});
+    let (ok, v) = h.call("ask", json!({"prompt": "What is the capital of France?", "provider": "claude", "model": "claude-haiku-5-5", "schema": schema})).await;
+    println!("schema ask: {v}");
+    assert!(ok && v["json"]["capital"] == "Paris", "{v}");
+
+    let (ok, v) = h.call("run_task", json!({"prompt": "Remember the codeword PELICAN-7. Reply with just: noted", "cwd": dir.to_string_lossy(), "provider": "claude", "model": "claude-haiku-5-5", "notify": false})).await;
+    assert!(ok, "{v}");
+    let id = v["task_id"].as_str().unwrap().to_string();
+    let (_, r) = h.call("task_result", json!({"task_id": id, "wait_s": 120})).await;
+    assert_eq!(r["state"], "done", "{r}");
+    let (ok, b) = h.call("btw", json!({"task_id": id, "question": "What codeword did I ask you to remember? Reply with just the codeword."})).await;
+    println!("btw: {b}");
+    assert!(ok && b["answer"].as_str().unwrap().contains("PELICAN-7"), "{b}");
+    let (ok, t) = h.call("transcript", json!({"task_id": id})).await;
+    println!("transcript: {}", t.as_str().unwrap_or("").chars().take(300).collect::<String>());
+    assert!(ok && t.as_str().unwrap().contains("PELICAN-7"));
+    let (ok, s) = h.call("sessions", json!({"provider": "claude", "cwd": dir.to_string_lossy(), "limit": 5})).await;
+    println!("claude sessions here: {s}");
+    assert!(ok && s.as_array().unwrap().iter().any(|x| x["id"] == r["session"]), "{s}");
+    let (ok, c) = h.call("continue_task", json!({"task_id": id, "prompt": "What was the codeword? Just the codeword."})).await;
+    assert!(ok, "{c}");
+    let (_, r2) = h.call("task_result", json!({"task_id": id, "wait_s": 120})).await;
+    println!("continue: {}", r2["answer"]);
+    assert!(r2["answer"].as_str().unwrap().contains("PELICAN-7"));
+
+    // steer mid-turn
+    let (ok, v) = h.call("run_task", json!({"prompt": "Count slowly from 1 to 5 using the Bash tool, one `sleep 2 && echo N` command per number. After that, reply with the list of numbers.", "cwd": dir.to_string_lossy(), "provider": "claude", "model": "claude-haiku-5-5", "mode": "allow", "notify": false})).await;
+    assert!(ok, "{v}");
+    let sid = v["task_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    let (ok, s) = h.call("steer", json!({"task_id": sid, "message": "Also end your final reply with the word FLAMINGO."})).await;
+    println!("steer: {s}");
+    assert!(ok);
+    let (_, r3) = h.call("task_result", json!({"task_id": sid, "wait_s": 180})).await;
+    println!("steered answer: {}", r3["answer"]);
+    if s["delivered"] == "now" {
+        assert!(r3["answer"].as_str().unwrap_or("").contains("FLAMINGO"), "{r3}");
+    }
+
+    let (ok, s) = h.call("sessions", json!({"provider": "opencode", "limit": 3})).await;
+    println!("opencode sessions: {s}");
+    assert!(ok, "{s}");
+}

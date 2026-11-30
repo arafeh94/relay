@@ -526,18 +526,32 @@ pub async fn run_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan:
         *l.pid.lock().unwrap() = None;
     }
 
+    let schema: Option<Value> = row.schema.as_deref().and_then(|s| serde_json::from_str(s).ok());
+    let mut retry_with: Option<String> = None;
     let (state, error) = match &res {
         Ok(r) => {
-            let st = match &r.outcome.failure {
+            let mut st = match &r.outcome.failure {
                 None => "done",
                 Some(f) if f.kind == FailKind::Cancelled => "cancelled",
                 Some(_) => "failed",
             };
-            let structured = if r.outcome.ok() && row.schema.is_some() {
-                serde_json::from_str::<Value>(&crate::features::strip_fences(&r.outcome.answer)).ok().map(|v| v.to_string())
-            } else {
-                None
-            };
+            let mut err = r.outcome.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message));
+            let mut structured = None;
+            if let (Some(schema), "done") = (&schema, st) {
+                match crate::features::json_of(&r.outcome).and_then(|v| crate::features::validate(schema, &v).map(|_| v)) {
+                    Ok(v) => structured = Some(v.to_string()),
+                    Err(e) => {
+                        let retries = app.db.turns(&task).unwrap_or_default().iter().rev().take_while(|t| t.kind == "schema_retry").count();
+                        if retries < crate::features::SCHEMA_RETRIES && r.outcome.session.is_some() {
+                            retry_with = Some(format!("Your answer did not match the required JSON Schema: {e}
+Reply again with only the corrected JSON value."));
+                        } else {
+                            st = "failed";
+                            err = Some(format!("schema_invalid after {} retries: {e}", crate::features::SCHEMA_RETRIES));
+                        }
+                    }
+                }
+            }
             let _ = app.db.turn_finish(&task, n, st, &r.outcome, &r.provider, r.model.as_deref(), &r.skipped, structured.as_deref());
             let _ = app.db.task_set(&task, "provider", Some(&r.provider));
             let _ = app.db.task_set(&task, "model", r.model.as_deref());
@@ -545,7 +559,7 @@ pub async fn run_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan:
             if let Some(s) = &r.outcome.session {
                 let _ = app.db.task_set(&task, "session", Some(s));
             }
-            (st, r.outcome.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message)))
+            (st, err)
         }
         Err(e) => {
             let o = Outcome::fail(FailKind::Error, e.clone());
@@ -556,12 +570,21 @@ pub async fn run_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan:
         }
     };
     let _ = app.db.task_set(&task, "error", error.as_deref());
-    if state == "done" {
-        crate::sessions::maybe_auto_compact(&app, &task).await;
+    // Follow-up turns that finish the task themselves.
+    if let Some(msg) = retry_with {
+        if let Ok(Some(mut r)) = app.db.task_get(&task) {
+            r.state = "done".into();
+            if crate::task_tools::start_turn(&app, &r, msg, "schema_retry").is_ok() {
+                return;
+            }
+        }
+    }
+    if state == "done" && crate::sessions::maybe_auto_compact(&app, &task).await {
+        return;
     }
     app.set_state(&task, state);
-    let turn = app.db.turns(&task).ok().and_then(|t| t.into_iter().find(|x| x.n == n));
-    notice(&app, &task, state, turn.as_ref().and_then(|t| t.answer.clone()), error);
+    let answer = app.db.turns(&task).ok().and_then(|t| t.into_iter().rev().find(|x| x.kind != "compact" && x.answer.is_some())).and_then(|t| t.answer);
+    notice(&app, &task, state, answer, error);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,6 +694,7 @@ async fn run_one(
         env: Default::default(),
         work_dir: work,
         timeout: Duration::from_secs(p.timeout_s),
+        structured_spec: prep.structured_spec(&p),
     };
     let out = run::run(req, ctl).await;
     let pid = *live.pid.lock().unwrap();
