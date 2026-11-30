@@ -74,6 +74,14 @@ pub fn install_bins(paths: &Paths) -> Result<PathBuf> {
     let bin = paths.root.join("bin");
     std::fs::create_dir_all(&bin)?;
     let target = bin.join("relay.exe");
+    // Copies renamed away by an earlier update: delete the ones no longer running.
+    if let Ok(rd) = std::fs::read_dir(&bin) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().contains(".exe.old-") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     let same = std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&target).ok();
     if !same {
         for name in ["relay.exe", "relayw.exe"] {
