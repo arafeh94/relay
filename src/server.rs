@@ -1,0 +1,142 @@
+//! HTTP service: MCP (streamable HTTP) on /mcp, /health, bearer-key auth.
+
+use crate::app::App;
+use anyhow::{Context, Result};
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+/// Who is calling, from the bearer key.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub name: String,
+    pub kind: String, // client | task
+    pub task_id: Option<String>,
+}
+
+fn bearer(req: &Request) -> Option<String> {
+    let h = req.headers().get("authorization")?.to_str().ok()?;
+    let k = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer "))?;
+    Some(k.trim().to_string())
+}
+
+/// Hosts that are only for task callbacks (relay_url addresses).
+#[derive(Clone, Default)]
+pub struct CallbackHosts(pub Arc<Vec<String>>);
+
+async fn auth(State((app, cb)): State<(Arc<App>, CallbackHosts)>, mut req: Request, next: Next) -> Response {
+    let Some(key) = bearer(&req) else {
+        return (StatusCode::UNAUTHORIZED, "missing bearer key (relay key add <name>)").into_response();
+    };
+    let row = match app.db.lookup_key(&key) {
+        Ok(Some(r)) => r,
+        _ => return (StatusCode::UNAUTHORIZED, "unknown or revoked key").into_response(),
+    };
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host_only = host.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or(host.clone());
+    if cb.0.iter().any(|h| *h == host_only || *h == host) && row.kind != "task" {
+        return (StatusCode::FORBIDDEN, "only per-task keys are accepted on a relay_url address").into_response();
+    }
+    req.extensions_mut().insert(Caller { name: row.name, kind: row.kind, task_id: row.task_id });
+    next.run(req).await
+}
+
+pub fn router(app: Arc<App>, extra_hosts: Vec<String>) -> Router {
+    let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+    hosts.extend(extra_hosts.iter().cloned());
+    let cfg = StreamableHttpServerConfig::default()
+        .with_allowed_hosts(hosts)
+        .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
+        .with_cancellation_token(app.shutdown.child_token());
+    let app2 = app.clone();
+    let service: StreamableHttpService<crate::tools::RelayServer, LocalSessionManager> =
+        StreamableHttpService::new(move || Ok(crate::tools::RelayServer::new(app2.clone())), Default::default(), cfg);
+    let cb = CallbackHosts(Arc::new(extra_hosts));
+    let protected = Router::new()
+        .nest_service("/mcp", service)
+        .merge(crate::events::routes(app.clone()))
+        .layer(middleware::from_fn_with_state((app.clone(), cb), auth));
+    Router::new()
+        .route("/health", get(|| async { axum::Json(serde_json::json!({"name": "relay", "version": env!("CARGO_PKG_VERSION")})) }))
+        .merge(protected)
+}
+
+/// Hosts from providers' `relay_url` (non-loopback) that Relay also listens on.
+pub fn relay_url_addrs(app: &App, port: u16) -> Vec<(String, SocketAddr)> {
+    let cfg = app.config();
+    let mut out = Vec::new();
+    for p in cfg.providers.values() {
+        let Some(u) = &p.relay_url else { continue };
+        let rest = u.trim_start_matches("http://").trim_start_matches("https://");
+        let hostport = rest.split('/').next().unwrap_or("");
+        let (host, port_s) = match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.trim_matches(['[', ']']).to_string(), p.parse().unwrap_or(port)),
+            None => (hostport.to_string(), port),
+        };
+        if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "") {
+            continue;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let addr = SocketAddr::new(ip, port_s);
+            if !out.iter().any(|(_, a)| *a == addr) {
+                out.push((host, addr));
+            }
+        }
+    }
+    out
+}
+
+/// Bind and serve. Returns the loopback address once listening.
+pub async fn start(app: Arc<App>, port: u16) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("can't listen on 127.0.0.1:{port} (is Relay already running?)"))?;
+    let addr = listener.local_addr()?;
+    *app.port.lock().unwrap() = addr.port();
+    let extras = relay_url_addrs(&app, addr.port());
+    let hosts: Vec<String> = extras.iter().map(|(h, _)| h.clone()).collect();
+    let router = router(app.clone(), hosts);
+    let shutdown = app.shutdown.clone();
+    for (host, a) in extras {
+        let router = router.clone();
+        let shutdown = shutdown.clone();
+        // The interface may not exist yet (e.g. WSL not started): keep retrying.
+        tokio::spawn(async move {
+            loop {
+                match tokio::net::TcpListener::bind(a).await {
+                    Ok(l) => {
+                        tracing::info!("also listening on {a} (relay_url {host})");
+                        let _ = axum::serve(l, router.clone()).with_graceful_shutdown(shutdown.clone().cancelled_owned()).await;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!("can't bind {a} yet: {e}");
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                            _ = shutdown.cancelled() => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).with_graceful_shutdown(shutdown.cancelled_owned()).await;
+    });
+    Ok((addr, handle))
+}

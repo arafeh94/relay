@@ -1,0 +1,90 @@
+# Claude Code (headless). Prompt and steering go in as stream-json on stdin.
+name    = "claude"
+description = "Claude Code with your Claude sign-in"
+run     = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+           "--verbose", "--include-partial-messages"]
+prompt  = "stdin-jsonl"
+timeout_s   = 1800
+concurrency = 4
+version = ["claude", "--version"]
+
+[model]
+args    = ["--model", "{model}"]
+default = "claude-sonnet-5-5"
+
+[models]
+static = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+
+[output]
+format     = "jsonl"
+done       = "type=result"
+text       = "type=result:result"
+stream     = "event.delta.text"
+session    = "session_id"
+model      = "type=system:model"
+tokens_in  = ["type=result:usage.input_tokens", "type=result:usage.cache_read_input_tokens",
+              "type=result:usage.cache_creation_input_tokens"]
+tokens_out = "type=result:usage.output_tokens"
+context    = ["type=assistant:message.usage.input_tokens", "type=assistant:message.usage.cache_read_input_tokens",
+              "type=assistant:message.usage.cache_creation_input_tokens"]
+error      = "is_error"
+error_text = "type=result:result"
+tool       = "message.content[].type=tool_use"
+
+[permissions]
+max      = "auto"
+readonly = ["--tools", "Read,Grep,Glob"]
+ask      = ["--permission-mode", "default"]
+auto     = ["--permission-mode", "auto"]
+allow    = ["--permission-mode", "bypassPermissions"]
+
+[needs_input]
+mode = "permission-prompt-tool"
+args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
+
+[resume]
+args = ["--resume", "{session}"]
+
+[continue]
+args = ["--continue"]
+
+[btw]
+args = ["--resume", "{session}", "--fork-session"]
+
+[steer]
+mode = "stdin-jsonl"
+
+[slash]
+mode = "prompt"
+
+[attach]
+images = "stdin-jsonl"
+files  = "inline"
+
+[schema]
+args   = ["--json-schema", "{schema_json}"]
+result = "type=result:structured_output"
+
+[auth]
+run        = ["claude", "auth", "status"]
+ok         = "json:loggedIn=true"
+login_hint = "claude auth login"
+
+[limits]
+patterns = ["usage limit", "limit reached", "rate.?limit", "out of extra usage", "\\b429\\b", "overloaded"]
+reset    = "resets? (?:at|in) ([^.\\n\"]+)"
+
+[sessions]
+source = "files"
+parser = "claude-jsonl"
+
+[transcript]
+source = "files"
+parser = "claude-jsonl"
+
+[extras]
+run = ["claude", "mcp", "list"]
+
+[context]
+window  = 200000
+compact = "/compact"

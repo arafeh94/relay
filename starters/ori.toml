@@ -1,0 +1,90 @@
+# Ori: Claude Code harness on OpenRouter. Same stream-json output as claude.
+name    = "ori"
+description = "Claude Code on OpenRouter models via Ori (free models first)"
+run     = ["ori", "claude", "--model", "{model}", "--", "-p", "--input-format", "stream-json",
+           "--output-format", "stream-json", "--verbose", "--include-partial-messages", "{args}"]
+prompt  = "stdin-jsonl"
+timeout_s   = 1800
+concurrency = 2
+version = ["ori", "--version"]
+
+[model]
+default = "nvidia/nemotron-3.5-super-vl:free"
+
+[models]
+url   = "https://openrouter.ai/api/v1/models"
+parse = "json:data[].id"
+where = "supported_parameters[]=tools"
+free  = ":free$"
+refresh_h = 6
+
+[output]
+format     = "jsonl"
+done       = "type=result"
+text       = "type=result:result"
+stream     = "event.delta.text"
+session    = "session_id"
+tokens_in  = ["type=result:usage.input_tokens", "type=result:usage.cache_read_input_tokens",
+              "type=result:usage.cache_creation_input_tokens"]
+tokens_out = "type=result:usage.output_tokens"
+context    = ["type=assistant:message.usage.input_tokens", "type=assistant:message.usage.cache_read_input_tokens",
+              "type=assistant:message.usage.cache_creation_input_tokens"]
+error      = "is_error"
+error_text = "type=result:result"
+tool       = "message.content[].type=tool_use"
+
+[permissions]
+max      = "auto"
+readonly = ["--tools", "Read,Grep,Glob"]
+ask      = ["--permission-mode", "default"]
+auto     = ["--permission-mode", "auto"]
+allow    = ["--permission-mode", "bypassPermissions"]
+
+[needs_input]
+mode = "permission-prompt-tool"
+args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
+
+[resume]
+args = ["--resume", "{session}"]
+
+[btw]
+args = ["--resume", "{session}", "--fork-session"]
+
+[steer]
+mode = "stdin-jsonl"
+
+[slash]
+mode = "prompt"
+
+[attach]
+images = "stdin-jsonl"
+files  = "inline"
+
+[schema]
+args   = ["--json-schema", "{schema_json}"]
+result = "type=result:structured_output"
+
+[usage]
+run   = ["ori", "operations", "usage", "--json"]
+parse = "ori-usage"
+
+[auth]
+run        = ["ori", "auth"]
+ok         = "json:data.authenticated=true"
+login_hint = "ori login"
+
+[limits]
+patterns = ["rate.?limit", "\\b429\\b", "\\b402\\b", "free-models-per", "insufficient credits", "quota"]
+reset    = "(?:resets?|try again) (?:at|in|after) ([^.\\n\"]+)"
+
+[sessions]
+source = "files"
+parser = "claude-jsonl"
+
+[transcript]
+source = "files"
+parser = "claude-jsonl"
+
+[context]
+window  = 128000
+compact = "/compact"

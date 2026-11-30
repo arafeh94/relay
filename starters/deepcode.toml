@@ -1,0 +1,34 @@
+# DeepCode: plain text output; model and key come from ~/.deepcode/settings.json.
+name    = "deepcode"
+description = "DeepCode CLI (DeepSeek)"
+run     = ["deepcode", "-x", "-p", "{prompt}", "{args}"]
+prompt  = "arg"
+timeout_s   = 1800
+concurrency = 2
+version = ["deepcode", "--version"]
+
+[model]
+default = "deepseek-flash"
+
+[output]
+format = "text"
+
+# No permission flags: it runs with full access (user's decision: auto = allow).
+[permissions]
+max   = "allow"
+auto  = []
+allow = []
+
+[continue]
+args = ["-l"]
+
+[limits]
+patterns = ["rate.?limit", "\\b429\\b", "\\b402\\b", "insufficient balance", "quota"]
+
+[sessions]
+source = "files"
+parser = "deepcode-jsonl"
+
+[transcript]
+source = "files"
+parser = "deepcode-jsonl"

@@ -1,0 +1,9 @@
+# Named fallback chains: provider[:model-glob]. Globs expand against discovered models.
+[route.quick]
+chain = ["opencode:opencode/*-free", "ori:*:free", "claude:claude-haiku-5-5"]
+
+[route.code]
+chain = ["claude:claude-opus-5-5", "claude:claude-sonnet-5-5", "deepcode"]
+
+[route.cheap]
+chain = ["opencode", "deepcode"]

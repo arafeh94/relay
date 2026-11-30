@@ -1,0 +1,56 @@
+# Template: Claude Code agent on this PC, model served by Ollama's Anthropic API.
+name    = "claude-ollama"
+description = "Claude Code agent with an Ollama model"
+run     = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+           "--verbose", "--include-partial-messages"]
+prompt  = "stdin-jsonl"
+# endpoint = "http://127.0.0.1:11434"
+timeout_s   = 3600
+concurrency = 1
+
+[env]
+ANTHROPIC_BASE_URL = "{endpoint}"
+ANTHROPIC_AUTH_TOKEN = "ollama"
+ANTHROPIC_API_KEY = ""
+CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+
+[model]
+args = ["--model", "{model}"]
+
+[models]
+url     = "{endpoint}/api/tags"
+parse   = "json:models[].name"
+exclude = "embed"
+
+[check]
+url = "{endpoint}/api/version"
+timeout_s = 3
+
+[output]
+format     = "jsonl"
+done       = "type=result"
+text       = "type=result:result"
+stream     = "event.delta.text"
+session    = "session_id"
+tokens_in  = ["type=result:usage.input_tokens", "type=result:usage.cache_read_input_tokens"]
+tokens_out = "type=result:usage.output_tokens"
+context    = ["type=assistant:message.usage.input_tokens", "type=assistant:message.usage.cache_read_input_tokens"]
+error      = "is_error"
+error_text = "type=result:result"
+tool       = "message.content[].type=tool_use"
+
+[permissions]
+max      = "auto"
+readonly = ["--tools", "Read,Grep,Glob"]
+ask      = ["--permission-mode", "default"]
+auto     = ["--permission-mode", "acceptEdits"]
+allow    = ["--permission-mode", "bypassPermissions"]
+
+[resume]
+args = ["--resume", "{session}"]
+
+[steer]
+mode = "stdin-jsonl"
+
+[context]
+window = 32768
