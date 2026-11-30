@@ -339,3 +339,34 @@ args = [\"--continue-last\"]
     let (ok, v) = h.call("continue_task", json!({"task_id": id, "prompt": "x"})).await;
     assert!(!ok && v.as_str().unwrap().contains("no session id"), "{v}");
 }
+
+#[tokio::test]
+async fn session_saved_mid_turn_and_safe_restart() {
+    let h = harness().await;
+    let id = start(&h, json!({"prompt": "HOLD:20", "cwd": cwd(), "provider": "fj"})).await;
+    // The session id is stored while the turn is still running.
+    let mut st = json!({});
+    for _ in 0..100 {
+        st = h.call("task_status", json!({"task_id": id})).await.1;
+        if st["session"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(st["state"], "running", "{st}");
+    assert!(st["session"].as_str().unwrap().starts_with("sess-"), "{st}");
+
+    // A restart is refused while it runs...
+    let c = reqwest::Client::new();
+    let r = c.post(format!("{}/admin/restart", h.base)).bearer_auth(&h.key).send().await.unwrap();
+    assert_eq!(r.status(), 409);
+    let v: Value = r.json().await.unwrap();
+    assert!(v["active_tasks"][0].as_str().unwrap().starts_with(&id), "{v}");
+    assert!(!h.app.shutdown.is_cancelled());
+    // ...and goes ahead with force.
+    let r = c.post(format!("{}/admin/restart?force=1", h.base)).bearer_auth(&h.key).send().await.unwrap();
+    assert!(r.status().is_success());
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(h.app.shutdown.is_cancelled());
+    assert!(h.app.restart_requested.load(std::sync::atomic::Ordering::SeqCst));
+}

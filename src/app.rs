@@ -91,6 +91,8 @@ pub struct App {
     pub shutdown: CancellationToken,
     pub port: Mutex<u16>,
     pub ext: crate::tasks::TaskState,
+    /// Set by POST /admin/restart: `relay serve` exits with code 75 so relayw restarts it.
+    pub restart_requested: std::sync::atomic::AtomicBool,
 }
 
 pub fn bench_duration(strikes: i64) -> CDuration {
@@ -112,6 +114,7 @@ impl App {
             shutdown: CancellationToken::new(),
             port: Mutex::new(0),
             ext: crate::tasks::TaskState::default(),
+            restart_requested: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 

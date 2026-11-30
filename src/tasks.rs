@@ -691,6 +691,12 @@ async fn run_one(
             *live2.pid.lock().unwrap() = Some(pid);
         })),
         extend: Some(live.extend.subscribe()),
+        on_session: Some({
+            let (app, task) = (app.clone(), task.clone());
+            Arc::new(move |s: &str| {
+                let _ = app.db.task_set(&task, "session", Some(s));
+            })
+        }),
     };
     let req = RunRequest {
         provider: p.clone(),

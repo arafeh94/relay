@@ -39,6 +39,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SecretCmd,
     },
+    /// Restart the service. Refuses while tasks are running unless --wait or --force
+    Restart {
+        /// Wait until no task is active, then restart
+        #[arg(long)]
+        wait: bool,
+        /// Restart now even though tasks are running (they are killed)
+        #[arg(long)]
+        force: bool,
+    },
     /// Check a provider step by step (same as the provider_test tool)
     Test { provider: String },
     /// Print the JSON snippet to add Relay to an MCP client (creates a key)
@@ -110,8 +119,62 @@ async fn main() -> Result<()> {
                 a2.shutdown.cancel();
             });
             handle.await?;
+            if app.restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::info!("restart requested");
+                std::process::exit(75);
+            }
         }
         Cmd::Stdio => relay::shim::run(paths).await?,
+        Cmd::Restart { wait, force } => {
+            let port = relay::shim::port(&paths);
+            let base = format!("http://127.0.0.1:{port}");
+            let key = std::fs::read_to_string(paths.stdio_key()).context("no stdio key (run: relay install)")?;
+            let client = reqwest::Client::new();
+            if !relay::shim::healthy(&base).await {
+                println!("Relay isn't running; starting it");
+            } else {
+                loop {
+                    let r = client
+                        .post(format!("{base}/admin/restart{}", if force { "?force=1" } else { "" }))
+                        .bearer_auth(key.trim())
+                        .send()
+                        .await?;
+                    let status = r.status();
+                    let v: serde_json::Value = r.json().await.unwrap_or_default();
+                    if status.is_success() {
+                        let killed = v["killed_tasks"].as_array().map(|a| a.len()).unwrap_or(0);
+                        println!("restarting{}", if killed > 0 { format!(" (killed {killed} running task(s))") } else { String::new() });
+                        break;
+                    }
+                    if status.as_u16() == 409 && wait {
+                        println!("waiting for {} active task(s)...", v["active_tasks"].as_array().map(|a| a.len()).unwrap_or(0));
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        continue;
+                    }
+                    if status.as_u16() == 409 {
+                        println!("not restarting: tasks are running:");
+                        for t in v["active_tasks"].as_array().into_iter().flatten() {
+                            println!("  {}", t.as_str().unwrap_or(""));
+                        }
+                        println!("use --wait to restart when they finish, or --force to kill them");
+                        std::process::exit(1);
+                    }
+                    anyhow::bail!("restart failed: HTTP {status}: {v}");
+                }
+                for _ in 0..50 {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    if !relay::shim::healthy(&base).await {
+                        break;
+                    }
+                }
+            }
+            // relayw normally brings it back; start it ourselves if nothing does.
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let exe = paths.root.join("bin").join("relay.exe");
+            let exe = if exe.exists() { exe } else { std::env::current_exe()? };
+            relay::shim::ensure_service_with(&base, &exe).await?;
+            println!("running on {base}/mcp");
+        }
         Cmd::Install { no_autostart, no_claude } => {
             for line in relay::install::init_data(&paths)? {
                 println!("{line}");
