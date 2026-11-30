@@ -52,8 +52,37 @@ fn tokio_stream_from<T>(mut rx: tokio::sync::mpsc::Receiver<T>) -> impl Stream<I
     futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
 }
 
+async fn restart(
+    State(app): State<Arc<App>>,
+    axum::Extension(caller): axum::Extension<crate::server::Caller>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if caller.kind != "client" {
+        return (axum::http::StatusCode::FORBIDDEN, "only client keys can restart Relay").into_response();
+    }
+    let active: Vec<String> = crate::tasks::ACTIVE
+        .iter()
+        .flat_map(|s| app.db.task_list(Some(s), 1000).unwrap_or_default())
+        .map(|t| format!("{} ({}, {})", t.id, t.state, t.provider.unwrap_or_default()))
+        .collect();
+    if !active.is_empty() && q.get("force").map(String::as_str) != Some("1") {
+        return (axum::http::StatusCode::CONFLICT, axum::Json(serde_json::json!({"restarted": false, "active_tasks": active}))).into_response();
+    }
+    app.restart_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+    let a = app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        a.shutdown.cancel();
+    });
+    axum::Json(serde_json::json!({"restarted": true, "killed_tasks": active})).into_response()
+}
+
 pub fn routes(app: Arc<App>) -> Router {
-    Router::new().route("/events", get(events)).with_state(app)
+    Router::new()
+        .route("/events", get(events))
+        .route("/admin/restart", axum::routing::post(restart))
+        .with_state(app)
 }
 
 fn xml_escape(s: &str) -> String {

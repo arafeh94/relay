@@ -169,6 +169,10 @@ fn main() {
     // jsonl: Claude-like stream-json
     out(json!({"type": "system", "subtype": "init", "session_id": session, "model": model}));
     out(json!({"type": "stream_event", "session_id": session, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "thinking about it. "}}}));
+    if let Some(i) = own.find("HOLD:") {
+        let n: u64 = own[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1);
+        std::thread::sleep(Duration::from_secs(n));
+    }
     if tool {
         out(json!({"type": "assistant", "session_id": session, "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));
     }

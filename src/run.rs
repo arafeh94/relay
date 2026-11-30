@@ -113,11 +113,14 @@ pub struct RunControl {
     pub on_pid: Option<Box<dyn FnOnce(u32) + Send>>,
     /// Extra time added to the timeout (time spent waiting in needs_input).
     pub extend: Option<tokio::sync::watch::Receiver<Duration>>,
+    /// Called as soon as the session id is first seen (and when it changes),
+    /// so it survives a restart of Relay in the middle of a turn.
+    pub on_session: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl Default for RunControl {
     fn default() -> Self {
-        RunControl { cancel: CancellationToken::new(), steer: None, log: None, on_pid: None, extend: None }
+        RunControl { cancel: CancellationToken::new(), steer: None, log: None, on_pid: None, extend: None, on_session: None }
     }
 }
 
@@ -453,7 +456,13 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
                         match serde_json::from_str::<Value>(t) {
                             Ok(ev) => {
                                 emit("event", t);
+                                let before = st.session_id.clone();
                                 let (pieces, done) = st.on_event(&ev);
+                                if st.session_id != before {
+                                    if let (Some(cb), Some(s)) = (&ctl.on_session, &st.session_id) {
+                                        cb(s);
+                                    }
+                                }
                                 for piece in pieces { emit("text", &piece); }
                                 if done {
                                     if let Some(tx) = close_tx.take() { let _ = tx.send(()); }
