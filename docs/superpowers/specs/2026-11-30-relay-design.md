@@ -5,8 +5,8 @@ Status: design, awaiting approval (2026-11-30)
 ## 1. Intent
 
 One always-on local service that lets any MCP client (Claude Code, IDE plugins,
-Mochi, Lumen, scripts) use any LLM agent CLI on the PC (or on another machine
-with models on a remote Ollama server) through one interface: ask questions, run agent tasks that
+Mochi, Lumen, scripts) use any LLM agent CLI on this PC (with cloud models, or models on any
+Ollama-style server, local or remote) through one interface: ask questions, run agent tasks that
 read and modify files, resume, steer, hand off between providers, and see usage.
 
 Why: model lists and provider logic are hardcoded today (Mochi's `brain.json`,
@@ -15,7 +15,10 @@ the same problem. Relay solves it once.
 
 ### Goals
 - Providers are **config, not code**: any CLI that runs headless can be added
-  with one TOML file. No provider is supported natively.
+  with one TOML file. No provider is supported natively. The only built-in
+  code is generic: the `ollama-api` HTTP runner (for servers with no CLI on
+  this PC; any Ollama-compatible endpoint) and a few named output parsers for
+  formats TOML can't map. Both are referenced from config, never hardwired.
 - Everything a CLI only exposes in a terminal (usage, resume, btw, sessions,
   auth status, slash commands) is reachable through MCP tools.
 - Agent tasks can query and modify the PC, permission-controlled, with an
@@ -46,7 +49,8 @@ the same problem. Relay solves it once.
 - Library: `rmcp` (official Rust MCP SDK), `tokio`, `axum`, `rusqlite`, `toml`,
   `serde`, `windows` (Credential Manager, toasts).
 - Auth: every client has a bearer key (`relay key add <name>`); Host header
-  checked; listens on loopback only. The stdio shim reads its key from the
+  checked; listens on loopback, plus any `relay_url` address a provider sets
+  (bound to that interface only, never `0.0.0.0`; Host check accepts it). The stdio shim reads its key from the
   data dir.
 
 ### Data dir `%LOCALAPPDATA%\Relay\`
@@ -145,7 +149,7 @@ Placeholders: `{prompt} {prompt_file} {model} {cwd} {session} {path}
 | `opencode-ollama` (template) | `opencode run` with an Ollama provider pointed at `{endpoint}` | OpenCode agent on this PC, model from Ollama |
 
 Exact flags for each starter are verified against the installed CLI during the
-build (each CLI's `--help`), and `provider_test` must pass for all of them.
+build (each CLI's `--help`); see the phase gate in section 10.
 
 **Endpoints are per provider, never fixed.** Any provider file may set
 `endpoint = "http://127.0.0.1:11435"` (used as `{endpoint}` in `run`,
@@ -207,6 +211,8 @@ added. The same works for any HTTP-backed provider, not only Ollama.
 - **Bench**: a failing provider/model is skipped for 10 min, doubling to 6 h;
   a limit hit with a parsed reset time benches until that time. Bench state
   persists in `relay.db`. `providers` shows it; `unbench` clears it.
+  A direct call that names a benched provider/model runs anyway (the caller
+  chose it); the result notes it was benched.
 
 ## 5. Permissions (v1: the CLI's own system)
 
@@ -214,6 +220,10 @@ added. The same works for any HTTP-backed provider, not only Ollama.
 - Effective mode = min(requested, provider `permissions.max`). If the provider
   has no flag for the requested mode, Relay picks the next **stricter** one it
   has; never a looser one.
+- `readonly` with no readonly flag (nothing stricter exists): a direct call
+  errors `no_readonly_mode: <provider>`; in a route the provider is skipped
+  with that reason. Never run looser. (OpenCode's read-only agent is checked
+  during the build and mapped if it exists.)
 - **needs_input**: when a provider declares a hook (Claude
   `--permission-prompt-tool`), the CLI asks Relay; Relay puts the task in
   state `needs_input` with the question, sends a completion-style notice, and
@@ -243,7 +253,7 @@ added. The same works for any HTTP-backed provider, not only Ollama.
 ### One-shot
 | Tool | Args | Returns |
 |---|---|---|
-| `ask` | `prompt`, `provider?/model?/route?`, `attachments?`, `schema?`, `cwd?` | answer text (or validated JSON), model used, providers skipped and why. Runs `readonly`. |
+| `ask` | `prompt`, `provider?/model?/route?`, `cwd?` (+ `attachments?`, `schema?` from R3) | answer text (or validated JSON), model used, providers skipped and why. Runs `readonly`. |
 
 ### Tasks
 | Tool | Args | Returns |
@@ -326,8 +336,8 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 ## 9. Build phases (one PR each, branch `claude/<phase>`)
 
 1. **R1 Core**: service + HTTP MCP + stdio shim, keys, config loading,
-   provider files, spawning (npm-shim resolution, Job Objects, `[check]`
-   transports), `providers`, `models`, `auth_status`, `ask`, routes, fallback,
+   provider files, spawning (npm-shim resolution, Job Objects, `[check]`),
+   `providers`, `models`, `auth_status`, `ask`, routes, fallback,
    bench, limit detection, secrets, `provider_test`, starter providers,
    `install`.
 2. **R2 Tasks**: `run_task`, status/result/log/tasks/cancel, queues,
@@ -353,8 +363,7 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
   edits: every tool is integration-tested against it (no network, no quota).
 - Live smoke tests per real provider are `#[ignore]` and run manually
   (`cargo test -- --ignored live_`), each one prompt.
-- Each phase ends with `provider_test` passing for claude, opencode, ori,
-  deepcode, and any Ollama providers the user has set up.
+- Each phase ends with the phase gate in section 10.
 
 ## 10. Calls made by Claude (user may override)
 - Rust, `rmcp`, port 4791, data dir `%LOCALAPPDATA%\Relay`, name "Relay".
@@ -372,6 +381,16 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
   tasks on any provider and mode (up to each provider's `max`), and answer its
   own prompts. Relay records lineage (`parent_task`), shows it in `tasks`,
   and `cancel` on a parent cancels its children. No depth or count cap.
+  A child's mode is **not** capped at its parent's (only by its provider's
+  `max`), and a task may answer `needs_input` for itself and its subtree.
+  This is deliberate; the audit log records which task answered what.
+- **Child tasks and queues**: a child on the same provider as an ancestor that
+  holds a slot runs in that ancestor's slot instead of queuing (no
+  parent-waits-on-queued-child deadlock). If a CLI can't run two processes at
+  once (checked for OpenCode during the build), the child is refused at once
+  with `would_deadlock`, not queued.
+- **Scopes**: client keys get every tool. Per-task keys also get every tool
+  (see above) and are the only keys accepted on a `relay_url` address.
 - **Parsers**: simple outputs use the TOML field mappings; complex formats use
   small built-in named parsers referenced from config
   (`transcript = "claude-jsonl"`, `sessions = "opencode-cli"`,
@@ -383,7 +402,7 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
   tasks that have a session id; it queues again; it stays pinned to the
   provider/model that actually ran (after fallback), since sessions don't
   move between providers (that's `handoff`).
-- **Phase gate**: `fake-cli` tests must pass; `provider_test` must pass for
+- **Phase gate** (this replaces any other wording): `fake-cli` tests must pass; `provider_test` must pass for
   `claude`. Any other provider that can't run (no quota, Ollama server off, not
   signed in) is recorded as skipped with the reason, not a blocker.
 
