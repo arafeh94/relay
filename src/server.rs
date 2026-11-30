@@ -64,8 +64,11 @@ pub fn router(app: Arc<App>, extra_hosts: Vec<String>) -> Router {
         .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
         .with_cancellation_token(app.shutdown.child_token());
     let app2 = app.clone();
+    // Idle sessions live a day (rmcp's default is 5 minutes); clients reconnect anyway.
+    let mut sessions = LocalSessionManager::default();
+    sessions.session_config.keep_alive = Some(std::time::Duration::from_secs(24 * 3600));
     let service: StreamableHttpService<crate::tools::RelayServer, LocalSessionManager> =
-        StreamableHttpService::new(move || Ok(crate::tools::RelayServer::new(app2.clone())), Default::default(), cfg);
+        StreamableHttpService::new(move || Ok(crate::tools::RelayServer::new(app2.clone())), Arc::new(sessions), cfg);
     let cb = CallbackHosts(Arc::new(extra_hosts));
     let protected = Router::new()
         .nest_service("/mcp", service)

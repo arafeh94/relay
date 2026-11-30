@@ -74,17 +74,34 @@ fn rpc_error(id: &Value, msg: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": msg}}).to_string()
 }
 
+#[derive(Clone)]
+struct Conn {
+    client: reqwest::Client,
+    url: String,
+    key: String,
+    session: Arc<Mutex<Option<String>>>,
+    proto: Arc<Mutex<Option<String>>>,
+    /// The client's initialize request, replayed when the service forgot the session.
+    init: Arc<Mutex<Option<Value>>>,
+    tx: mpsc::UnboundedSender<String>,
+}
+
 pub async fn run(paths: Paths) -> Result<()> {
     let base = format!("http://127.0.0.1:{}", port(&paths));
     let key = std::fs::read_to_string(paths.stdio_key())
         .map(|s| s.trim().to_string())
         .with_context(|| format!("no stdio key at {} (run: relay install)", paths.stdio_key().display()))?;
     ensure_service(&base).await?;
-    let url = format!("{base}/mcp");
-    let client = reqwest::Client::new();
-    let session: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let proto: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let conn = Conn {
+        client: reqwest::Client::new(),
+        url: format!("{base}/mcp"),
+        key,
+        session: Arc::new(Mutex::new(None)),
+        proto: Arc::new(Mutex::new(None)),
+        init: Arc::new(Mutex::new(None)),
+        tx,
+    };
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         while let Some(line) = rx.recv().await {
@@ -102,49 +119,76 @@ pub async fn run(paths: Paths) -> Result<()> {
         let msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                let _ = tx.send(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("parse error: {e}")}}).to_string());
+                let _ = conn.tx.send(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":format!("parse error: {e}")}}).to_string());
                 continue;
             }
         };
-        let is_init = msg.get("method").and_then(|m| m.as_str()) == Some("initialize");
-        if is_init {
-            // Wait for initialize to finish so later requests carry its session/version.
-            forward(&client, &url, &key, msg, &session, &proto, &tx).await;
+        if msg.get("method").and_then(|m| m.as_str()) == Some("initialize") {
+            *conn.init.lock().unwrap() = Some(msg.clone());
+            // Wait for initialize so later requests carry its session/version.
+            forward(&conn, msg).await;
         } else {
-            let (client, url, key, session, proto, tx) = (client.clone(), url.clone(), key.clone(), session.clone(), proto.clone(), tx.clone());
-            tokio::spawn(async move { forward(&client, &url, &key, msg, &session, &proto, &tx).await });
+            let c = conn.clone();
+            tokio::spawn(async move { forward(&c, msg).await });
         }
     }
     // stdin closed: let in-flight replies drain briefly.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    drop(tx);
+    drop(conn);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     Ok(())
 }
 
-async fn forward(
-    client: &reqwest::Client,
-    url: &str,
-    key: &str,
-    msg: Value,
-    session: &Arc<Mutex<Option<String>>>,
-    proto: &Arc<Mutex<Option<String>>>,
-    tx: &mpsc::UnboundedSender<String>,
-) {
-    let id = msg.get("id").cloned();
-    let mut req = client
-        .post(url)
-        .header("authorization", format!("Bearer {key}"))
+async fn post(conn: &Conn, msg: &Value) -> reqwest::Result<reqwest::Response> {
+    let mut req = conn
+        .client
+        .post(&conn.url)
+        .header("authorization", format!("Bearer {}", conn.key))
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json")
         .body(msg.to_string());
-    if let Some(s) = session.lock().unwrap().clone() {
-        req = req.header("mcp-session-id", s);
+    if msg.get("method").and_then(|m| m.as_str()) != Some("initialize") {
+        if let Some(s) = conn.session.lock().unwrap().clone() {
+            req = req.header("mcp-session-id", s);
+        }
+        if let Some(v) = conn.proto.lock().unwrap().clone() {
+            req = req.header("mcp-protocol-version", v);
+        }
     }
-    if let Some(v) = proto.lock().unwrap().clone() {
-        req = req.header("mcp-protocol-version", v);
+    let resp = req.send().await?;
+    if let Some(s) = resp.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()) {
+        *conn.session.lock().unwrap() = Some(s.to_string());
     }
-    let resp = match req.send().await {
+    Ok(resp)
+}
+
+/// The service forgot our session (it restarted, or the session expired):
+/// replay the client's initialize quietly and get a new one.
+async fn reconnect(conn: &Conn) -> bool {
+    let Some(mut init) = conn.init.lock().unwrap().clone() else { return false };
+    init["id"] = json!("relay-shim-reconnect");
+    *conn.session.lock().unwrap() = None;
+    let Ok(r) = post(conn, &init).await else { return false };
+    if !r.status().is_success() {
+        return false;
+    }
+    let body = r.text().await.unwrap_or_default();
+    let parsed = body
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data:").unwrap_or(l).trim()).ok())
+        .find(|v| v.get("result").is_some());
+    if let Some(pv) = parsed.as_ref().and_then(|v| v.pointer("/result/protocolVersion")).and_then(|p| p.as_str()) {
+        *conn.proto.lock().unwrap() = Some(pv.to_string());
+    }
+    let _ = post(conn, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+    true
+}
+
+async fn forward(conn: &Conn, msg: Value) {
+    let id = msg.get("id").cloned();
+    let tx = &conn.tx;
+    let is_init = msg.get("method").and_then(|m| m.as_str()) == Some("initialize");
+    let mut resp = match post(conn, &msg).await {
         Ok(r) => r,
         Err(e) => {
             if let Some(id) = id {
@@ -153,8 +197,16 @@ async fn forward(
             return;
         }
     };
-    if let Some(s) = resp.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()) {
-        *session.lock().unwrap() = Some(s.to_string());
+    if resp.status().as_u16() == 404 && !is_init && reconnect(conn).await {
+        match post(conn, &msg).await {
+            Ok(r) => resp = r,
+            Err(e) => {
+                if let Some(id) = id {
+                    let _ = tx.send(rpc_error(&id, &format!("relay service unreachable: {e}")));
+                }
+                return;
+            }
+        }
     }
     let status = resp.status();
     let ctype = resp.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
@@ -168,6 +220,7 @@ async fn forward(
         }
         return;
     }
+    let proto = &conn.proto;
     let note_version = |v: &Value| {
         if let Some(pv) = v.pointer("/result/protocolVersion").and_then(|p| p.as_str()) {
             *proto.lock().unwrap() = Some(pv.to_string());
