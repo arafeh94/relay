@@ -71,8 +71,12 @@ missing answers `not supported by <provider>`.
 
 ```toml
 name    = "claude"
-run     = ["claude", "-p", "--output-format", "stream-json", "--verbose", "{prompt}"]
-prompt  = "arg"                 # arg | stdin | file ({prompt_file})
+run     = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+           "--verbose", "--include-partial-messages"]
+prompt  = "stdin-jsonl"         # arg | stdin | file ({prompt_file}) | stdin-jsonl
+                                # stdin-jsonl: prompt sent as one JSON user message on stdin;
+                                # stdin stays open (steer, images) and Relay closes it when
+                                # the [output] `done` event arrives, so the process exits
 cwd     = "{cwd}"
 timeout_s   = 1800
 concurrency = 4                 # per-provider queue; 1 = one at a time
@@ -90,28 +94,34 @@ env = { SOME_KEY = "cred:relay/some-key" }   # cred: = Windows Credential Manage
               refresh_h = 6
 
 [output]      format = "jsonl"  # text | json | jsonl
+              done   = "type=result"        # event that ends a turn
               text   = "result"             # field holding the final answer
-              stream = "delta.text"         # field(s) for live log text
+              stream = "event.delta.text"   # field(s) for live log text
               session = "session_id"        # session id for resume
-              tokens_in = "usage.input_tokens"
+              tokens_in = ["usage.input_tokens", "usage.cache_read_input_tokens",
+                           "usage.cache_creation_input_tokens"]   # list = summed
               tokens_out = "usage.output_tokens"
+              context = ["message.usage.input_tokens", "message.usage.cache_read_input_tokens",
+                         "message.usage.cache_creation_input_tokens"]
+                                            # current context size: summed, latest event wins
+                                            # (turn totals in tokens_in overcount it)
               error = "is_error"
-              tool = "type=tool_use"        # marks a tool action (fallback cut-off);
+              tool = "message.content[].type=tool_use"   # marks a tool action (fallback cut-off);
                                             # if undeclared: no fallback once any output arrived
 
 [permissions] max = "auto"      # ceiling for this provider: ask|auto|allow
               ask   = ["--permission-mode", "default"]
               auto  = ["--permission-mode", "auto"]
               allow = ["--permission-mode", "bypassPermissions"]
-              readonly = ["--permission-mode", "plan"]
+              readonly = ["--tools", "Read,Grep,Glob"]   # write tools removed, not plan mode
+                                                         # (plan mode makes it plan, not answer)
 [needs_input] mode = "permission-prompt-tool"   # Relay answers via its own MCP tool
               args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
 
 [resume]      args = ["--resume", "{session}"]
 [continue]    args = ["--continue"]
 [btw]         args = ["--resume", "{session}", "--fork-session"]
-[steer]       mode = "stdin-jsonl"  # stdin-jsonl | queue
-              args = ["--input-format", "stream-json"]
+[steer]       mode = "stdin-jsonl"  # stdin-jsonl (needs prompt = "stdin-jsonl") | queue
 [slash]       mode = "prompt"   # send "/compact" as the prompt of a resumed run
 [attach]      images = "stdin-jsonl"      # or args = ["-f", "{path}"]
               files  = "inline"           # inline text | args
@@ -120,7 +130,7 @@ env = { SOME_KEY = "cred:relay/some-key" }   # cred: = Windows Credential Manage
 [usage]       run = []          # e.g. ["opencode","stats","--json"]
               parse = "json"
 [auth]        run = ["claude", "auth", "status"]
-              ok  = "logged in"            # regex on output
+              ok  = "json:loggedIn=true"   # a matcher, see below
               login_hint = "claude auth login"
 [limits]      patterns = ["usage limit", "rate.?limit", "\\b402\\b", "free-limit"]
               reset = "resets? (?:at|in) (.+)"   # optional, parsed into a time
@@ -136,6 +146,22 @@ env = { SOME_KEY = "cred:relay/some-key" }   # cred: = Windows Credential Manage
 
 Placeholders: `{prompt} {prompt_file} {model} {cwd} {session} {path}
 {schema_file} {relay_mcp_config} {task}`.
+
+**Field paths** (all `[output]` fields, `json:` parsers): `a.b` is a nested
+field, `[]` means any element of an array (`message.content[].type`), and
+`path=value` matches an event where that field equals the value. Matching is
+done on every JSONL event, at any nesting the path names.
+
+**Auth check, same for every provider.** `[auth] ok` is one of:
+- `exit0`: exit code 0 means signed in (the default when `ok` is omitted);
+- `regex:<re>`: case-insensitive regex on stdout + stderr;
+- `json:<path>=<value>`: output parsed as JSON, field path compared;
+- `env:<NAME>`: no command needed; signed in when the provider's `env` value
+  for `NAME` resolves (e.g. its `cred:` secret exists). For API-key providers.
+
+`run` may be omitted only with `env:`. A provider with no `[auth]` section
+(e.g. `ollama-api`) reports `auth: not applicable`. Each starter's `[auth]`
+is checked against its CLI during the build (phase gate, section 10).
 
 ### Starter files shipped
 | Provider | Run | Notes |
@@ -216,11 +242,15 @@ added. The same works for any HTTP-backed provider, not only Ollama.
 
 ## 5. Permissions (v1: the CLI's own system)
 
-- Each call has `mode`: `readonly | ask | auto | allow` (default `auto`).
-- Effective mode = min(requested, provider `permissions.max`). If the provider
-  has no flag for the requested mode, Relay picks the next **stricter** one it
-  has; never a looser one.
-- `readonly` with no readonly flag (nothing stricter exists): a direct call
+- Each call has `mode`: `readonly | ask | auto | allow`.
+- **Default (no `mode` given)**: the provider's `auto` flag if it has one,
+  else its `allow` flag (up to its `max`). A provider with no permission
+  system at all (no `[permissions]` section, e.g. `ollama-api`) just runs.
+  This applies to `ask` too.
+- An explicitly requested mode: effective mode = min(requested, provider
+  `permissions.max`). If the provider has no flag for it, Relay picks the next
+  **stricter** one it has; never a looser one.
+- `readonly` (only when explicitly requested) with no readonly flag (nothing stricter exists): a direct call
   errors `no_readonly_mode: <provider>`; in a route the provider is skipped
   with that reason. Never run looser. (OpenCode's read-only agent is checked
   during the build and mapped if it exists.)
@@ -253,7 +283,7 @@ added. The same works for any HTTP-backed provider, not only Ollama.
 ### One-shot
 | Tool | Args | Returns |
 |---|---|---|
-| `ask` | `prompt`, `provider?/model?/route?`, `cwd?` (+ `attachments?`, `schema?` from R3) | answer text (or validated JSON), model used, providers skipped and why. Runs `readonly`. |
+| `ask` | `prompt`, `provider?/model?/route?`, `cwd?`, `mode?` (+ `attachments?`, `schema?` from R3) | answer text (or validated JSON), model used, providers skipped and why. Runs in the default mode (section 5) unless `mode` is given. |
 
 ### Tasks
 | Tool | Args | Returns |
@@ -270,6 +300,7 @@ added. The same works for any HTTP-backed provider, not only Ollama.
 | `btw` | `task_id`, `question` | side answer from a forked session; without `[btw]`, a fresh `ask` given the task's output |
 | `slash` | `task_id`, `command` | runs a slash command (`/compact`, `/clear`…) in the task's session where supported |
 | `respond` | `task_id`, `answer` (`allow/deny/allow_session/text`) | answers a `needs_input` question |
+| `approve` | what the CLI sends (tool name, tool input) | called **by a task's CLI**, not by clients: it is the `[needs_input]` hook (`mcp__relay__approve`). Puts the task in `needs_input`, waits for `respond` (or the timeout → deny), and returns allow/deny in the shape the CLI expects. `allow_session` answers are remembered for the rest of the task. |
 | `handoff` | `task_id`, `to: provider/model/route`, `prompt?` | new task on another provider: Relay writes a summary of the old transcript (via route `quick`) + `task_changes`, same cwd/worktree |
 | `task_merge` | `task_id` | merges an isolated task's worktree branch into the original branch (fails on conflict, never forces) |
 | `task_discard` | `task_id` | removes an isolated task's worktree and branch |
@@ -306,8 +337,8 @@ startup (not once per missed slot).
   opens the task log), an MCP notification to connected clients, and an
   event on `GET /events` (SSE) for apps like Mochi. `notify: false` silences
   the toast for that task.
-- **Context meter**: tokens used / model window, from the provider's token
-  fields. `auto_compact: true` sends the provider's `compact` slash command
+- **Context meter**: current context / model window, from the provider's
+  `[output] context` fields (latest value; falls back to `tokens_in`). `auto_compact: true` sends the provider's `compact` slash command
   between turns above 80 %.
 - **Attachments**: images and files by path. Per provider: CLI args, stdin
   JSON blocks, or inlined text for text files. Images with no support → error
@@ -316,7 +347,7 @@ startup (not once per missed slot).
   otherwise the schema is appended to the prompt, the answer is validated, and
   Relay retries up to 2 times with the validation error, then fails.
 - **Steering**: `stdin-jsonl` providers keep stdin open and receive user
-  messages mid-turn; `queue` providers get them as the next `continue_task`.
+  messages mid-turn (stdin is closed when the `done` event arrives); `queue` providers get them as the next `continue_task`.
 - **Secrets**: `cred:<target>` values resolved from Windows Credential Manager
   at spawn time (`relay secret set <target>` stores one). Never written to
   logs; env values are redacted in `task_log` and errors.
@@ -336,13 +367,16 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 ## 9. Build phases (one PR each, branch `claude/<phase>`)
 
 1. **R1 Core**: service + HTTP MCP + stdio shim, keys, config loading,
-   provider files, spawning (npm-shim resolution, Job Objects, `[check]`),
-   `providers`, `models`, `auth_status`, `ask`, routes, fallback,
-   bench, limit detection, secrets, `provider_test`, starter providers,
-   `install`.
+   provider files, spawning (npm-shim resolution, Job Objects, `[check]`,
+   `path_map`), `providers`, `models`, `auth_status`, `ask`, routes,
+   fallback, bench + `unbench`, limit detection, secrets, `provider_test`,
+   `provider_save`, starter providers, `install`.
 2. **R2 Tasks**: `run_task`, status/result/log/tasks/cancel, queues,
    permission modes, `task_changes`, worktree isolation + merge/discard,
-   completion notices + `/events`, `continue_task`, `respond`/needs_input.
+   completion notices + `/events`, `continue_task`, `respond`/needs_input,
+   `approve`, per-task keys + `{relay_mcp_config}`, the `relay_url`
+   listener, child tasks (lineage, cancel cascade, slot sharing,
+   `would_deadlock`).
 3. **R3 Sessions & control**: `sessions`, `resume_session`, `transcript`,
    `btw`, `steer`, `slash`, `handoff`, context meter + auto-compact,
    attachments, structured output, `usage`.
@@ -367,7 +401,7 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
 
 ## 10. Calls made by Claude (user may override)
 - Rust, `rmcp`, port 4791, data dir `%LOCALAPPDATA%\Relay`, name "Relay".
-- Default `mode` is `auto`; providers' `max` defaults to `auto` (not `allow`).
+- Default `mode` is the provider's `auto`, else `allow` (section 5); providers' `max` defaults to `auto` (not `allow`).
 - Fallback only before a task's first tool action.
 - Handoff summaries use route `quick`.
 - Auto-compact threshold 80 %; needs_input timeout 600 s → deny.
