@@ -1,0 +1,326 @@
+# Relay: a provider-agnostic LLM agent MCP server
+
+Status: design, awaiting approval (2026-11-30)
+
+## 1. Intent
+
+One always-on local service that lets any MCP client (Claude Code, IDE plugins,
+Mochi, Lumen, scripts) use any LLM agent CLI on the PC (or on another machine
+over SSH / in WSL) through one interface: ask questions, run agent tasks that
+read and modify files, resume, steer, hand off between providers, and see usage.
+
+Why: model lists and provider logic are hardcoded today (Mochi's `brain.json`,
+Lumen's drivers). Free models rotate, quotas run out, and every app re-solves
+the same problem. Relay solves it once.
+
+### Goals
+- Providers are **config, not code**: any CLI that runs headless can be added
+  with one TOML file. No provider is supported natively.
+- Everything a CLI only exposes in a terminal (usage, resume, btw, sessions,
+  auth status, slash commands) is reachable through MCP tools.
+- Agent tasks can query and modify the PC, permission-controlled, with an
+  auto mode.
+- Fallback between providers when one fails or hits its limit.
+
+### Non-goals (v1)
+- Native API clients (HTTP to Anthropic/OpenAI/OpenRouter directly).
+- Relay enforcing permissions itself by replacing CLI tools with its own `pc`
+  tools ("option 2"). Planned later; v1 uses each CLI's own permission system.
+- `compare` (fan-out to many providers), `update` (CLI self-update).
+- Logging in to CLIs (interactive; Relay only reports status and the command).
+- Mochi/Lumen integration (separate work in those repos).
+
+### Anti-goals
+- Throttling or capping the user's calls (the user rejected host-level caps).
+- Storing secrets in provider files or logs.
+- Silently escalating permissions beyond a provider's configured maximum.
+
+## 2. Shape
+
+- **Separate repo and service**: `C:\Users\Arafeh\relay`, Rust, one `relay.exe`.
+- Runs as the user at login (Startup shortcut / scheduled task, no window), not
+  a Windows SCM service: it needs the user's CLI sign-ins and files.
+- **MCP over streamable HTTP** on `127.0.0.1:4791` (tasks outlive client
+  connections). `relay stdio` = thin shim for clients that only spawn stdio
+  servers; it forwards to the service (and starts it if not running).
+- Library: `rmcp` (official Rust MCP SDK), `tokio`, `axum`, `rusqlite`, `toml`,
+  `serde`, `windows` (Credential Manager, toasts).
+- Auth: every client has a bearer key (`relay key add <name>`); Host header
+  checked; listens on loopback only. The stdio shim reads its key from the
+  data dir.
+
+### Data dir `%LOCALAPPDATA%\Relay\`
+```
+relay.toml          port, defaults, notification settings
+providers\*.toml    one file per provider
+routes.toml         named fallback chains
+relay.db            SQLite: tasks, sessions, usage, schedules, bench state
+logs\relay.log      service log
+tasks\<id>\         per-task stdout/stderr logs, attachments, schema files
+worktrees\<id>\     isolated git worktrees
+```
+
+## 3. Provider files
+
+Every section except the top block is optional; a tool whose section is
+missing answers `not supported by <provider>`.
+
+```toml
+name    = "claude"
+run     = ["claude", "-p", "--output-format", "stream-json", "--verbose", "{prompt}"]
+prompt  = "arg"                 # arg | stdin | file ({prompt_file})
+cwd     = "{cwd}"
+via     = "local"               # local | wsl | wsl:<distro> | ssh:<user@host>
+timeout_s   = 1800
+concurrency = 4                 # per-provider queue; 1 = one at a time
+env = { SOME_KEY = "cred:relay/some-key" }   # cred: = Windows Credential Manager
+
+[model]       args = ["--model", "{model}"]
+              default = "claude-sonnet-5-5"
+[models]      run = []          # discovery command, or
+              static = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+              parse = "lines"   # lines | json:<path> | regex:<re>
+              free = ":free$|-free$"   # optional: marks free models
+              refresh_h = 6
+
+[output]      format = "jsonl"  # text | json | jsonl
+              text   = "result"             # field holding the final answer
+              stream = "delta.text"         # field(s) for live log text
+              session = "session_id"        # session id for resume
+              tokens_in = "usage.input_tokens"
+              tokens_out = "usage.output_tokens"
+              error = "is_error"
+              tool = "type=tool_use"        # marks a tool action (fallback cut-off);
+                                            # if undeclared: no fallback once any output arrived
+
+[permissions] max = "auto"      # ceiling for this provider: ask|auto|allow
+              ask   = ["--permission-mode", "default"]
+              auto  = ["--permission-mode", "auto"]
+              allow = ["--permission-mode", "bypassPermissions"]
+              readonly = ["--permission-mode", "plan"]
+[needs_input] mode = "permission-prompt-tool"   # Relay answers via its own MCP tool
+              args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
+
+[resume]      args = ["--resume", "{session}"]
+[continue]    args = ["--continue"]
+[btw]         args = ["--resume", "{session}", "--fork-session"]
+[steer]       mode = "stdin-jsonl"  # stdin-jsonl | queue
+              args = ["--input-format", "stream-json"]
+[slash]       mode = "prompt"   # send "/compact" as the prompt of a resumed run
+[attach]      images = "stdin-jsonl"      # or args = ["-f", "{path}"]
+              files  = "inline"           # inline text | args
+[schema]      args = ["--json-schema", "{schema_file}"]   # else validate + retry
+              result = "structured_output"
+[usage]       run = []          # e.g. ["opencode","stats","--json"]
+              parse = "json"
+[auth]        run = ["claude", "auth", "status"]
+              ok  = "logged in"            # regex on output
+              login_hint = "claude auth login"
+[limits]      patterns = ["usage limit", "rate.?limit", "\\b402\\b", "free-limit"]
+              reset = "resets? (?:at|in) (.+)"   # optional, parsed into a time
+[sessions]    source = "files"  # files | command
+              glob = "~/.claude/projects/*/*.jsonl"
+              id = "filename"   # or a json field
+              cwd = "cwd"       # json field in the first line
+[transcript]  source = "files"  # same file, parsed as messages
+[extras]      run = ["claude", "mcp", "list"]
+[context]     window = 200000   # per model override: window_<model> = ...
+              compact = "/compact"
+```
+
+Placeholders: `{prompt} {prompt_file} {model} {cwd} {session} {path}
+{schema_file} {relay_mcp_config} {task}`.
+
+### Starter files shipped
+| Provider | Run | Notes |
+|---|---|---|
+| `claude` | `claude -p --output-format stream-json` | full feature set (resume, btw, steer, schema, needs_input, sessions from files) |
+| `opencode` | `opencode run -m {model} --format json` | models via `opencode models`, usage via `opencode stats --json`, `concurrency = 1`, cancel also interrupts its background server |
+| `ori` | `ori claude --model {model} -- -p …` (Windows `ori.exe`) | Claude Code harness on OpenRouter; models from OpenRouter catalog (`:free` first); usage via `ori operations usage --json` |
+| `deepcode` | `deepcode -x -p {prompt}` | continue via `deepcode -l`; models from `~/.deepcode/settings.json` |
+| `opencode-laptop` | as `opencode`, `via = "ssh:Laptop-arafeh@192.168.2.28"` | example of the SSH transport |
+
+Exact flags for each starter are verified against the installed CLI during the
+build (each CLI's `--help`), and `provider_test` must pass for all of them.
+
+### Running commands
+- **Windows npm shims** (`claude.ps1`, `opencode.ps1`, `deepcode.ps1`): never go
+  through `cmd.exe`/PowerShell (they mangle quoting). Relay resolves the shim to
+  `node <package entry js>` (learned in Lumen's Codex driver) or the real
+  `.exe`, and spawns directly with an argument vector.
+- **`via = "wsl"`**: `wsl.exe -e bash -lc '<quoted argv>'`; `cwd` mapped
+  `C:\x` → `/mnt/c/x`.
+- **`via = "ssh:…"`**: `ssh -T <host> <quoted argv>` (key auth already works for
+  the laptop); `cwd` used as-is on the remote; long prompts piped through stdin.
+  `task_changes`/worktrees run their git commands over the same transport.
+- Process tree is in a Windows Job Object so cancel kills everything.
+- `PWD` is forced to the real cwd (OpenCode trusts an inherited `PWD`).
+
+## 4. Routes and fallback
+
+```toml
+# routes.toml
+[route.quick]   chain = ["opencode:opencode/*-free", "ori:*:free", "claude:claude-haiku-5-5"]
+[route.code]    chain = ["claude:claude-opus-5-5", "claude:claude-sonnet-5-5", "deepcode"]
+[route.cheap]   chain = ["opencode-laptop", "opencode", "deepcode"]
+```
+- A chain entry is `provider[:model-glob]`; globs expand against the
+  discovered model list (so new free models join automatically; models that
+  vanish drop out).
+- Any call takes `provider` + `model`, or `route`.
+- **Fallback** happens on: spawn failure, auth failure, limit hit, timeout, or
+  error output, **before the first tool action** of a task. After that the
+  task fails with a reason and offers `handoff`.
+- **Bench**: a failing provider/model is skipped for 10 min, doubling to 6 h;
+  a limit hit with a parsed reset time benches until that time. Bench state
+  persists in `relay.db`. `providers` shows it; `unbench` clears it.
+
+## 5. Permissions (v1: the CLI's own system)
+
+- Each call has `mode`: `readonly | ask | auto | allow` (default `auto`).
+- Effective mode = min(requested, provider `permissions.max`). If the provider
+  has no flag for the requested mode, Relay picks the next **stricter** one it
+  has; never a looser one.
+- **needs_input**: when a provider declares a hook (Claude
+  `--permission-prompt-tool`), the CLI asks Relay; Relay puts the task in
+  state `needs_input` with the question, sends a completion-style notice, and
+  waits for `respond`. Unanswered after `needs_input_timeout_s` (default 600)
+  → deny. Providers without a hook can't ask; their mode flags decide.
+- Every task records the effective mode and every `needs_input` decision in
+  `relay.db` (audit).
+
+## 6. MCP tools
+
+### Providers and models
+| Tool | Args | Returns |
+|---|---|---|
+| `providers` | — | each provider: reachable, auth status, version, bench state, queue length, supported features |
+| `models` | `provider?`, `refresh?` | discovered models with `free` flag and source |
+| `auth_status` | `provider?` | signed in or not; the login command to run if not |
+| `usage` | `provider?`, `days?` | provider's own usage report (normalized `{plan, bars, rows, note}`) + Relay's per-call log (calls, duration, tokens) |
+| `provider_test` | `provider` | step-by-step check: binary found, auth, one tiny prompt, output parsed (text, session, tokens) |
+| `provider_add` | `name`, `command` | runs `<command> --help`, drafts a provider file, runs `provider_test` on it, saves only if it passes (returns the draft either way) |
+| `cli_extras` | `provider` | the CLI's own skills / MCP servers / agents (its `[extras]` command) |
+| `unbench` | `provider`, `model?` | clears the bench |
+
+### One-shot
+| Tool | Args | Returns |
+|---|---|---|
+| `ask` | `prompt`, `provider?/model?/route?`, `attachments?`, `schema?`, `cwd?` | answer text (or validated JSON), model used, providers skipped and why. Runs `readonly`. |
+
+### Tasks
+| Tool | Args | Returns |
+|---|---|---|
+| `run_task` | `prompt`, `cwd`, `provider?/model?/route?`, `mode?`, `isolate?`, `attachments?`, `schema?`, `auto_compact?`, `notify?` | `task_id` immediately |
+| `task_status` | `task_id` | state (`queued/running/needs_input/done/failed/cancelled`), provider, model, elapsed, context meter, pending question |
+| `task_result` | `task_id`, `wait_s?` | final answer / JSON, tokens, files changed summary (waits up to `wait_s`) |
+| `task_log` | `task_id`, `since?` | live output lines since a cursor |
+| `task_changes` | `task_id`, `diff?` | files added/modified/deleted (git snapshot before vs after), optional diff |
+| `tasks` | `state?`, `limit?` | recent tasks |
+| `cancel` | `task_id` | kills the whole process tree (and the CLI's server-side run if declared) |
+| `continue_task` | `task_id`, `prompt` | new turn in the same session (`[resume]`) → same `task_id`, new turn |
+| `steer` | `task_id`, `message` | injects into the running turn (`stdin-jsonl`) or queues for the next turn |
+| `btw` | `task_id`, `question` | side answer from a forked session; without `[btw]`, a fresh `ask` given the task's output |
+| `slash` | `task_id`, `command` | runs a slash command (`/compact`, `/clear`…) in the task's session where supported |
+| `respond` | `task_id`, `answer` (`allow/deny/allow_session/text`) | answers a `needs_input` question |
+| `handoff` | `task_id`, `to: provider/model/route`, `prompt?` | new task on another provider: Relay writes a summary of the old transcript (via route `quick`) + `task_changes`, same cwd/worktree |
+| `task_merge` | `task_id` | merges an isolated task's worktree branch into the original branch (fails on conflict, never forces) |
+| `task_discard` | `task_id` | removes an isolated task's worktree and branch |
+
+### Sessions
+| Tool | Args | Returns |
+|---|---|---|
+| `sessions` | `provider`, `cwd?`, `limit?` | past sessions incl. ones started in a terminal: id, cwd, first prompt, last activity |
+| `resume_session` | `provider`, `session`, `prompt`, `cwd?`, `mode?` | adopts an external session as a Relay task → `task_id` |
+| `transcript` | `task_id` or `provider`+`session`, `format?` (`text/md/json`) | the conversation |
+
+### Scheduling
+| Tool | Args | Returns |
+|---|---|---|
+| `schedule` | everything `run_task` takes + `at` (time) or `cron` | `schedule_id` |
+| `schedules` | — | schedules with next/last run and last task id |
+| `unschedule` | `schedule_id` | — |
+
+Schedules persist in `relay.db`; a run missed while the PC was off runs once at
+startup (not once per missed slot).
+
+## 7. Feature mechanics
+
+- **Worktree isolation** (`isolate: true`): `cwd` must be in a git repo.
+  `git worktree add %LOCALAPPDATA%\Relay\worktrees\<id> -b relay/<id>` off the
+  current HEAD; the task runs there. Result lists the branch; `task_merge` /
+  `task_discard` finish it. Non-git cwd → error, not a silent fallback.
+- **task_changes**: before the task, Relay records `git stash create`-style
+  snapshot (or, outside git, a file list with mtimes/sizes under cwd, capped);
+  after, it compares. Works for every provider.
+- **Queues**: per-provider FIFO with `concurrency`; `task_status` shows the
+  position. No global cap.
+- **Completion notice**: on `done/failed/needs_input`: Windows toast (click
+  opens the task log), an MCP notification to connected clients, and an
+  event on `GET /events` (SSE) for apps like Mochi. `notify: false` silences
+  the toast for that task.
+- **Context meter**: tokens used / model window, from the provider's token
+  fields. `auto_compact: true` sends the provider's `compact` slash command
+  between turns above 80 %.
+- **Attachments**: images and files by path. Per provider: CLI args, stdin
+  JSON blocks, or inlined text for text files. Images with no support → error
+  naming the provider, or skip that provider in a route.
+- **Structured output**: `schema` (JSON Schema). Native flag if declared;
+  otherwise the schema is appended to the prompt, the answer is validated, and
+  Relay retries up to 2 times with the validation error, then fails.
+- **Steering**: `stdin-jsonl` providers keep stdin open and receive user
+  messages mid-turn; `queue` providers get them as the next `continue_task`.
+- **Secrets**: `cred:<target>` values resolved from Windows Credential Manager
+  at spawn time (`relay secret set <target>` stores one). Never written to
+  logs; env values are redacted in `task_log` and errors.
+
+## 8. CLI of relay.exe
+```
+relay serve            run the service (what autostart runs)
+relay stdio            stdio MCP shim
+relay install          autostart at login + default data dir + starter providers
+relay uninstall        remove autostart (keeps data unless --purge)
+relay key add <name>   create a client key (printed once)
+relay secret set <t>   store a secret in Credential Manager
+relay test <provider>  same as the provider_test tool
+relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
+```
+
+## 9. Build phases (one PR each, branch `claude/<phase>`)
+
+1. **R1 Core**: service + HTTP MCP + stdio shim, keys, config loading,
+   provider files, spawning (npm-shim resolution, Job Objects, wsl/ssh
+   transports), `providers`, `models`, `auth_status`, `ask`, routes, fallback,
+   bench, limit detection, secrets, `provider_test`, starter providers,
+   `install`.
+2. **R2 Tasks**: `run_task`, status/result/log/tasks/cancel, queues,
+   permission modes, `task_changes`, worktree isolation + merge/discard,
+   completion notices + `/events`, `continue_task`, `respond`/needs_input.
+3. **R3 Sessions & control**: `sessions`, `resume_session`, `transcript`,
+   `btw`, `steer`, `slash`, `handoff`, context meter + auto-compact,
+   attachments, structured output, `usage`.
+4. **R4 Extras**: scheduling, `provider_add`, `cli_extras`.
+
+### Testing
+- A `fake-cli` test binary in the repo, scripted by env/args to emit text,
+  JSONL, sessions, limit errors, permission questions, slow output, and file
+  edits: every tool is integration-tested against it (no network, no quota).
+- Live smoke tests per real provider are `#[ignore]` and run manually
+  (`cargo test -- --ignored live_`), each one prompt.
+- Each phase ends with `provider_test` passing for claude, opencode, ori,
+  deepcode and the SSH example.
+
+## 10. Calls made by Claude (user may override)
+- Rust, `rmcp`, port 4791, data dir `%LOCALAPPDATA%\Relay`, name "Relay".
+- Default `mode` is `auto`; providers' `max` defaults to `auto` (not `allow`).
+- Fallback only before a task's first tool action.
+- Handoff summaries use route `quick`.
+- Auto-compact threshold 80 %; needs_input timeout 600 s → deny.
+- Missed schedule runs execute once at startup.
+- Outside git, `task_changes` uses a file-list snapshot; isolation requires git.
+- Repo starts local; GitHub remote created only when the user asks.
+
+## 11. Left to the builder
+- Exact flags per starter CLI (verify against `--help`; Lumen's drivers in
+  `C:\Users\Arafeh\Lumen\helper\backends\` are the reference).
+- SQLite schema, log rotation, toast library choice.
