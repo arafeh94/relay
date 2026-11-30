@@ -1,6 +1,111 @@
 ---
 name: relay-provider
-description: Add or fix a Relay provider file.
+description: Add, fix or copy a Relay provider (a TOML file that lets Relay run an LLM agent CLI or an Ollama-style server). Use when the user wants Relay to use a new CLI, model server, tunnel or WSL command, or when provider_test fails.
 ---
 
-(filled in R4)
+# Adding a Relay provider
+
+Relay runs any headless agent CLI (or an Ollama-compatible HTTP server) from a
+TOML file in `%LOCALAPPDATA%\Relay\providers\<name>.toml`. **You** do the work;
+Relay never calls a model to write a provider. Finish only when
+`provider_test` passes.
+
+## Steps
+
+1. **Ask the user for the full command** exactly as they'd run it headless,
+   including any wrapper: WSL (`wsl -e bash -lc "..."`), a container, env vars,
+   a tunnel they run themselves. For a model server, ask for its **address**
+   (e.g. `http://127.0.0.1:11435` behind an SSH tunnel) and a **name** for the
+   provider (e.g. `ollama-gpu`). Relay never starts tunnels or servers.
+2. **Read the CLI's help** (`<cli> --help`, `<cli> run --help` ...) and, if
+   possible, run one tiny prompt yourself to see the output format.
+3. **Draft the TOML** (reference below). Start from a shipped one when it fits:
+   - Claude-Code-like stream-json CLIs → copy `claude.toml`
+   - OpenCode-like JSON events → copy `opencode.toml`
+   - plain text output → copy `deepcode.toml`
+   - Ollama server → copy `providers\templates\ollama.toml` (chat only),
+     `claude-ollama.toml` (Claude Code agent with an Ollama model) or
+     `opencode-ollama.toml`, set `name` and `endpoint`.
+4. **Show the draft to the user**, apply their changes.
+5. `provider_save` with the name and the TOML (it validates; fix and retry on errors).
+6. `provider_test` with the name. Read each step; fix the file and repeat until
+   `pass` is true. Then say it works, and how to use it (`ask` with
+   `provider = "<name>"`, or add it to a route in `routes.toml`).
+
+## TOML reference (only `name` and `run` are required)
+
+```toml
+name    = "my-cli"
+run     = ["my-cli", "--print", "{args}", "{prompt}"]   # {args} = where mode/resume/model args go (else appended)
+prompt  = "arg"            # arg | stdin | file ({prompt_file}) | stdin-jsonl (Claude stream-json)
+timeout_s   = 1800
+concurrency = 1            # per-provider queue
+parallel    = true         # false: two processes can't run at once (child tasks get would_deadlock)
+endpoint    = "http://127.0.0.1:11434"   # usable as {endpoint} in run/env/[models]/[check]
+path_map    = { "C:\\" = "/mnt/c/" }    # rewrites {cwd} {prompt_file} {path} ... for WSL
+relay_url   = "http://172.x.x.1:4791"   # address the CLI uses to call Relay back (WSL)
+env = { API_KEY = "cred:relay/my-key" } # cred: = Windows Credential Manager (relay secret set relay/my-key)
+version = ["my-cli", "--version"]
+
+[model]       args = ["--model", "{model}"]
+              default = "some-model"
+[models]      run = ["my-cli", "models"]      # or static = [...], or url = "{endpoint}/api/tags"
+              parse = "lines"                 # lines | json:<path> | regex:<re>
+              where = "supported_parameters[]=tools"   # filter items for json:
+              free = ":free$"                 # marks free models (routes list them first)
+              exclude = "embed"
+[output]      format = "jsonl"                # text | json | jsonl
+              text = "type=result:result"     # answer field(s); text_last = true keeps only the last
+              stream = "event.delta.text"     # live log text
+              session = "session_id"
+              tokens_in = ["usage.input_tokens", "usage.cache_read_input_tokens"]   # list = summed
+              tokens_out = "usage.output_tokens"
+              context = ["type=assistant:message.usage.input_tokens"]   # current context (latest wins)
+              error = "is_error"
+              error_text = "type=result:result"
+              tool = "message.content[].type=tool_use"   # marks a tool action: no fallback after it
+              done = "type=result"            # stdin-jsonl: Relay closes stdin on this event
+[permissions] max = "auto"                    # ceiling: ask | auto | allow
+              readonly = [...]  ask = [...]  auto = [...]  allow = [...]
+[needs_input] mode = "permission-prompt-tool"
+              args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
+[resume]      args = ["--resume", "{session}"]
+[continue]    args = ["--continue"]
+[btw]         args = ["--resume", "{session}", "--fork-session"]
+[steer]       mode = "stdin-jsonl"            # or "queue"
+[slash]       mode = "prompt"
+[attach]      images = "stdin-jsonl"          # or "args" with image_args = ["-f", "{path}"]
+              files = "inline"                # or "args" with file_args
+[schema]      args = ["--json-schema", "{schema_json}"]
+              result = "type=result:structured_output"
+[auth]        run = ["my-cli", "auth", "status"]
+              ok = "json:loggedIn=true"       # exit0 | regex:<re> | json:<path>=<value> | env:<NAME>
+              login_hint = "my-cli login"
+[limits]      patterns = ["rate.?limit", "\\b429\\b"]
+              reset = "resets? (?:at|in) ([^.\\n]+)"
+[check]       url = "{endpoint}/api/version"  # or run = [...]; checked before every call
+[cancel]      run = ["my-cli", "stop", "{session}"]   # after the process-tree kill
+[sessions]    source = "files"                # or parser = "claude-jsonl" | "opencode-cli" | "deepcode-jsonl"
+              glob = "~/.my-cli/sessions/*.jsonl"
+[transcript]  source = "files"
+[usage]       run = ["my-cli", "stats", "--json"]
+[extras]      run = ["my-cli", "mcp", "list"]
+[context]     window = 200000
+              compact = "/compact"
+```
+
+**Field paths**: `a.b` nested field, `list[]` any array element,
+`path=value` match, `filter=value:path` take `path` from matching events.
+**Placeholders**: `{prompt} {prompt_file} {model} {cwd} {session} {path}
+{schema_file} {schema_json} {relay_mcp_config} {task} {endpoint} {pid} {args}`;
+add `:sh` (e.g. `{cwd:sh}`) to shell-quote a value placed inside a
+`bash -lc "..."` string.
+
+## Tips
+- Windows npm CLIs: write the bare name (`"opencode"`); Relay resolves the
+  `.cmd` shim to the real `.exe` or `node <entry.js>` itself.
+- WSL: `run = ["wsl", "-e", "bash", "-lc", "cd {cwd:sh} && my-cli -p {prompt:sh}"]`
+  with `path_map = { "C:\\" = "/mnt/c/" }`; prefer `prompt = "stdin"` for long prompts.
+- A provider that uses `{endpoint}` but sets none is a template and doesn't load.
+- If `provider_test` says `provider_unreachable`, the server/tunnel isn't up:
+  tell the user what to start; don't retry in a loop.

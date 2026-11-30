@@ -29,10 +29,14 @@ pub async fn healthy(base: &str) -> bool {
 
 /// Start `relay serve` in the background (no window) if nothing answers.
 pub async fn ensure_service(base: &str) -> Result<()> {
+    ensure_service_with(base, &std::env::current_exe()?).await
+}
+
+pub async fn ensure_service_with(base: &str, exe: &std::path::Path) -> Result<()> {
     if healthy(base).await {
         return Ok(());
     }
-    let exe = std::env::current_exe()?;
+    let exe = exe.to_path_buf();
     // The service must not inherit our stdio pipes, or the client that spawned
     // us never sees them close (it would hang after we exit).
     #[cfg(windows)]

@@ -116,8 +116,10 @@ async fn main() -> Result<()> {
             for line in relay::install::init_data(&paths)? {
                 println!("{line}");
             }
+            let exe = relay::install::install_bins(&paths)?;
+            println!("binaries: {}", exe.parent().unwrap().display());
             if !no_autostart {
-                println!("autostart: {}", relay::install::autostart_on()?);
+                println!("autostart: {}", relay::install::autostart_on(&exe)?);
             }
             let port = relay::shim::port(&paths);
             if !no_claude {
@@ -130,8 +132,9 @@ async fn main() -> Result<()> {
                     Err(e) => println!("skill: skipped ({e:#})"),
                 }
             }
-            relay::shim::ensure_service(&format!("http://127.0.0.1:{port}")).await?;
+            relay::shim::ensure_service_with(&format!("http://127.0.0.1:{port}"), &exe).await?;
             println!("service: running on http://127.0.0.1:{port}/mcp");
+            println!("stdio clients: \"{}\" stdio", exe.display());
         }
         Cmd::Uninstall { purge } => {
             relay::install::autostart_off()?;

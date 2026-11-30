@@ -1,6 +1,6 @@
 # Relay: a provider-agnostic LLM agent MCP server
 
-Status: design, awaiting approval (2026-11-30)
+Status: built (R1-R4), 2026-11-30
 
 ## 1. Intent
 
@@ -439,6 +439,38 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
 - **Phase gate** (this replaces any other wording): `fake-cli` tests must pass; `provider_test` must pass for
   `claude`. Any other provider that can't run (no quota, Ollama server off, not
   signed in) is recorded as skipped with the reason, not a blocker.
+
+### Settled during the build (Claude's calls)
+- **Failures**: spawn failures and auth failures are treated like unreachable
+  (checked fresh, never benched); limit, timeout and error output are benched.
+  Limit, auth, unreachable and config failures may fall back even for a
+  provider without a `tool` marker (the model never ran).
+- **Processes**: children start with no console window; the Job Object is
+  terminated on cancel/timeout only, so background services a CLI starts
+  (OpenCode's) survive a normal exit. Placeholders inside shell strings use
+  `{name:sh}` quoting. `prompt = "arg"` over 24,000 chars fails with a clear
+  error (Windows command-line limit).
+- **Service**: autostart is `relayw.exe` (no window) from the HKCU Run key; it
+  restarts a crashed `relay serve`. Tasks active when the service stopped are
+  marked failed at startup (continue_task resumes them). `install` copies the
+  binaries to `%LOCALAPPDATA%\Relay\bin`.
+- **Caches**: `[check]` results 5 s, auth status 60 s, models per `refresh_h`.
+- **`ask`** without `cwd` runs in an empty `scratch` folder.
+- **Provider file additions**: `[output] done / model / error_text / context /
+  text_last`, `{schema_json}`, `parallel` (false = can't run twice),
+  `description`, `version`. Built-in parsers: `claude-jsonl` (reads
+  `CLAUDE_CONFIG_DIR`, finds `cwd` on any early line), `opencode-cli`,
+  `deepcode-jsonl`, `opencode-stats`.
+- **Starters as verified**: `claude` readonly = `--tools Read,Grep,Glob`;
+  `opencode` readonly = `--agent plan` (and `ask` falls to it);
+  `opencode-ollama` runs `--standalone` (the shared service ignores per-run
+  config); Ori 0.17.5 has no usage command, so `ori` has no `[usage]`.
+- **Structured output for tasks**: invalid answers are retried as turns in the
+  same session (kind `schema_retry`), then the task fails `schema_invalid`.
+- **Notices**: toasts use PowerShell's registered app id (no shortcut needed);
+  clicking opens the task log. MCP clients get results by `task_result wait_s`;
+  push is SSE `/events` + toast.
+- **Extra tools**: `task_decisions` (the audit log), `whoami`.
 
 ## 11. Left to the builder
 - Exact flags per starter CLI (verify against `--help`; Lumen's drivers in
