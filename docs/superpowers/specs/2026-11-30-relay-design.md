@@ -6,7 +6,7 @@ Status: design, awaiting approval (2026-11-30)
 
 One always-on local service that lets any MCP client (Claude Code, IDE plugins,
 Mochi, Lumen, scripts) use any LLM agent CLI on the PC (or on another machine
-over SSH / in WSL) through one interface: ask questions, run agent tasks that
+in WSL, or with models on a remote Ollama server) through one interface: ask questions, run agent tasks that
 read and modify files, resume, steer, hand off between providers, and see usage.
 
 Why: model lists and provider logic are hardcoded today (Mochi's `brain.json`,
@@ -70,7 +70,7 @@ name    = "claude"
 run     = ["claude", "-p", "--output-format", "stream-json", "--verbose", "{prompt}"]
 prompt  = "arg"                 # arg | stdin | file ({prompt_file})
 cwd     = "{cwd}"
-via     = "local"               # local | wsl | wsl:<distro> | ssh:<user@host>
+via     = "local"               # local | wsl | wsl:<distro>
 timeout_s   = 1800
 concurrency = 4                 # per-provider queue; 1 = one at a time
 env = { SOME_KEY = "cred:relay/some-key" }   # cred: = Windows Credential Manager
@@ -138,7 +138,9 @@ Placeholders: `{prompt} {prompt_file} {model} {cwd} {session} {path}
 | `opencode` | `opencode run -m {model} --format json` | models via `opencode models`, usage via `opencode stats --json`, `concurrency = 1`, cancel also interrupts its background server |
 | `ori` | `ori claude --model {model} -- -p …` (Windows `ori.exe`) | Claude Code harness on OpenRouter; models from OpenRouter catalog (`:free` first); usage via `ori operations usage --json` |
 | `deepcode` | `deepcode -x -p {prompt}` | continue via `deepcode -l`; models from `~/.deepcode/settings.json` |
-| `opencode-laptop` | as `opencode`, `via = "ssh:Laptop-arafeh@192.168.2.28"` | example of the SSH transport |
+| `ollama` | built-in runner `ollama-api` (HTTP, no CLI) | plain answers for `ask`; models from `/api/tags` |
+| `claude-ollama` | `claude -p …` with `ANTHROPIC_BASE_URL=http://127.0.0.1:11434` | Claude Code agent on this PC, model from Ollama (needs an Ollama version with the Anthropic API) |
+| `opencode-ollama` | `opencode run` with an Ollama provider in its config | OpenCode agent on this PC, model from Ollama |
 
 Exact flags for each starter are verified against the installed CLI during the
 build (each CLI's `--help`), and `provider_test` must pass for all of them.
@@ -150,9 +152,15 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
   `.exe`, and spawns directly with an argument vector.
 - **`via = "wsl"`**: `wsl.exe -e bash -lc '<quoted argv>'`; `cwd` mapped
   `C:\x` → `/mnt/c/x`.
-- **`via = "ssh:…"`**: `ssh -T <host> <quoted argv>` (key auth already works for
-  the laptop); `cwd` used as-is on the remote; long prompts piped through stdin.
-  `task_changes`/worktrees run their git commands over the same transport.
+- **Remote models, local agents** (user's decision): there is no SSH
+  transport for CLIs. Agents always run on this PC so their tools act here;
+  only the model may be remote. A provider can declare a `[tunnel]` that
+  Relay keeps alive while the provider is in use (restarts on drop, shown in
+  `providers`):
+  ```toml
+  [tunnel] run = ["ssh", "-N", "-L", "11434:127.0.0.1:11434", "<user@ollama-host>"]
+           check = "http://127.0.0.1:11434/api/version"
+  ```
 - Process tree is in a Windows Job Object so cancel kills everything.
 - `PWD` is forced to the real cwd (OpenCode trusts an inherited `PWD`).
 
@@ -162,7 +170,7 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
 # routes.toml
 [route.quick]   chain = ["opencode:opencode/*-free", "ori:*:free", "claude:claude-haiku-5-5"]
 [route.code]    chain = ["claude:claude-opus-5-5", "claude:claude-sonnet-5-5", "deepcode"]
-[route.cheap]   chain = ["opencode-laptop", "opencode", "deepcode"]
+[route.cheap]   chain = ["opencode-ollama", "opencode", "deepcode"]
 ```
 - A chain entry is `provider[:model-glob]`; globs expand against the
   discovered model list (so new free models join automatically; models that
@@ -186,6 +194,10 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
   state `needs_input` with the question, sends a completion-style notice, and
   waits for `respond`. Unanswered after `needs_input_timeout_s` (default 600)
   → deny. Providers without a hook can't ask; their mode flags decide.
+- **OpenCode and DeepCode** (user's decision): `max = "allow"`, and their
+  `auto` maps to their full-access flags (they have no real auto mode, and a
+  stricter fallback would leave headless runs unable to edit files). Their
+  `readonly` and `ask` still map to stricter flags where the CLI has them.
 - Every task records the effective mode and every `needs_input` decision in
   `relay.db` (audit).
 
@@ -289,7 +301,7 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 ## 9. Build phases (one PR each, branch `claude/<phase>`)
 
 1. **R1 Core**: service + HTTP MCP + stdio shim, keys, config loading,
-   provider files, spawning (npm-shim resolution, Job Objects, wsl/ssh
+   provider files, spawning (npm-shim resolution, Job Objects, wsl, tunnels
    transports), `providers`, `models`, `auth_status`, `ask`, routes, fallback,
    bench, limit detection, secrets, `provider_test`, starter providers,
    `install`.
@@ -308,7 +320,7 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 - Live smoke tests per real provider are `#[ignore]` and run manually
   (`cargo test -- --ignored live_`), each one prompt.
 - Each phase ends with `provider_test` passing for claude, opencode, ori,
-  deepcode and the SSH example.
+  deepcode and the Ollama starters.
 
 ## 10. Calls made by Claude (user may override)
 - Rust, `rmcp`, port 4791, data dir `%LOCALAPPDATA%\Relay`, name "Relay".
@@ -319,6 +331,27 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 - Missed schedule runs execute once at startup.
 - Outside git, `task_changes` uses a file-list snapshot; isolation requires git.
 - Repo starts local; GitHub remote created only when the user asks.
+
+### Settled after the builder check (Claude's calls)
+- **Child-agent access** (user's decision): `{relay_mcp_config}` gives the
+  task's CLI a per-task key with full tool access: it can `ask`, start its own
+  tasks on any provider and mode (up to each provider's `max`), and answer its
+  own prompts. Relay records lineage (`parent_task`), shows it in `tasks`,
+  and `cancel` on a parent cancels its children. No depth or count cap.
+- **Parsers**: simple outputs use the TOML field mappings; complex formats use
+  small built-in named parsers referenced from config
+  (`transcript = "claude-jsonl"`, `sessions = "opencode-cli"`,
+  `usage = "opencode-stats"` ...). Adding a provider still needs no code when
+  its formats are simple or match an existing parser.
+- **Tasks and turns**: `tasks` rows + `turns` rows. `task_result`,
+  `task_changes` and tokens default to the latest turn, with `all: true` for
+  the whole task. `continue_task` works on `done`, `failed` and `cancelled`
+  tasks that have a session id; it queues again; it stays pinned to the
+  provider/model that actually ran (after fallback), since sessions don't
+  move between providers (that's `handoff`).
+- **Phase gate**: `fake-cli` tests must pass; `provider_test` must pass for
+  `claude`. Any other provider that can't run (no quota, Ollama server off, not
+  signed in) is recorded as skipped with the reason, not a blocker.
 
 ## 11. Left to the builder
 - Exact flags per starter CLI (verify against `--help`; Lumen's drivers in
