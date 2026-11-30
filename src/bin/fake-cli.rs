@@ -157,6 +157,7 @@ fn main() {
         }
         println!("{answer}");
         println!("(model {model}, mode {mode})");
+        eprintln!("session {session} (continue it with --session {session})");
         return;
     }
 

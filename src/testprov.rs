@@ -115,7 +115,7 @@ pub async fn run(srv: &RelayServer, name: &str) -> Value {
     } else {
         steps.push(step("text", "warn", format!("answer parsed but didn't say pong: {short:?}")));
     }
-    if !p.output.session.is_empty() {
+    if !p.output.session.is_empty() || p.output.session_regex.is_some() {
         match &out.session {
             Some(s) => steps.push(step("session", "ok", s.clone())),
             None => steps.push(step("session", "fail", "no session id parsed (check [output] session)")),

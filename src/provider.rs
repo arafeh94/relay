@@ -130,6 +130,9 @@ pub struct OutputSec {
     pub model: OneOrMany,
     /// Use only the last `text` value (e.g. OpenCode's final step) instead of joining all.
     pub text_last: bool,
+    /// Regex (first group) that finds the session id in stdout or stderr, for
+    /// CLIs that only print it as text.
+    pub session_regex: Option<String>,
 }
 
 impl Default for OutputSec {
@@ -148,6 +151,7 @@ impl Default for OutputSec {
             tool: OneOrMany::default(),
             model: OneOrMany::default(),
             text_last: false,
+            session_regex: None,
         }
     }
 }
@@ -460,7 +464,8 @@ fn validate(p: &Provider, text: &str, file_stem: Option<&str>) -> Result<()> {
         .limits
         .iter()
         .flat_map(|l| l.patterns.iter().chain(l.reset.iter()))
-        .chain(p.models.iter().flat_map(|m| m.free.iter().chain(m.exclude.iter())));
+        .chain(p.models.iter().flat_map(|m| m.free.iter().chain(m.exclude.iter())))
+        .chain(p.output.session_regex.iter());
     for r in regexes {
         regex::RegexBuilder::new(r)
             .case_insensitive(true)
