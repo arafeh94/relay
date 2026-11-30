@@ -72,6 +72,9 @@ prompt  = "arg"                 # arg | stdin | file ({prompt_file})
 cwd     = "{cwd}"
 timeout_s   = 1800
 concurrency = 4                 # per-provider queue; 1 = one at a time
+path_map  = { "C:\\" = "/mnt/c/" }   # optional prefix rewrite for every path placeholder
+relay_url = "http://172.x.x.1:4791"   # optional: address the CLI uses to call back into Relay
+                                # (Relay also listens there when set)
 env = { SOME_KEY = "cred:relay/some-key" }   # cred: = Windows Credential Manager
 
 [model]       args = ["--model", "{model}"]
@@ -134,7 +137,7 @@ Placeholders: `{prompt} {prompt_file} {model} {cwd} {session} {path}
 | Provider | Run | Notes |
 |---|---|---|
 | `claude` | `claude -p --output-format stream-json` | full feature set (resume, btw, steer, schema, needs_input, sessions from files) |
-| `opencode` | `opencode run -m {model} --format json` | models via `opencode models`, usage via `opencode stats --json`, `concurrency = 1`, cancel also interrupts its background server |
+| `opencode` | `opencode run -m {model} --format json` | models via `opencode models`, usage via `opencode stats --json`, `concurrency = 1`, `[cancel]` interrupts its background server |
 | `ori` | `ori claude --model {model} -- -p …` (Windows `ori.exe`) | Claude Code harness on OpenRouter; models from OpenRouter catalog (`:free` first); usage via `ori operations usage --json` |
 | `deepcode` | `deepcode -x -p {prompt}` | continue via `deepcode -l`; models from `~/.deepcode/settings.json` |
 | `ollama` | built-in runner `ollama-api` (HTTP, no CLI) | plain answers for `ask`; models from `/api/tags` |
@@ -152,8 +155,11 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
 - **No special transports** (user's decision): `run` is whatever command the
   user gives. Running a CLI inside WSL, a container or anything else is just
   part of that command (e.g. `["wsl", "-e", "bash", "-lc", "cd "$(wslpath '{cwd}')" && ori …"]`);
-  Relay treats it like any other command. `provider_add` asks for the full
+  Relay treats it like any other command. The `relay-provider` skill asks for the full
   command.
+- `[cancel] run = [...]` (optional) runs after the process-tree kill, for
+  CLIs whose work outlives the client (OpenCode's server, processes inside
+  WSL). Placeholders: `{session} {task} {pid}`.
 - **Remote models, local agents** (user's decision): there is no SSH
   transport for CLIs. Agents always run on this PC so their tools act here;
   only the model may be remote. A provider can declare a `[tunnel]` that
@@ -213,7 +219,7 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
 | `auth_status` | `provider?` | signed in or not; the login command to run if not |
 | `usage` | `provider?`, `days?` | provider's own usage report (normalized `{plan, bars, rows, note}`) + Relay's per-call log (calls, duration, tokens) |
 | `provider_test` | `provider` | step-by-step check: binary found, auth, one tiny prompt, output parsed (text, session, tokens) |
-| `provider_add` | `name`, `command` | runs `<command> --help`, drafts a provider file, runs `provider_test` on it, saves only if it passes (returns the draft either way) |
+| `provider_save` | `name`, `toml` | validates the file's format and saves it (does not run anything) |
 | `cli_extras` | `provider` | the CLI's own skills / MCP servers / agents (its `[extras]` command) |
 | `unbench` | `provider`, `model?` | clears the bench |
 
@@ -231,7 +237,7 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
 | `task_log` | `task_id`, `since?` | live output lines since a cursor |
 | `task_changes` | `task_id`, `diff?` | files added/modified/deleted (git snapshot before vs after), optional diff |
 | `tasks` | `state?`, `limit?` | recent tasks |
-| `cancel` | `task_id` | kills the whole process tree (and the CLI's server-side run if declared) |
+| `cancel` | `task_id` | kills the whole process tree then runs the provider's `[cancel]` command if declared |
 | `continue_task` | `task_id`, `prompt` | new turn in the same session (`[resume]`) → same `task_id`, new turn |
 | `steer` | `task_id`, `message` | injects into the running turn (`stdin-jsonl`) or queues for the next turn |
 | `btw` | `task_id`, `question` | side answer from a forked session; without `[btw]`, a fresh `ask` given the task's output |
@@ -313,7 +319,16 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 3. **R3 Sessions & control**: `sessions`, `resume_session`, `transcript`,
    `btw`, `steer`, `slash`, `handoff`, context meter + auto-compact,
    attachments, structured output, `usage`.
-4. **R4 Extras**: scheduling, `provider_add`, `cli_extras`.
+4. **R4 Extras**: scheduling, `cli_extras`, the `relay-provider` skill.
+
+### The `relay-provider` skill
+Shipped in the repo (`skills/relay-provider/SKILL.md`) and installed for
+Claude Code by `relay install`. The calling agent, not Relay, does the work:
+ask the user for the full command (WSL, containers, env included), read the
+CLI's `--help`, draft the TOML (model flag, output parsing, resume, sessions,
+`path_map`, `relay_url`, `[cancel]`, `[tunnel]` as needed), show it, apply
+the user's changes, `provider_save`, then `provider_test`. It reports success
+only when `provider_test` passes. Relay never calls a model to add a provider.
 
 ### Testing
 - A `fake-cli` test binary in the repo, scripted by env/args to emit text,
