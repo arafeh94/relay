@@ -39,12 +39,19 @@ error      = "is_error"
 error_text = "type=result:result"
 tool       = "message.content[].type=tool_use"
 
+# Claude Code's own "auto" mode needs an Anthropic model to judge commands,
+# so auto here is acceptEdits: file edits go ahead, anything else (shell
+# commands) asks you through Relay (needs_input). allow skips all prompts.
 [permissions]
-max      = "auto"
+max      = "allow"
 readonly = ["--tools", "Read,Grep,Glob"]
 ask      = ["--permission-mode", "default"]
 auto     = ["--permission-mode", "acceptEdits"]
 allow    = ["--permission-mode", "bypassPermissions"]
+
+[needs_input]
+mode = "permission-prompt-tool"
+args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
 
 [resume]
 args = ["--resume", "{session}"]

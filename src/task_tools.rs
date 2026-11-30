@@ -275,7 +275,7 @@ impl RelayServer {
         let children: Vec<Value> = self.app.db.task_children(&row.id).unwrap_or_default().iter().map(|c| json!({"task_id": c.id, "state": c.state})).collect();
         let last = turns.last();
         to_json(json!({
-            "task_id": row.id, "state": row.state, "provider": row.provider, "model": row.model, "mode": row.mode,
+            "task_id": row.id, "state": row.state, "provider": row.provider, "model": row.model, "mode": row.mode, "mode_requested": row.mode_req,
             "cwd": row.cwd, "branch": row.branch, "session": row.session, "parent": row.parent, "children": children,
             "elapsed_s": elapsed, "turns": turns.len(), "turn_state": last.map(|t| &t.state),
             "queue_position": position, "context": context_meter(&self.app, &row, &turns),
