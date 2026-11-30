@@ -67,16 +67,39 @@ pub fn init_data(paths: &Paths) -> Result<Vec<String>> {
     Ok(report)
 }
 
-fn relayw_path() -> Result<PathBuf> {
+/// Copy relay.exe (and relayw.exe next to it) into <data>in so autostart
+/// doesn't point into a build folder. Returns the installed relay.exe.
+pub fn install_bins(paths: &Paths) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    let w = exe.with_file_name("relayw.exe");
-    Ok(if w.exists() { w } else { exe })
+    let bin = paths.root.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let target = bin.join("relay.exe");
+    let same = std::fs::canonicalize(&exe).ok() == std::fs::canonicalize(&target).ok();
+    if !same {
+        for name in ["relay.exe", "relayw.exe"] {
+            let src = exe.with_file_name(name);
+            if src.exists() {
+                let dst = bin.join(name);
+                // A running copy can't be overwritten, but it can be renamed away.
+                if dst.exists() && std::fs::remove_file(&dst).is_err() {
+                    let _ = std::fs::rename(&dst, bin.join(format!("{name}.old-{}", std::process::id())));
+                }
+                std::fs::copy(&src, &dst).with_context(|| format!("copying {name} to {}", bin.display()))?;
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn relayw_path(relay_exe: &Path) -> PathBuf {
+    let w = relay_exe.with_file_name("relayw.exe");
+    if w.exists() { w } else { relay_exe.to_path_buf() }
 }
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
-pub fn autostart_on() -> Result<String> {
-    let w = relayw_path()?;
+pub fn autostart_on(relay_exe: &Path) -> Result<String> {
+    let w = relayw_path(relay_exe);
     let cmd = if w.file_name().and_then(|n| n.to_str()) == Some("relayw.exe") {
         format!("\"{}\"", w.display())
     } else {
