@@ -103,6 +103,11 @@ pub struct RunRequest {
     pub timeout: Duration,
     /// Field spec for native structured output (from `[schema] result`).
     pub structured_spec: Option<String>,
+    /// Run under a detached agent host using this folder (tasks), so the run
+    /// survives a Relay restart. None = run directly (one-shot calls).
+    pub host_dir: Option<PathBuf>,
+    /// Extra notes kept with a hosted run (mode, turn) for reattaching.
+    pub meta: Value,
 }
 
 pub struct RunControl {
@@ -282,7 +287,7 @@ impl OutState {
     }
 }
 
-fn user_message(text: &str, extra: &[Value]) -> String {
+pub fn user_message(text: &str, extra: &[Value]) -> String {
     let mut content = vec![json!({"type": "text", "text": text})];
     content.extend(extra.iter().cloned());
     let msg = json!({"type": "user", "message": {"role": "user", "content": content}});
@@ -300,13 +305,18 @@ fn tail(s: &str, n: usize) -> String {
     s[i..].to_string()
 }
 
-/// Run one provider call to completion.
-pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
-    if req.provider.is_builtin_runner() {
-        return crate::ollama::run(req, ctl).await;
-    }
-    let started = Instant::now();
-    let started_wall = std::time::SystemTime::now() - Duration::from_secs(2);
+/// A prepared command: argv, env, and what goes to stdin.
+pub struct Launch {
+    pub p: Arc<Provider>,
+    pub vars: Vars,
+    pub argv: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Text written to stdin first (None = stdin is not used).
+    pub first_input: Option<String>,
+    pub stdin_mode: PromptMode,
+}
+
+pub fn prepare(req: &RunRequest) -> Result<Launch, Outcome> {
     let p = req.provider.clone();
     let mut vars = base_vars(&p, req.model.as_deref(), &req.cwd);
     for (k, v) in &req.vars {
@@ -317,42 +327,222 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
         let f = req.work_dir.join("prompt.txt");
         let _ = std::fs::create_dir_all(&req.work_dir);
         if let Err(e) = std::fs::write(&f, &req.prompt) {
-            return Outcome::fail(FailKind::Config, format!("can't write prompt file: {e}"));
+            return Err(Outcome::fail(FailKind::Config, format!("can't write prompt file: {e}")));
         }
         vars.set("prompt_file", f.to_string_lossy());
     }
     if p.prompt == PromptMode::Arg && req.prompt.len() > MAX_ARG_PROMPT {
-        return Outcome::fail(
+        return Err(Outcome::fail(
             FailKind::Config,
             format!(
                 "prompt is {} chars, too long for a command-line argument on Windows; set prompt = \"stdin\" or \"file\" in {}.toml",
                 req.prompt.len(),
                 p.name
             ),
-        );
+        ));
     }
-    let argv = match build_argv(&req, &vars) {
-        Ok(a) => a,
-        Err(e) => return Outcome::fail(FailKind::Config, format!("{e:#}")),
-    };
-    let mut env = match provider_env(&p, &vars) {
-        Ok(e) => e,
-        Err(e) => return Outcome::fail(FailKind::Config, format!("{e:#}")),
-    };
+    let argv = build_argv(req, &vars).map_err(|e| Outcome::fail(FailKind::Config, format!("{e:#}")))?;
+    let mut env = provider_env(&p, &vars).map_err(|e| Outcome::fail(FailKind::Config, format!("{e:#}")))?;
     env.extend(req.env.clone());
-    let mut cmd = match spawn::command(&argv, &req.cwd, &env) {
+    let first_input = match p.prompt {
+        PromptMode::StdinJsonl => Some(user_message(&req.prompt, &req.extra_blocks)),
+        PromptMode::Stdin => Some(req.prompt.clone()),
+        _ => None,
+    };
+    Ok(Launch { stdin_mode: p.prompt, p, vars, argv, env, first_input })
+}
+
+/// Parses a CLI's stdout (line by line) into an Outcome. Shared by the direct
+/// runner, the agent host and reattaching after a Relay restart.
+pub struct Parser {
+    st: OutState,
+    format: String,
+    raw_all: String,
+    raw_tail: String,
+    any_output: bool,
+}
+
+impl Parser {
+    pub fn new(p: &Provider, structured_spec: Option<&str>) -> Parser {
+        let mut st = OutState::new(p);
+        st.structured_spec = structured_spec.map(FieldSpec::parse);
+        Parser { st, format: p.output.format.clone(), raw_all: String::new(), raw_tail: String::new(), any_output: false }
+    }
+
+    pub fn session(&self) -> Option<&str> {
+        self.st.session_id.as_deref()
+    }
+
+    /// Feed one stdout line (with or without its newline). Returns true on the
+    /// `done` event. `log`/`on_session` may be None (e.g. replaying old output).
+    pub fn feed(&mut self, text: &str, log: Option<&LogSink>, on_session: Option<&Arc<dyn Fn(&str) + Send + Sync>>) -> bool {
+        let emit = |stream: &str, t: &str| {
+            if let Some(l) = log {
+                l(stream, t);
+            }
+        };
+        if !text.trim().is_empty() {
+            self.any_output = true;
+        }
+        self.raw_tail = tail(&(std::mem::take(&mut self.raw_tail) + text + if text.ends_with('\n') { "" } else { "\n" }), 8192);
+        match self.format.as_str() {
+            "jsonl" => {
+                let t = text.trim();
+                match serde_json::from_str::<Value>(t) {
+                    Ok(ev) => {
+                        emit("event", t);
+                        let before = self.st.session_id.clone();
+                        let (pieces, done) = self.st.on_event(&ev);
+                        if self.st.session_id != before {
+                            if let (Some(cb), Some(s)) = (on_session, &self.st.session_id) {
+                                cb(s);
+                            }
+                        }
+                        for piece in pieces {
+                            emit("text", &piece);
+                        }
+                        return done;
+                    }
+                    Err(_) => {
+                        if !t.is_empty() {
+                            emit("text", &format!("{t}\n"));
+                        }
+                    }
+                }
+            }
+            "json" => self.raw_all.push_str(&format!("{}\n", text.trim_end_matches(['\r', '\n']))),
+            _ => {
+                let line = format!("{}\n", text.trim_end_matches(['\r', '\n']));
+                self.raw_all.push_str(&line);
+                emit("text", &line);
+            }
+        }
+        false
+    }
+
+    /// Build the outcome once the process is gone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        mut self,
+        p: &Provider,
+        vars: &Vars,
+        timeout: Duration,
+        end: Option<FailKind>,
+        exit_ok: bool,
+        exit_code: Option<i32>,
+        stderr_text: &str,
+        duration_ms: u64,
+        started_wall: std::time::SystemTime,
+    ) -> Outcome {
+        let st = &mut self.st;
+        if self.format == "json" {
+            match serde_json::from_str::<Value>(self.raw_all.trim()) {
+                Ok(ev) => {
+                    st.on_event(&ev);
+                }
+                Err(_) => st.answer.push(self.raw_all.trim().to_string()),
+            }
+        } else if self.format == "text" {
+            st.answer.push(self.raw_all.trim().to_string());
+        }
+        let mut out = Outcome {
+            answer: st.final_answer(),
+            session: st.session_id.clone(),
+            model: st.model_id.clone().or_else(|| vars.get("model").cloned()),
+            tokens_in: st.tokens_in,
+            tokens_out: st.tokens_out,
+            context: st.ctx.filter(|c| *c > 0),
+            tool_seen: st.tool_seen,
+            any_output: self.any_output,
+            exit_code,
+            duration_ms,
+            failure: None,
+            structured: st.structured.clone(),
+            stderr_tail: tail(stderr_text, 4000),
+        };
+        if out.session.is_none() {
+            if let Some(re) = p.output.session_regex.as_deref().and_then(|r| regex::Regex::new(r).ok()) {
+                let hay = format!("{}\n{stderr_text}", self.raw_tail);
+                out.session = re.captures(&hay).and_then(|c| c.get(1).or_else(|| c.get(0))).map(|m| m.as_str().to_string());
+            }
+        }
+        if out.session.is_none() {
+            if let Some(pat) = p.output.session_file.as_deref().and_then(|g| vars.subst(g).ok()) {
+                out.session = newest_session_file(&pat, started_wall);
+            }
+        }
+        if let Some(kind) = end {
+            let msg = match kind {
+                FailKind::Timeout => format!("timed out after {}s", timeout.as_secs()),
+                FailKind::Error => "the agent host stopped unexpectedly".to_string(),
+                _ => "cancelled".to_string(),
+            };
+            out.failure = Some(Failure { kind, message: msg });
+            return out;
+        }
+        if st.is_error || !exit_ok || (!self.any_output && out.answer.is_empty()) {
+            let mut msg = if !st.err_text.is_empty() {
+                st.err_text.join(" ")
+            } else if st.is_error && !out.answer.is_empty() {
+                out.answer.clone()
+            } else {
+                let lines: Vec<&str> = stderr_text.lines().filter(|l| !l.trim().is_empty()).collect();
+                let last = lines[lines.len().saturating_sub(3)..].join(" ");
+                if !last.is_empty() {
+                    last
+                } else if !out.answer.is_empty() {
+                    tail(&out.answer, 500)
+                } else {
+                    match out.exit_code {
+                        Some(c) => format!("exited with code {c} and no output"),
+                        None => "exited with no output".to_string(),
+                    }
+                }
+            };
+            msg = tail(msg.trim(), 1500);
+            let haystack = format!("{msg}\n{}\n{}\n{}", out.answer, stderr_text, self.raw_tail);
+            let kind = match &p.limits {
+                Some(l) if matcher::is_limit(&l.patterns, &haystack) => FailKind::Limit {
+                    reset: l.reset.as_deref().and_then(|r| matcher::parse_reset(r, &haystack, Utc::now())),
+                },
+                _ => FailKind::Error,
+            };
+            out.failure = Some(Failure { kind, message: msg });
+        }
+        out
+    }
+}
+
+/// Run one provider call to completion. Tasks (with `host_dir`) run under a
+/// detached agent host so they survive a Relay restart; one-shot calls run directly.
+pub async fn run(req: RunRequest, ctl: RunControl) -> Outcome {
+    if req.provider.is_builtin_runner() {
+        return crate::ollama::run(req, ctl).await;
+    }
+    let launch = match prepare(&req) {
+        Ok(l) => l,
+        Err(o) => return o,
+    };
+    match req.host_dir.clone() {
+        Some(dir) => crate::host::run_hosted(&req, launch, ctl, &dir).await,
+        None => run_direct(&req, launch, ctl).await,
+    }
+}
+
+async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Outcome {
+    let started = Instant::now();
+    let started_wall = std::time::SystemTime::now() - Duration::from_secs(2);
+    let p = launch.p.clone();
+    let mut cmd = match spawn::command(&launch.argv, &req.cwd, &launch.env) {
         Ok(c) => c,
         Err(e) => return Outcome::fail(FailKind::Unreachable, format!("{e:#}")),
     };
-    let use_stdin = matches!(p.prompt, PromptMode::Stdin | PromptMode::StdinJsonl);
-    cmd.stdin(if use_stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+    cmd.stdin(if launch.first_input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => {
-            return Outcome::fail(FailKind::Unreachable, format!("can't start {}: {e}", argv[0]));
-        }
+        Err(e) => return Outcome::fail(FailKind::Unreachable, format!("can't start {}: {e}", launch.argv[0])),
     };
     let job = Job::new().ok();
     if let Some(pid) = child.id() {
@@ -363,22 +553,14 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
             cb(pid);
         }
     }
-    let log = ctl.log.clone();
-    let emit = |stream: &str, text: &str| {
-        if let Some(l) = &log {
-            l(stream, text);
-        }
-    };
 
     // stdin: prompt, then steering messages until the done event (stdin-jsonl).
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
     let mut steer = ctl.steer.take();
     let stdin_task = child.stdin.take().map(|mut stdin| {
-        let mode = p.prompt;
-        let prompt = req.prompt.clone();
-        let extra = req.extra_blocks.clone();
+        let mode = launch.stdin_mode;
+        let first = launch.first_input.clone().unwrap_or_default();
         tokio::spawn(async move {
-            let first = if mode == PromptMode::StdinJsonl { user_message(&prompt, &extra) } else { prompt };
             if stdin.write_all(first.as_bytes()).await.is_err() {
                 return;
             }
@@ -426,12 +608,7 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
         String::from_utf8_lossy(&buf).into_owned()
     });
 
-    let mut st = OutState::new(&p);
-    st.structured_spec = req.structured_spec.as_deref().map(FieldSpec::parse);
-    let format = p.output.format.clone();
-    let mut raw_all = String::new(); // json / text formats
-    let mut raw_tail = String::new();
-    let mut any_output = false;
+    let mut parser = Parser::new(&p, req.structured_spec.as_deref());
     let mut close_tx = Some(close_tx);
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -448,33 +625,8 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
                     Ok(_) => {}
                 }
                 let text = String::from_utf8_lossy(&line).into_owned();
-                if !text.trim().is_empty() { any_output = true; }
-                raw_tail = tail(&(raw_tail + &text), 8192);
-                match format.as_str() {
-                    "jsonl" => {
-                        let t = text.trim();
-                        match serde_json::from_str::<Value>(t) {
-                            Ok(ev) => {
-                                emit("event", t);
-                                let before = st.session_id.clone();
-                                let (pieces, done) = st.on_event(&ev);
-                                if st.session_id != before {
-                                    if let (Some(cb), Some(s)) = (&ctl.on_session, &st.session_id) {
-                                        cb(s);
-                                    }
-                                }
-                                for piece in pieces { emit("text", &piece); }
-                                if done {
-                                    if let Some(tx) = close_tx.take() { let _ = tx.send(()); }
-                                }
-                            }
-                            Err(_) => {
-                                if !t.is_empty() { emit("text", &format!("{t}\n")); }
-                            }
-                        }
-                    }
-                    "json" => { raw_all.push_str(&text); }
-                    _ => { raw_all.push_str(&text); emit("text", &text); }
+                if parser.feed(&text, ctl.log.as_ref(), ctl.on_session.as_ref()) {
+                    if let Some(tx) = close_tx.take() { let _ = tx.send(()); }
                 }
             }
             _ = &mut deadline => {
@@ -510,89 +662,18 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
     if let Some(t) = stdin_task {
         t.abort();
     }
-    let stderr_text = tokio::time::timeout(Duration::from_secs(5), err_task)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
-
-    if format == "json" {
-        match serde_json::from_str::<Value>(raw_all.trim()) {
-            Ok(ev) => {
-                st.on_event(&ev);
-            }
-            Err(_) => st.answer.push(raw_all.trim().to_string()),
-        }
-    } else if format == "text" {
-        st.answer.push(raw_all.trim().to_string());
-    }
-
-    let mut out = Outcome {
-        answer: st.final_answer(),
-        session: st.session_id.clone(),
-        model: st.model_id.clone().or_else(|| vars.get("model").cloned()),
-        tokens_in: st.tokens_in,
-        tokens_out: st.tokens_out,
-        context: st.ctx.filter(|c| *c > 0),
-        tool_seen: st.tool_seen,
-        any_output,
-        exit_code: status.and_then(|s| s.code()),
-        duration_ms: started.elapsed().as_millis() as u64,
-        failure: None,
-        structured: st.structured.clone(),
-        stderr_tail: tail(&stderr_text, 4000),
-    };
-    if out.session.is_none() {
-        if let Some(re) = p.output.session_regex.as_deref().and_then(|r| regex::Regex::new(r).ok()) {
-            let hay = format!("{raw_tail}
-{stderr_text}");
-            out.session = re.captures(&hay).and_then(|c| c.get(1).or_else(|| c.get(0))).map(|m| m.as_str().to_string());
-        }
-    }
-    if out.session.is_none() {
-        if let Some(pat) = p.output.session_file.as_deref().and_then(|g| vars.subst(g).ok()) {
-            out.session = newest_session_file(&pat, started_wall);
-        }
-    }
-    let exit_ok = status.map(|s| s.success()).unwrap_or(false);
-    if let Some(kind) = end {
-        let msg = match kind {
-            FailKind::Timeout => format!("timed out after {}s", req.timeout.as_secs()),
-            _ => "cancelled".to_string(),
-        };
-        out.failure = Some(Failure { kind, message: msg });
-        return out;
-    }
-    if st.is_error || !exit_ok || (!any_output && out.answer.is_empty()) {
-        let mut msg = if !st.err_text.is_empty() {
-            st.err_text.join(" ")
-        } else if st.is_error && !out.answer.is_empty() {
-            out.answer.clone()
-        } else {
-            let lines: Vec<&str> = stderr_text.lines().filter(|l| !l.trim().is_empty()).collect();
-            let last = lines[lines.len().saturating_sub(3)..].join(" ");
-            if !last.is_empty() {
-                last
-            } else if !out.answer.is_empty() {
-                tail(&out.answer, 500)
-            } else {
-                match out.exit_code {
-                    Some(c) => format!("exited with code {c} and no output"),
-                    None => "exited with no output".to_string(),
-                }
-            }
-        };
-        msg = tail(msg.trim(), 1500);
-        let haystack = format!("{msg}\n{}\n{}\n{}", out.answer, stderr_text, raw_tail);
-        let kind = match &p.limits {
-            Some(l) if matcher::is_limit(&l.patterns, &haystack) => FailKind::Limit {
-                reset: l.reset.as_deref().and_then(|r| matcher::parse_reset(r, &haystack, Utc::now())),
-            },
-            _ => FailKind::Error,
-        };
-        out.failure = Some(Failure { kind, message: msg });
-    }
-    out
+    let stderr_text = tokio::time::timeout(Duration::from_secs(5), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    parser.finish(
+        &p,
+        &launch.vars,
+        req.timeout,
+        end,
+        status.map(|s| s.success()).unwrap_or(false),
+        status.and_then(|s| s.code()),
+        &stderr_text,
+        started.elapsed().as_millis() as u64,
+        started_wall,
+    )
 }
 
 /// Stem of the newest file matching `pattern` (case-insensitive, `~` = home)
@@ -631,6 +712,8 @@ mod tests {
             work_dir: PathBuf::from("."),
             timeout: Duration::from_secs(1),
             structured_spec: None,
+            host_dir: None,
+            meta: Value::Null,
         };
         let mut v = base_vars(&p, None, &req.cwd);
         v.set("session", "s1").set("prompt", "hi");

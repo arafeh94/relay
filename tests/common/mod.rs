@@ -118,6 +118,7 @@ impl H {
             unsafe {
                 std::env::set_var("RELAY_SECRETS_FILE", f);
                 std::env::set_var("RELAY_NO_TOAST", "1");
+                std::env::set_var("RELAY_EXE", env!("CARGO_BIN_EXE_relay"));
             }
         });
         let dir = tmpdir("home");

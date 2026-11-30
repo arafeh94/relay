@@ -437,6 +437,15 @@ impl App {
         Ok(Slot { app: self.clone(), provider: p.name.clone(), task: task.into(), borrowed: false })
     }
 
+    /// Take a slot without waiting (a reattached task is already running).
+    pub fn force_slot(self: &Arc<Self>, p: &Provider, task: &str) -> Slot {
+        self.ext.queues.lock().unwrap().entry(p.name.clone()).or_default().running += 1;
+        if let Some(l) = self.ext.get_live(task) {
+            *l.slot.lock().unwrap() = Some(p.name.clone());
+        }
+        Slot { app: self.clone(), provider: p.name.clone(), task: task.into(), borrowed: false }
+    }
+
     pub fn set_state(&self, id: &str, state: &str) {
         let _ = self.db.task_set(id, "state", Some(state));
         self.ext.bump();
@@ -514,7 +523,12 @@ pub async fn run_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan:
             Box::pin(async move { run_one(app, task, n, prompt, resume, continue_last, cwd, dir, live, prep, t, choice).await })
         })
         .await;
+    finish_turn(app, task, n, row, res).await;
+}
 
+/// Everything after a turn's run: snapshot, records, schema retries,
+/// auto-compact, final state and notice. Also used after reattaching.
+pub async fn finish_turn(app: Arc<App>, task: String, n: i64, row: TaskRow, res: Result<crate::app::ExecResult, String>) {
     let after = {
         let c = PathBuf::from(&row.cwd);
         tokio::task::spawn_blocking(move || changes::snapshot(&c)).await.ok().and_then(|r| r.ok())
@@ -590,6 +604,162 @@ Reply again with only the corrected JSON value."));
     notice(&app, &task, state, answer, error);
 }
 
+/// Logs (secrets redacted), cancel, steering, pid and session callbacks for a task run.
+fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir: &std::path::Path, steer: Option<mpsc::UnboundedReceiver<String>>) -> RunControl {
+    let out_log = dir.join("output.log");
+    let ev_log = dir.join("events.jsonl");
+    let secrets: Vec<String> = p
+        .env
+        .values()
+        .filter(|v| v.starts_with("cred:"))
+        .filter_map(|v| crate::secrets::resolve(v).ok())
+        .filter(|s| s.len() >= 4)
+        .collect();
+    let redact = move |s: &str| -> String {
+        let mut s = s.to_string();
+        for x in &secrets {
+            s = s.replace(x.as_str(), "[redacted]");
+        }
+        s
+    };
+    let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
+        let text = redact(text);
+        match stream {
+            "event" => append(&ev_log, &format!("{text}\n")),
+            "stderr" => append(&out_log, &text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>()),
+            _ => append(&out_log, &text),
+        }
+    });
+    let live2 = live.clone();
+    RunControl {
+        cancel: live.cancel.child_token(),
+        steer,
+        log: Some(log),
+        on_pid: Some(Box::new(move |pid| {
+            *live2.pid.lock().unwrap() = Some(pid);
+        })),
+        extend: Some(live.extend.subscribe()),
+        on_session: Some({
+            let (app, task) = (app.clone(), task.to_string());
+            Arc::new(move |s: &str| {
+                let _ = app.db.task_set(&task, "session", Some(s));
+            })
+        }),
+    }
+}
+
+/// Pick a task back up after a Relay restart: its agent host kept running
+/// (or finished meanwhile); follow its files to the end and finish the turn.
+async fn reattach_turn(app: Arc<App>, row: TaskRow, n: i64, host: PathBuf) {
+    let task = row.id.clone();
+    let fail = |msg: String| {
+        let (app, task) = (app.clone(), task.clone());
+        async move {
+            let _ = app.db.task_set(&task, "error", Some(&msg));
+            let _ = app.db.turn_set(&task, n, "state", Some("failed"));
+            app.set_state(&task, "failed");
+        }
+    };
+    let Some(meta) = crate::host::load_meta(&host) else {
+        return fail("relay restarted and the task's run notes are missing".into()).await;
+    };
+    let p = match app.config().provider(&meta.provider) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("relay restarted and can't reattach: {e}")).await,
+    };
+    let live = app.ext.live(&task);
+    let slot = app.force_slot(&p, &task);
+    app.set_state(&task, "running");
+    append(&app.paths.task_dir(&task).join("output.log"), "\n[relay restarted; reattached to the running agent]\n");
+    let steer_rx = if p.steer.as_ref().map(|s| s.mode.as_str()) == Some("stdin-jsonl") {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *live.steer_tx.lock().unwrap() = Some(tx);
+        Some(rx)
+    } else {
+        None
+    };
+    let dir = app.paths.task_dir(&task);
+    let ctl = task_control(&app, &task, &p, &live, &dir, steer_rx);
+    let replay = (
+        std::fs::metadata(host.join("stdout.log")).map(|m| m.len()).unwrap_or(0),
+        std::fs::metadata(host.join("stderr.log")).map(|m| m.len()).unwrap_or(0),
+    );
+    let cwd = PathBuf::from(&meta.cwd);
+    let vars = run::base_vars(&p, meta.model.as_deref(), &cwd);
+    let out = crate::host::collect(&host, &p, &vars, &meta, ctl, replay).await;
+    drop(slot);
+    if out.failure.as_ref().is_some_and(|f| f.kind == FailKind::Cancelled) {
+        let pid = *live.pid.lock().unwrap();
+        let session = out.session.clone().or_else(|| app.db.task_get(&task).ok().flatten().and_then(|r| r.session));
+        run_cancel_cmd(&p, &task, session.as_deref(), pid).await;
+    }
+    let model = out.model.clone().or(meta.model.clone());
+    let _ = app.db.log_call(&crate::db::CallRow {
+        provider: p.name.clone(),
+        model: model.clone().unwrap_or_default(),
+        kind: "task".into(),
+        task_id: Some(task.clone()),
+        duration_ms: out.duration_ms as i64,
+        tokens_in: out.tokens_in as i64,
+        tokens_out: out.tokens_out as i64,
+        ok: out.ok(),
+        error: out.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message)),
+    });
+    let mode = meta.extra.get("mode").and_then(|m| m.as_str()).and_then(|m| Mode::parse(m).ok());
+    let res = Ok(crate::app::ExecResult {
+        outcome: out,
+        provider: p.name.clone(),
+        model,
+        mode,
+        skipped: vec![],
+        note: Some("reattached after a Relay restart".into()),
+    });
+    finish_turn(app, task, n, row, res).await;
+}
+
+/// Start a turn again that was still waiting in a queue when Relay stopped.
+async fn requeue(app: Arc<App>, row: TaskRow, turn: TurnRow) {
+    let cfg = app.config();
+    let mode = row.mode_req.as_deref().and_then(|m| Mode::parse(m).ok());
+    let attachments: Vec<crate::tools::Attachment> = row
+        .attachments
+        .as_deref()
+        .and_then(|a| serde_json::from_str::<Vec<String>>(a).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| crate::tools::Attachment { path })
+        .collect();
+    let schema = row.schema.as_deref().and_then(|s| serde_json::from_str(s).ok());
+    let prep = match crate::features::Prepared::new(attachments, schema) {
+        Ok(p) => Arc::new(p),
+        Err(e) => {
+            let _ = app.db.task_set(&row.id, "error", Some(&format!("relay restarted and can't requeue: {e}")));
+            app.set_state(&row.id, "failed");
+            return;
+        }
+    };
+    let plan = if turn.n == 1 {
+        match app.targets(&cfg, row.req_provider.as_deref(), row.req_model.as_deref(), row.route.as_deref()).await {
+            Ok((targets, skips, direct)) => TurnPlan { targets, skips, direct, mode, resume: row.session.clone().filter(|_| row.adopted), continue_last: false, prep },
+            Err(e) => {
+                let _ = app.db.task_set(&row.id, "error", Some(&format!("relay restarted and can't requeue: {e}")));
+                app.set_state(&row.id, "failed");
+                return;
+            }
+        }
+    } else {
+        let Some(p) = row.provider.as_ref().and_then(|n| cfg.providers.get(n).cloned()) else {
+            let _ = app.db.task_set(&row.id, "error", Some("relay restarted and the task's provider is gone"));
+            app.set_state(&row.id, "failed");
+            return;
+        };
+        let continue_last = row.session.is_none() && p.continue_.is_some();
+        TurnPlan { targets: vec![Target { provider: p, model: row.model.clone() }], skips: vec![], direct: true, mode, resume: row.session.clone(), continue_last, prep }
+    };
+    app.ext.live(&row.id);
+    run_turn(app, row.id.clone(), turn.n, turn.prompt.clone(), plan).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_one(
     app: Arc<App>,
@@ -619,6 +789,19 @@ async fn run_one(
     let _ = app.db.task_set(&task, "provider", Some(&p.name));
     let _ = app.db.task_set(&task, "model", t.model.clone().or(p.default_model()).as_deref());
     let _ = app.db.turn_set(&task, n, "provider", Some(&p.name));
+    let _ = app.db.turn_set(&task, n, "state", Some("running"));
+    let _ = app.db.task_set(&task, "mode", choice.mode.map(|m| m.as_str()));
+    // Say so when the requested mode was lowered by the provider's `max`.
+    let requested = app.db.task_get(&task).ok().flatten().and_then(|r| r.mode_req);
+    if let (Some(req), Some(eff)) = (requested.as_deref(), choice.mode) {
+        if req != eff.as_str() {
+            append(
+                &dir.join("output.log"),
+                &format!("[relay] mode {req} was requested; {} runs with {} (its max is {})\n", p.name, eff.as_str(),
+                    p.permissions.as_ref().and_then(|x| x.max).map(|m| m.as_str()).unwrap_or("auto")),
+            );
+        }
+    }
     app.set_state(&task, "running");
     app.emit(json!({"event": "task", "task_id": task, "state": "running", "provider": p.name, "model": t.model}));
 
@@ -658,46 +841,7 @@ async fn run_one(
     } else {
         None
     };
-    let out_log = dir.join("output.log");
-    let ev_log = dir.join("events.jsonl");
-    let secrets: Vec<String> = p
-        .env
-        .values()
-        .filter(|v| v.starts_with("cred:"))
-        .filter_map(|v| crate::secrets::resolve(v).ok())
-        .filter(|s| s.len() >= 4)
-        .collect();
-    let redact = move |s: &str| -> String {
-        let mut s = s.to_string();
-        for x in &secrets {
-            s = s.replace(x.as_str(), "[redacted]");
-        }
-        s
-    };
-    let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
-        let text = redact(text);
-        match stream {
-            "event" => append(&ev_log, &format!("{text}\n")),
-            "stderr" => append(&out_log, &text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>()),
-            _ => append(&out_log, &text),
-        }
-    });
-    let live2 = live.clone();
-    let ctl = RunControl {
-        cancel: live.cancel.child_token(),
-        steer: steer_rx,
-        log: Some(log),
-        on_pid: Some(Box::new(move |pid| {
-            *live2.pid.lock().unwrap() = Some(pid);
-        })),
-        extend: Some(live.extend.subscribe()),
-        on_session: Some({
-            let (app, task) = (app.clone(), task.clone());
-            Arc::new(move |s: &str| {
-                let _ = app.db.task_set(&task, "session", Some(s));
-            })
-        }),
-    };
+    let ctl = task_control(&app, &task, &p, &live, &dir, steer_rx);
     let req = RunRequest {
         provider: p.clone(),
         model: t.model.clone(),
@@ -707,9 +851,11 @@ async fn run_one(
         vars,
         extra_blocks: blocks,
         env: Default::default(),
-        work_dir: work,
+        work_dir: work.clone(),
         timeout: Duration::from_secs(p.timeout_s),
         structured_spec: prep.structured_spec(&p),
+        host_dir: Some(work.join("host")),
+        meta: json!({"mode": choice.mode, "turn": n}),
     };
     let out = run::run(req, ctl).await;
     let pid = *live.pid.lock().unwrap();
@@ -750,15 +896,31 @@ pub fn notice(app: &App, task: &str, state: &str, answer: Option<String>, error:
 /// Mark tasks left active by a previous run as failed (their processes died with it).
 pub async fn on_start(app: &Arc<App>) {
     for st in ACTIVE {
-        if let Ok(rows) = app.db.task_list(Some(st), 10_000) {
-            for r in rows {
-                let _ = app.db.task_set(&r.id, "error", Some("relay restarted while the task was active; continue_task resumes it if it has a session"));
+        let Ok(rows) = app.db.task_list(Some(st), 10_000) else { continue };
+        for r in rows {
+            let turns = app.db.turns(&r.id).unwrap_or_default();
+            let Some(last) = turns.iter().max_by_key(|t| t.n).cloned() else {
+                let _ = app.db.task_set(&r.id, "error", Some("relay restarted before the task had a turn"));
                 let _ = app.db.task_set(&r.id, "state", Some("failed"));
-                if let Ok(turns) = app.db.turns(&r.id) {
-                    for t in turns.iter().filter(|t| ACTIVE.contains(&t.state.as_str())) {
-                        let _ = app.db.turn_set(&r.id, t.n, "state", Some("failed"));
-                    }
-                }
+                continue;
+            };
+            let host = app.paths.task_dir(&r.id).join(format!("turn-{}", last.n)).join("host");
+            if crate::host::resumable(&host) {
+                // The agent kept running under its host: follow it again.
+                tracing::info!("reattaching task {} turn {}", r.id, last.n);
+                tokio::spawn(reattach_turn(app.clone(), r.clone(), last.n, host));
+                continue;
+            }
+            if !host.join("run.json").exists() && last.started.is_none() || (r.state == "queued" && !host.exists()) {
+                // Never launched (still in a queue): start it again.
+                tracing::info!("requeueing task {} turn {}", r.id, last.n);
+                tokio::spawn(requeue(app.clone(), r.clone(), last));
+                continue;
+            }
+            let _ = app.db.task_set(&r.id, "error", Some("relay restarted and the agent is gone; continue_task resumes it if it has a session"));
+            let _ = app.db.task_set(&r.id, "state", Some("failed"));
+            for t in turns.iter().filter(|t| ACTIVE.contains(&t.state.as_str())) {
+                let _ = app.db.turn_set(&r.id, t.n, "state", Some("failed"));
             }
         }
     }
