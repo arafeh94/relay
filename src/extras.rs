@@ -5,3 +5,6 @@ impl crate::tools::RelayServer {
         rmcp::handler::server::router::tool::ToolRouter::new()
     }
 }
+
+/// Scheduler loop (R4).
+pub fn start_scheduler(_app: std::sync::Arc<crate::app::App>) {}

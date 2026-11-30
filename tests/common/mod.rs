@@ -115,7 +115,10 @@ impl H {
             let f = std::env::temp_dir().join(format!("relay-test-secrets-{}.json", std::process::id()));
             std::fs::write(&f, r#"{"test/foo": "s3cret-value"}"#).unwrap();
             // SAFETY: set once before any test thread reads it.
-            unsafe { std::env::set_var("RELAY_SECRETS_FILE", f) };
+            unsafe {
+                std::env::set_var("RELAY_SECRETS_FILE", f);
+                std::env::set_var("RELAY_NO_TOAST", "1");
+            }
         });
         let dir = tmpdir("home");
         let paths = Paths::at(&dir);

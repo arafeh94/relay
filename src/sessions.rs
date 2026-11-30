@@ -5,3 +5,6 @@ impl crate::tools::RelayServer {
         rmcp::handler::server::router::tool::ToolRouter::new()
     }
 }
+
+/// Auto-compact between turns (R3).
+pub async fn maybe_auto_compact(_app: &std::sync::Arc<crate::app::App>, _task: &str) {}

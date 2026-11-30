@@ -106,11 +106,13 @@ pub struct RunControl {
     pub log: Option<LogSink>,
     /// Called with the child pid once spawned.
     pub on_pid: Option<Box<dyn FnOnce(u32) + Send>>,
+    /// Extra time added to the timeout (time spent waiting in needs_input).
+    pub extend: Option<tokio::sync::watch::Receiver<Duration>>,
 }
 
 impl Default for RunControl {
     fn default() -> Self {
-        RunControl { cancel: CancellationToken::new(), steer: None, log: None, on_pid: None }
+        RunControl { cancel: CancellationToken::new(), steer: None, log: None, on_pid: None, extend: None }
     }
 }
 
@@ -413,6 +415,7 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
     let mut close_tx = Some(close_tx);
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
+    let run_start = tokio::time::Instant::now();
     let deadline = tokio::time::sleep(req.timeout);
     tokio::pin!(deadline);
     let mut end: Option<FailKind> = None;
@@ -448,7 +451,16 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
                     _ => { raw_all.push_str(&text); emit("text", &text); }
                 }
             }
-            _ = &mut deadline => { end = Some(FailKind::Timeout); break; }
+            _ = &mut deadline => {
+                let extra = ctl.extend.as_ref().map(|r| *r.borrow()).unwrap_or_default();
+                let until = run_start + req.timeout + extra;
+                if tokio::time::Instant::now() < until {
+                    deadline.as_mut().reset(until);
+                    continue;
+                }
+                end = Some(FailKind::Timeout);
+                break;
+            }
             _ = ctl.cancel.cancelled() => { end = Some(FailKind::Cancelled); break; }
         }
     }
