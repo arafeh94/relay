@@ -1,0 +1,572 @@
+//! One provider call: build the argv, spawn, feed the prompt, parse output,
+//! and classify the result.
+
+use crate::fieldpath::{self, FieldSpec};
+use crate::matcher;
+use crate::provider::{PromptMode, Provider};
+use crate::spawn::{self, Job};
+use crate::template::{self, Vars};
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Windows' command line limit is 32767 chars; leave room for the rest.
+pub const MAX_ARG_PROMPT: usize = 24_000;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FailKind {
+    Unreachable,
+    Auth,
+    Limit { reset: Option<DateTime<Utc>> },
+    Timeout,
+    Error,
+    Cancelled,
+    Config,
+}
+
+impl FailKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            FailKind::Unreachable => "unreachable",
+            FailKind::Auth => "auth",
+            FailKind::Limit { .. } => "limit",
+            FailKind::Timeout => "timeout",
+            FailKind::Error => "error",
+            FailKind::Cancelled => "cancelled",
+            FailKind::Config => "config",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Failure {
+    #[serde(flatten)]
+    pub kind: FailKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Outcome {
+    pub answer: String,
+    pub session: Option<String>,
+    pub model: Option<String>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub context: Option<u64>,
+    pub tool_seen: bool,
+    pub any_output: bool,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub failure: Option<Failure>,
+    #[serde(skip)]
+    pub stderr_tail: String,
+}
+
+impl Outcome {
+    pub fn ok(&self) -> bool {
+        self.failure.is_none()
+    }
+    pub fn fail(kind: FailKind, message: impl Into<String>) -> Outcome {
+        Outcome { failure: Some(Failure { kind, message: message.into() }), ..Default::default() }
+    }
+}
+
+/// Live output: (stream, text) where stream is "text" (answer/stream fields),
+/// "event" (a raw JSON line), or "stderr".
+pub type LogSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+pub struct RunRequest {
+    pub provider: Arc<Provider>,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    /// Args inserted at `{args}` (or appended): mode, resume, needs_input ...
+    pub section_args: Vec<String>,
+    /// Extra placeholder values (session, task, relay_mcp_config, schema_file ...).
+    pub vars: Vec<(String, String)>,
+    /// Extra content blocks for a stdin-jsonl user message (images).
+    pub extra_blocks: Vec<Value>,
+    /// Extra env (resolved secrets are added by the runner).
+    pub env: std::collections::BTreeMap<String, String>,
+    pub work_dir: PathBuf,
+    pub timeout: Duration,
+}
+
+pub struct RunControl {
+    pub cancel: CancellationToken,
+    pub steer: Option<mpsc::UnboundedReceiver<String>>,
+    pub log: Option<LogSink>,
+    /// Called with the child pid once spawned.
+    pub on_pid: Option<Box<dyn FnOnce(u32) + Send>>,
+}
+
+impl Default for RunControl {
+    fn default() -> Self {
+        RunControl { cancel: CancellationToken::new(), steer: None, log: None, on_pid: None }
+    }
+}
+
+/// Resolve the provider's env (cred: secrets) plus extra values.
+pub fn provider_env(p: &Provider, vars: &Vars) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut env = std::collections::BTreeMap::new();
+    for (k, v) in &p.env {
+        let v = vars.subst(v)?;
+        env.insert(k.clone(), crate::secrets::resolve(&v)?);
+    }
+    Ok(env)
+}
+
+pub fn base_vars(p: &Provider, model: Option<&str>, cwd: &std::path::Path) -> Vars {
+    let mut v = Vars::new(&p.path_map);
+    v.set("cwd", cwd.to_string_lossy());
+    v.set_opt("endpoint", p.endpoint.clone());
+    v.set_opt("model", model.map(String::from).or_else(|| p.default_model()));
+    v
+}
+
+/// Build the argv (without resolving the program).
+pub fn build_argv(req: &RunRequest, vars: &Vars) -> Result<Vec<String>> {
+    let p = &req.provider;
+    let mut section = Vec::new();
+    if let Some(m) = &p.model {
+        if vars.get("model").is_some() && !m.args.is_empty() {
+            section.extend(vars.subst_all(&m.args)?);
+        }
+    }
+    section.extend(vars.subst_all(&req.section_args)?);
+    let mut argv = Vec::new();
+    let mut placed = false;
+    let mut prompt_placed = false;
+    for item in &p.run {
+        if item == "{args}" {
+            argv.extend(section.iter().cloned());
+            placed = true;
+            continue;
+        }
+        if template::has_placeholder(item, "prompt") {
+            prompt_placed = true;
+        }
+        argv.push(vars.subst(item)?);
+    }
+    if !placed {
+        argv.extend(section);
+    }
+    if p.prompt == PromptMode::Arg && !prompt_placed {
+        argv.push(req.prompt.clone());
+    }
+    Ok(argv)
+}
+
+struct OutState {
+    text: Vec<FieldSpec>,
+    stream: Vec<FieldSpec>,
+    session: Vec<FieldSpec>,
+    tin: Vec<FieldSpec>,
+    tout: Vec<FieldSpec>,
+    context: Vec<FieldSpec>,
+    error: Vec<FieldSpec>,
+    error_text: Vec<FieldSpec>,
+    tool: Vec<FieldSpec>,
+    done: Vec<FieldSpec>,
+    model: Vec<FieldSpec>,
+    answer: Vec<String>,
+    streamed: String,
+    session_id: Option<String>,
+    model_id: Option<String>,
+    tokens_in: u64,
+    tokens_out: u64,
+    ctx: Option<u64>,
+    is_error: bool,
+    err_text: Vec<String>,
+    tool_seen: bool,
+    text_last: bool,
+}
+
+impl OutState {
+    fn new(p: &Provider) -> OutState {
+        let o = &p.output;
+        OutState {
+            text: fieldpath::specs(&o.text.0),
+            stream: fieldpath::specs(&o.stream.0),
+            session: fieldpath::specs(&o.session.0),
+            tin: fieldpath::specs(&o.tokens_in.0),
+            tout: fieldpath::specs(&o.tokens_out.0),
+            context: fieldpath::specs(&o.context.0),
+            error: fieldpath::specs(&o.error.0),
+            error_text: fieldpath::specs(&o.error_text.0),
+            tool: fieldpath::specs(&o.tool.0),
+            done: fieldpath::specs(&o.done.0),
+            model: fieldpath::specs(&o.model.0),
+            answer: vec![],
+            streamed: String::new(),
+            session_id: None,
+            model_id: None,
+            tokens_in: 0,
+            tokens_out: 0,
+            ctx: None,
+            is_error: false,
+            err_text: vec![],
+            tool_seen: false,
+            text_last: o.text_last,
+        }
+    }
+
+    /// Process one JSON event; returns (live text pieces, done?).
+    fn on_event(&mut self, ev: &Value) -> (Vec<String>, bool) {
+        let pieces = fieldpath::strings(&self.stream, ev);
+        for s in &pieces {
+            self.streamed.push_str(s);
+        }
+        self.answer.extend(fieldpath::strings(&self.text, ev));
+        if let Some(s) = fieldpath::strings(&self.session, ev).into_iter().next() {
+            self.session_id = Some(s);
+        }
+        if let Some(m) = fieldpath::strings(&self.model, ev).into_iter().next() {
+            self.model_id = Some(m);
+        }
+        if let Some(n) = fieldpath::sum(&self.tin, ev) {
+            self.tokens_in += n;
+        }
+        if let Some(n) = fieldpath::sum(&self.tout, ev) {
+            self.tokens_out += n;
+        }
+        if let Some(n) = fieldpath::sum(&self.context, ev) {
+            self.ctx = Some(n);
+        }
+        if fieldpath::any_match(&self.error, ev) {
+            self.is_error = true;
+            self.err_text.extend(fieldpath::strings(&self.error_text, ev));
+        }
+        if fieldpath::any_match(&self.tool, ev) {
+            self.tool_seen = true;
+        }
+        (pieces, fieldpath::any_match(&self.done, ev))
+    }
+
+    fn final_answer(&self) -> String {
+        if self.text_last && !self.answer.is_empty() {
+            self.answer.last().unwrap().trim().to_string()
+        } else if !self.answer.is_empty() {
+            self.answer.join("\n\n").trim().to_string()
+        } else {
+            self.streamed.trim().to_string()
+        }
+    }
+}
+
+fn user_message(text: &str, extra: &[Value]) -> String {
+    let mut content = vec![json!({"type": "text", "text": text})];
+    content.extend(extra.iter().cloned());
+    let msg = json!({"type": "user", "message": {"role": "user", "content": content}});
+    format!("{msg}\n")
+}
+
+fn tail(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string();
+    }
+    let mut i = s.len() - n;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    s[i..].to_string()
+}
+
+/// Run one provider call to completion.
+pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
+    if req.provider.is_builtin_runner() {
+        return crate::ollama::run(req, ctl).await;
+    }
+    let started = Instant::now();
+    let p = req.provider.clone();
+    let mut vars = base_vars(&p, req.model.as_deref(), &req.cwd);
+    for (k, v) in &req.vars {
+        vars.set(k, v.clone());
+    }
+    vars.set("prompt", req.prompt.clone());
+    if p.prompt == PromptMode::File || p.run.iter().any(|a| template::has_placeholder(a, "prompt_file")) {
+        let f = req.work_dir.join("prompt.txt");
+        let _ = std::fs::create_dir_all(&req.work_dir);
+        if let Err(e) = std::fs::write(&f, &req.prompt) {
+            return Outcome::fail(FailKind::Config, format!("can't write prompt file: {e}"));
+        }
+        vars.set("prompt_file", f.to_string_lossy());
+    }
+    if p.prompt == PromptMode::Arg && req.prompt.len() > MAX_ARG_PROMPT {
+        return Outcome::fail(
+            FailKind::Config,
+            format!(
+                "prompt is {} chars, too long for a command-line argument on Windows; set prompt = \"stdin\" or \"file\" in {}.toml",
+                req.prompt.len(),
+                p.name
+            ),
+        );
+    }
+    let argv = match build_argv(&req, &vars) {
+        Ok(a) => a,
+        Err(e) => return Outcome::fail(FailKind::Config, format!("{e:#}")),
+    };
+    let mut env = match provider_env(&p, &vars) {
+        Ok(e) => e,
+        Err(e) => return Outcome::fail(FailKind::Config, format!("{e:#}")),
+    };
+    env.extend(req.env.clone());
+    let mut cmd = match spawn::command(&argv, &req.cwd, &env) {
+        Ok(c) => c,
+        Err(e) => return Outcome::fail(FailKind::Unreachable, format!("{e:#}")),
+    };
+    let use_stdin = matches!(p.prompt, PromptMode::Stdin | PromptMode::StdinJsonl);
+    cmd.stdin(if use_stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return Outcome::fail(FailKind::Unreachable, format!("can't start {}: {e}", argv[0]));
+        }
+    };
+    let job = Job::new().ok();
+    if let Some(pid) = child.id() {
+        if let Some(j) = &job {
+            j.assign(pid);
+        }
+        if let Some(cb) = ctl.on_pid.take() {
+            cb(pid);
+        }
+    }
+    let log = ctl.log.clone();
+    let emit = |stream: &str, text: &str| {
+        if let Some(l) = &log {
+            l(stream, text);
+        }
+    };
+
+    // stdin: prompt, then steering messages until the done event (stdin-jsonl).
+    let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut steer = ctl.steer.take();
+    let stdin_task = child.stdin.take().map(|mut stdin| {
+        let mode = p.prompt;
+        let prompt = req.prompt.clone();
+        let extra = req.extra_blocks.clone();
+        tokio::spawn(async move {
+            let first = if mode == PromptMode::StdinJsonl { user_message(&prompt, &extra) } else { prompt };
+            if stdin.write_all(first.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stdin.flush().await;
+            if mode != PromptMode::StdinJsonl {
+                return; // dropping stdin closes it
+            }
+            loop {
+                tokio::select! {
+                    _ = &mut close_rx => break,
+                    m = async { match steer.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
+                        match m {
+                            Some(text) => {
+                                if stdin.write_all(user_message(&text, &[]).as_bytes()).await.is_err() { break; }
+                                let _ = stdin.flush().await;
+                            }
+                            None => { steer = None; }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let log_err = ctl.log.clone();
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stderr.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Some(l) = &log_err {
+                        l("stderr", &String::from_utf8_lossy(&chunk[..n]));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > 64 * 1024 {
+                        buf.drain(..buf.len() - 32 * 1024);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let mut st = OutState::new(&p);
+    let format = p.output.format.clone();
+    let mut raw_all = String::new(); // json / text formats
+    let mut raw_tail = String::new();
+    let mut any_output = false;
+    let mut close_tx = Some(close_tx);
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    let deadline = tokio::time::sleep(req.timeout);
+    tokio::pin!(deadline);
+    let mut end: Option<FailKind> = None;
+    loop {
+        line.clear();
+        tokio::select! {
+            r = reader.read_until(b'\n', &mut line) => {
+                match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&line).into_owned();
+                if !text.trim().is_empty() { any_output = true; }
+                raw_tail = tail(&(raw_tail + &text), 8192);
+                match format.as_str() {
+                    "jsonl" => {
+                        let t = text.trim();
+                        match serde_json::from_str::<Value>(t) {
+                            Ok(ev) => {
+                                emit("event", t);
+                                let (pieces, done) = st.on_event(&ev);
+                                for piece in pieces { emit("text", &piece); }
+                                if done {
+                                    if let Some(tx) = close_tx.take() { let _ = tx.send(()); }
+                                }
+                            }
+                            Err(_) => {
+                                if !t.is_empty() { emit("text", &format!("{t}\n")); }
+                            }
+                        }
+                    }
+                    "json" => { raw_all.push_str(&text); }
+                    _ => { raw_all.push_str(&text); emit("text", &text); }
+                }
+            }
+            _ = &mut deadline => { end = Some(FailKind::Timeout); break; }
+            _ = ctl.cancel.cancelled() => { end = Some(FailKind::Cancelled); break; }
+        }
+    }
+    if end.is_some() {
+        if let Some(j) = &job {
+            j.terminate();
+        }
+        let _ = child.start_kill();
+    }
+    if let Some(tx) = close_tx.take() {
+        let _ = tx.send(());
+    }
+    let status = tokio::select! {
+        s = child.wait() => s.ok(),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            if let Some(j) = &job { j.terminate(); }
+            let _ = child.start_kill();
+            child.wait().await.ok()
+        }
+    };
+    if let Some(t) = stdin_task {
+        t.abort();
+    }
+    let stderr_text = tokio::time::timeout(Duration::from_secs(5), err_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+
+    if format == "json" {
+        match serde_json::from_str::<Value>(raw_all.trim()) {
+            Ok(ev) => {
+                st.on_event(&ev);
+            }
+            Err(_) => st.answer.push(raw_all.trim().to_string()),
+        }
+    } else if format == "text" {
+        st.answer.push(raw_all.trim().to_string());
+    }
+
+    let mut out = Outcome {
+        answer: st.final_answer(),
+        session: st.session_id.clone(),
+        model: st.model_id.clone().or_else(|| vars.get("model").cloned()),
+        tokens_in: st.tokens_in,
+        tokens_out: st.tokens_out,
+        context: st.ctx.filter(|c| *c > 0),
+        tool_seen: st.tool_seen,
+        any_output,
+        exit_code: status.and_then(|s| s.code()),
+        duration_ms: started.elapsed().as_millis() as u64,
+        failure: None,
+        stderr_tail: tail(&stderr_text, 4000),
+    };
+    let exit_ok = status.map(|s| s.success()).unwrap_or(false);
+    if let Some(kind) = end {
+        let msg = match kind {
+            FailKind::Timeout => format!("timed out after {}s", req.timeout.as_secs()),
+            _ => "cancelled".to_string(),
+        };
+        out.failure = Some(Failure { kind, message: msg });
+        return out;
+    }
+    if st.is_error || !exit_ok || (!any_output && out.answer.is_empty()) {
+        let mut msg = if !st.err_text.is_empty() {
+            st.err_text.join(" ")
+        } else if st.is_error && !out.answer.is_empty() {
+            out.answer.clone()
+        } else {
+            let lines: Vec<&str> = stderr_text.lines().filter(|l| !l.trim().is_empty()).collect();
+            let last = lines[lines.len().saturating_sub(3)..].join(" ");
+            if !last.is_empty() {
+                last
+            } else if !out.answer.is_empty() {
+                tail(&out.answer, 500)
+            } else {
+                match out.exit_code {
+                    Some(c) => format!("exited with code {c} and no output"),
+                    None => "exited with no output".to_string(),
+                }
+            }
+        };
+        msg = tail(msg.trim(), 1500);
+        let haystack = format!("{msg}\n{}\n{}\n{}", out.answer, stderr_text, raw_tail);
+        let kind = match &p.limits {
+            Some(l) if matcher::is_limit(&l.patterns, &haystack) => FailKind::Limit {
+                reset: l.reset.as_deref().and_then(|r| matcher::parse_reset(r, &haystack, Utc::now())),
+            },
+            _ => FailKind::Error,
+        };
+        out.failure = Some(Failure { kind, message: msg });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argv_places_section_args() {
+        let mut p = Provider { name: "x".into(), run: vec!["ori".into(), "claude".into(), "--model".into(), "{model}".into(), "--".into(), "-p".into(), "{args}".into()], ..Default::default() };
+        p.model = Some(crate::provider::ModelSec { args: vec![], default: Some("m:free".into()) });
+        let req = RunRequest {
+            provider: Arc::new(p.clone()),
+            model: None,
+            prompt: "hi".into(),
+            cwd: PathBuf::from("C:\\w"),
+            section_args: vec!["--resume".into(), "{session}".into()],
+            vars: vec![],
+            extra_blocks: vec![],
+            env: Default::default(),
+            work_dir: PathBuf::from("."),
+            timeout: Duration::from_secs(1),
+        };
+        let mut v = base_vars(&p, None, &req.cwd);
+        v.set("session", "s1").set("prompt", "hi");
+        let a = build_argv(&req, &v).unwrap();
+        assert_eq!(a, vec!["ori", "claude", "--model", "m:free", "--", "-p", "--resume", "s1", "hi"]);
+    }
+}

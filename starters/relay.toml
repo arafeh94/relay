@@ -1,0 +1,6 @@
+port = 4791
+default_route = "quick"
+needs_input_timeout_s = 600
+auto_compact_pct = 80
+notify = true
+summary_route = "quick"

@@ -1,0 +1,334 @@
+//! MCP tools: providers and models, `ask` (R1).
+
+use crate::app::{App, ExecResult, Target};
+use crate::perms::ModeChoice;
+use crate::provider::{self, Mode};
+use crate::run::{self, RunControl, RunRequest};
+use crate::server::Caller;
+use axum::http::request::Parts;
+use rmcp::{
+    ServerHandler,
+    handler::server::{router::tool::ToolRouter, tool::Extension, wrapper::Parameters},
+    model::{ServerCapabilities, ServerConfig},
+    schemars, tool, tool_handler, tool_router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct RelayServer {
+    pub app: Arc<App>,
+    tool_router: ToolRouter<Self>,
+}
+
+pub fn to_json(v: impl Serialize) -> Result<String, String> {
+    serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
+}
+
+pub fn caller(parts: &Parts) -> Option<Caller> {
+    parts.extensions.get::<Caller>().cloned()
+}
+
+pub fn parse_mode(m: Option<&str>) -> Result<Option<Mode>, String> {
+    m.map(Mode::parse).transpose().map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+pub struct ProviderOpt {
+    /// Provider name; omit for all providers.
+    pub provider: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ModelsArgs {
+    /// Provider name; omit for all providers.
+    pub provider: Option<String>,
+    /// Re-discover now instead of using the cached list.
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ProviderArg {
+    /// Provider name.
+    pub provider: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct UnbenchArgs {
+    /// Provider name.
+    pub provider: String,
+    /// Only this model (default: every bench entry of the provider).
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SaveArgs {
+    /// Provider name (the file is saved as providers\<name>.toml).
+    pub name: String,
+    /// The provider file's TOML text.
+    pub toml: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema, Clone, Default)]
+pub struct Attachment {
+    /// Path of an image or file on this PC.
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AskArgs {
+    /// The question or instruction.
+    pub prompt: String,
+    /// Provider to use (with optional model). Give this or `route`.
+    pub provider: Option<String>,
+    /// Model for `provider`.
+    pub model: Option<String>,
+    /// Named fallback chain from routes.toml (default: relay.toml default_route).
+    pub route: Option<String>,
+    /// Working directory (default: an empty scratch folder).
+    pub cwd: Option<String>,
+    /// readonly | ask | auto | allow. Default: the provider's auto, else allow.
+    pub mode: Option<String>,
+    /// Images or files to include.
+    pub attachments: Option<Vec<Attachment>>,
+    /// JSON Schema the answer must match; the result is validated JSON.
+    pub schema: Option<Value>,
+}
+
+impl RelayServer {
+    pub fn new(app: Arc<App>) -> Self {
+        RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() }
+    }
+
+    /// One plain provider call (used by `ask`, `btw` fallbacks, summaries, provider_test).
+    pub async fn one_shot(
+        &self,
+        t: &Target,
+        choice: &ModeChoice,
+        prompt: String,
+        cwd: std::path::PathBuf,
+        timeout: Option<Duration>,
+        prep: &crate::features::Prepared,
+    ) -> run::Outcome {
+        let p = t.provider.clone();
+        let work = self.app.paths.tasks().join(format!("ask-{}", uuid::Uuid::new_v4().simple()));
+        let mut section = choice.args.clone();
+        let mut vars: Vec<(String, String)> = Vec::new();
+        let (prompt, blocks) = match prep.apply(&p, &prompt, &work, &mut section, &mut vars) {
+            Ok(x) => x,
+            Err(e) => return run::Outcome::fail(run::FailKind::Config, e),
+        };
+        let req = RunRequest {
+            provider: p.clone(),
+            model: t.model.clone(),
+            prompt,
+            cwd,
+            section_args: section,
+            vars,
+            extra_blocks: blocks,
+            env: Default::default(),
+            work_dir: work.clone(),
+            timeout: timeout.unwrap_or(Duration::from_secs(p.timeout_s)),
+        };
+        let out = run::run(req, RunControl::default()).await;
+        let _ = std::fs::remove_dir_all(&work);
+        out
+    }
+
+    pub async fn ask_inner(&self, a: AskArgs) -> Result<(ExecResult, Option<Value>), String> {
+        let cfg = self.app.config();
+        let mode = parse_mode(a.mode.as_deref())?;
+        let cwd = match &a.cwd {
+            Some(c) => {
+                let p = std::path::PathBuf::from(c);
+                if !p.is_dir() {
+                    return Err(format!("cwd does not exist: {c}"));
+                }
+                p
+            }
+            None => self.app.paths.scratch(),
+        };
+        let prep = crate::features::Prepared::new(a.attachments.clone().unwrap_or_default(), a.schema.clone())?;
+        let (targets, skips, direct) = self.app.targets(&cfg, a.provider.as_deref(), a.model.as_deref(), a.route.as_deref()).await?;
+        let prompt = a.prompt.clone();
+        let this = self.clone();
+        let prep = Arc::new(prep);
+        let prep2 = prep.clone();
+        let res = self
+            .app
+            .execute(targets, skips, direct, mode, "ask", None, move |t: Target, choice: ModeChoice| {
+                let (this, prep, prompt, cwd) = (this.clone(), prep2.clone(), prompt.clone(), cwd.clone());
+                Box::pin(async move {
+                    if let Err(e) = prep.supports(&t.provider) {
+                        return run::Outcome::fail(run::FailKind::Config, e);
+                    }
+                    this.schema_loop(&t, &choice, &prompt, cwd, &prep).await
+                })
+            })
+            .await?;
+        let structured = if prep.schema.is_some() && res.outcome.ok() {
+            serde_json::from_str::<Value>(&crate::features::strip_fences(&res.outcome.answer)).ok()
+        } else {
+            None
+        };
+        Ok((res, structured))
+    }
+}
+
+#[tool_router(router = core_router)]
+impl RelayServer {
+    #[tool(description = "List providers: reachable, auth status, version, bench state, queue, supported features. Templates (no endpoint yet) and broken files are listed too.")]
+    async fn providers(&self) -> Result<String, String> {
+        let cfg = self.app.config();
+        let futs = cfg.providers.values().map(|p| {
+            let app = self.app.clone();
+            let p = p.clone();
+            async move {
+                let reach = app.check(&p).await;
+                let auth = app.auth_status(&p, false).await;
+                let version = if p.version.is_empty() {
+                    None
+                } else {
+                    let vars = run::base_vars(&p, None, &std::env::temp_dir());
+                    match vars.subst_all(&p.version) {
+                        Ok(argv) => crate::spawn::run_capture(&argv, &std::env::temp_dir(), &Default::default(), Duration::from_secs(15))
+                            .await
+                            .ok()
+                            .map(|(_, o, e)| if o.trim().is_empty() { e } else { o })
+                            .map(|s| s.lines().next().unwrap_or("").trim().to_string()),
+                        Err(_) => None,
+                    }
+                };
+                let bench: Vec<_> = app
+                    .db
+                    .bench_list(&p.name)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| crate::db::parse_time(&b.until).is_some_and(|t| t > chrono::Utc::now()))
+                    .collect();
+                let last = app.last_unreachable.lock().unwrap().get(&p.name).cloned();
+                let q = app.queue_info(&p.name);
+                json!({
+                    "name": p.name,
+                    "description": p.description,
+                    "reachable": reach.is_ok(),
+                    "unreachable_reason": reach.err(),
+                    "last_unreachable": last.map(|(r, at)| json!({"reason": r, "at": at})),
+                    "auth": auth,
+                    "version": version,
+                    "endpoint": p.endpoint,
+                    "default_model": p.default_model(),
+                    "bench": bench,
+                    "queue": q,
+                    "concurrency": p.concurrency,
+                    "features": p.features(),
+                })
+            }
+        });
+        let list = futures::future::join_all(futs).await;
+        let templates: Vec<_> = cfg
+            .templates
+            .iter()
+            .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": "template: set `endpoint` (or copy it under a new name with one) to use it"}))
+            .collect();
+        let errors: Vec<_> = cfg.errors.iter().map(|(n, e)| json!({"file": format!("{n}.toml"), "error": e})).collect();
+        to_json(json!({"providers": list, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))
+    }
+
+    #[tool(description = "Discovered models per provider, with a `free` flag and where each came from (static, command, url). Cached; refresh=true re-discovers.")]
+    async fn models(&self, Parameters(a): Parameters<ModelsArgs>) -> Result<String, String> {
+        let cfg = self.app.config();
+        let list: Vec<_> = match &a.provider {
+            Some(n) => vec![cfg.provider(n)?],
+            None => cfg.providers.values().cloned().collect(),
+        };
+        let mut out = Vec::new();
+        for p in list {
+            let l = crate::models::list(&self.app.db, &p, a.refresh.unwrap_or(false)).await;
+            out.push(json!({"provider": p.name, "default": p.default_model(), "models": l.models, "fetched": l.fetched, "error": l.error}));
+        }
+        to_json(out)
+    }
+
+    #[tool(description = "Whether each provider's CLI is signed in, and the login command to run if not.")]
+    async fn auth_status(&self, Parameters(a): Parameters<ProviderOpt>) -> Result<String, String> {
+        let cfg = self.app.config();
+        let list: Vec<_> = match &a.provider {
+            Some(n) => vec![cfg.provider(n)?],
+            None => cfg.providers.values().cloned().collect(),
+        };
+        let futs = list.into_iter().map(|p| {
+            let app = self.app.clone();
+            async move { json!({"provider": p.name, "auth": app.auth_status(&p, true).await}) }
+        });
+        to_json(futures::future::join_all(futs).await)
+    }
+
+    #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given. Returns the answer, the model used, and which providers were skipped and why.")]
+    async fn ask(&self, Parameters(a): Parameters<AskArgs>) -> Result<String, String> {
+        let (res, structured) = self.ask_inner(a).await?;
+        let o = &res.outcome;
+        let body = json!({
+            "answer": if structured.is_some() { Value::Null } else { json!(o.answer) },
+            "json": structured,
+            "provider": res.provider,
+            "model": res.model,
+            "mode": res.mode,
+            "tokens_in": o.tokens_in,
+            "tokens_out": o.tokens_out,
+            "duration_ms": o.duration_ms,
+            "skipped": res.skipped,
+            "note": res.note,
+            "error": o.failure,
+        });
+        if o.ok() { to_json(body) } else { Err(to_json(body)?) }
+    }
+
+    #[tool(description = "Check a provider step by step: binary found, reachable, auth, one tiny prompt, output parsed (text, session, tokens).")]
+    async fn provider_test(&self, Parameters(a): Parameters<ProviderArg>) -> Result<String, String> {
+        let r = crate::testprov::run(self, &a.provider).await;
+        let pass = r.get("pass").and_then(|v| v.as_bool()).unwrap_or(false);
+        if pass { to_json(r) } else { Err(to_json(r)?) }
+    }
+
+    #[tool(description = "Validate a provider file and save it as providers\\<name>.toml (nothing is run; use provider_test next).")]
+    async fn provider_save(&self, Parameters(a): Parameters<SaveArgs>) -> Result<String, String> {
+        let (p, template) = provider::parse_provider(&a.toml, Some(&a.name)).map_err(|e| format!("{e:#}"))?;
+        let file = self.app.paths.providers().join(format!("{}.toml", p.name));
+        let existed = file.exists();
+        std::fs::write(&file, &a.toml).map_err(|e| e.to_string())?;
+        to_json(json!({
+            "saved": file,
+            "replaced": existed,
+            "template": template,
+            "note": if template { "saved as a template: it uses {endpoint} but sets none, so it won't load until `endpoint` is set" } else { "next: provider_test" },
+        }))
+    }
+
+    #[tool(description = "Clear the bench for a provider (or one of its models) so routes use it again.")]
+    async fn unbench(&self, Parameters(a): Parameters<UnbenchArgs>) -> Result<String, String> {
+        let n = self.app.db.bench_clear(&a.provider, a.model.as_deref()).map_err(|e| e.to_string())?;
+        to_json(json!({"cleared": n}))
+    }
+
+    #[tool(description = "Who you are to Relay: key name and kind (client or per-task key).")]
+    async fn whoami(&self, Extension(parts): Extension<Parts>) -> Result<String, String> {
+        let c = caller(&parts);
+        to_json(json!({"name": c.as_ref().map(|c| &c.name), "kind": c.as_ref().map(|c| &c.kind), "task_id": c.and_then(|c| c.task_id)}))
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for RelayServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(rmcp::model::Implementation::new("relay", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+            "Relay runs LLM agent CLIs on this PC (Claude Code, OpenCode, Ollama models ...) through one interface. \
+             Use `providers`/`models` to see what's available, `ask` for one-shot questions, `run_task` for agent work \
+             (then task_status / task_result / task_log), and routes for fallback chains.",
+        )
+    }
+}

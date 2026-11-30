@@ -1,0 +1,572 @@
+//! Provider files (`providers\*.toml`), relay.toml and routes.toml.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// A config value that may be one string or a list of strings.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct OneOrMany(pub Vec<String>);
+
+impl<'de> Deserialize<'de> for OneOrMany {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum V {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(match V::deserialize(d)? {
+            V::One(s) => OneOrMany(vec![s]),
+            V::Many(v) => OneOrMany(v),
+        })
+    }
+}
+
+impl OneOrMany {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptMode {
+    #[default]
+    Arg,
+    Stdin,
+    File,
+    StdinJsonl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Readonly,
+    Ask,
+    Auto,
+    Allow,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 4] = [Mode::Readonly, Mode::Ask, Mode::Auto, Mode::Allow];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Readonly => "readonly",
+            Mode::Ask => "ask",
+            Mode::Auto => "auto",
+            Mode::Allow => "allow",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Mode> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "readonly" => Mode::Readonly,
+            "ask" => Mode::Ask,
+            "auto" => Mode::Auto,
+            "allow" => Mode::Allow,
+            other => bail!("unknown mode '{other}' (readonly | ask | auto | allow)"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ArgsSec {
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ModelSec {
+    pub args: Vec<String>,
+    pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ModelsSec {
+    pub run: Vec<String>,
+    pub url: Option<String>,
+    #[serde(rename = "static")]
+    pub static_: Vec<String>,
+    pub parse: String,
+    #[serde(rename = "where")]
+    pub where_: Option<String>,
+    pub exclude: Option<String>,
+    pub free: Option<String>,
+    pub refresh_h: f64,
+}
+
+impl Default for ModelsSec {
+    fn default() -> Self {
+        ModelsSec {
+            run: vec![],
+            url: None,
+            static_: vec![],
+            parse: "lines".into(),
+            where_: None,
+            exclude: None,
+            free: None,
+            refresh_h: 6.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct OutputSec {
+    pub format: String,
+    pub done: OneOrMany,
+    pub text: OneOrMany,
+    pub stream: OneOrMany,
+    pub session: OneOrMany,
+    pub tokens_in: OneOrMany,
+    pub tokens_out: OneOrMany,
+    pub context: OneOrMany,
+    pub error: OneOrMany,
+    pub error_text: OneOrMany,
+    pub tool: OneOrMany,
+    pub model: OneOrMany,
+    /// Use only the last `text` value (e.g. OpenCode's final step) instead of joining all.
+    pub text_last: bool,
+}
+
+impl Default for OutputSec {
+    fn default() -> Self {
+        OutputSec {
+            format: "text".into(),
+            done: OneOrMany::default(),
+            text: OneOrMany::default(),
+            stream: OneOrMany::default(),
+            session: OneOrMany::default(),
+            tokens_in: OneOrMany::default(),
+            tokens_out: OneOrMany::default(),
+            context: OneOrMany::default(),
+            error: OneOrMany::default(),
+            error_text: OneOrMany::default(),
+            tool: OneOrMany::default(),
+            model: OneOrMany::default(),
+            text_last: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PermSec {
+    pub max: Option<Mode>,
+    pub readonly: Option<Vec<String>>,
+    pub ask: Option<Vec<String>>,
+    pub auto: Option<Vec<String>>,
+    pub allow: Option<Vec<String>>,
+}
+
+impl PermSec {
+    pub fn flag(&self, m: Mode) -> Option<&Vec<String>> {
+        match m {
+            Mode::Readonly => self.readonly.as_ref(),
+            Mode::Ask => self.ask.as_ref(),
+            Mode::Auto => self.auto.as_ref(),
+            Mode::Allow => self.allow.as_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NeedsInputSec {
+    pub mode: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SteerSec {
+    pub mode: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AuthSec {
+    pub run: Vec<String>,
+    pub ok: Option<String>,
+    pub login_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LimitsSec {
+    pub patterns: Vec<String>,
+    pub reset: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CheckSec {
+    pub url: Option<String>,
+    pub run: Vec<String>,
+    pub timeout_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RunSec {
+    pub run: Vec<String>,
+    pub parse: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SlashSec {
+    pub mode: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AttachSec {
+    pub images: Option<String>,
+    pub image_args: Vec<String>,
+    pub files: Option<String>,
+    pub file_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SchemaSec {
+    pub args: Vec<String>,
+    pub result: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SessionsSec {
+    pub source: String,
+    pub glob: Option<String>,
+    pub id: Option<String>,
+    pub cwd: Option<String>,
+    pub prompt: Option<String>,
+    pub run: Vec<String>,
+    pub parse: Option<String>,
+    pub parser: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TranscriptSec {
+    pub source: String,
+    pub parser: Option<String>,
+    pub run: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ContextSec {
+    pub window: Option<u64>,
+    pub compact: Option<String>,
+    #[serde(flatten)]
+    pub per_model: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Provider {
+    pub name: String,
+    pub description: Option<String>,
+    pub run: Vec<String>,
+    pub runner: Option<String>,
+    pub prompt: PromptMode,
+    pub cwd: Option<String>,
+    pub timeout_s: u64,
+    pub concurrency: usize,
+    /// false when two processes of this CLI can't run at once (child tasks get would_deadlock)
+    pub parallel: bool,
+    pub path_map: BTreeMap<String, String>,
+    pub relay_url: Option<String>,
+    pub endpoint: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub version: Vec<String>,
+    pub model: Option<ModelSec>,
+    pub models: Option<ModelsSec>,
+    pub output: OutputSec,
+    pub permissions: Option<PermSec>,
+    pub needs_input: Option<NeedsInputSec>,
+    pub resume: Option<ArgsSec>,
+    #[serde(rename = "continue")]
+    pub continue_: Option<ArgsSec>,
+    pub btw: Option<ArgsSec>,
+    pub steer: Option<SteerSec>,
+    pub slash: Option<SlashSec>,
+    pub attach: Option<AttachSec>,
+    pub schema: Option<SchemaSec>,
+    pub usage: Option<RunSec>,
+    pub auth: Option<AuthSec>,
+    pub limits: Option<LimitsSec>,
+    pub sessions: Option<SessionsSec>,
+    pub transcript: Option<TranscriptSec>,
+    pub extras: Option<RunSec>,
+    pub context: Option<ContextSec>,
+    pub check: Option<CheckSec>,
+    pub cancel: Option<RunSec>,
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Provider {
+            name: String::new(),
+            description: None,
+            run: vec![],
+            runner: None,
+            prompt: PromptMode::Arg,
+            cwd: None,
+            timeout_s: 1800,
+            concurrency: 1,
+            parallel: true,
+            path_map: BTreeMap::new(),
+            relay_url: None,
+            endpoint: None,
+            env: BTreeMap::new(),
+            version: vec![],
+            model: None,
+            models: None,
+            output: OutputSec::default(),
+            permissions: None,
+            needs_input: None,
+            resume: None,
+            continue_: None,
+            btw: None,
+            steer: None,
+            slash: None,
+            attach: None,
+            schema: None,
+            usage: None,
+            auth: None,
+            limits: None,
+            sessions: None,
+            transcript: None,
+            extras: None,
+            context: None,
+            check: None,
+            cancel: None,
+        }
+    }
+}
+
+pub const PLACEHOLDERS: &[&str] = &[
+    "prompt", "prompt_file", "model", "cwd", "session", "path", "schema_file", "relay_mcp_config",
+    "task", "endpoint", "pid", "args", "command", "schema_json",
+];
+
+impl Provider {
+    pub fn is_builtin_runner(&self) -> bool {
+        self.runner.as_deref() == Some("ollama-api")
+    }
+
+    pub fn default_model(&self) -> Option<String> {
+        self.model.as_ref().and_then(|m| m.default.clone())
+    }
+
+    /// Feature names this provider supports (for `providers`).
+    pub fn features(&self) -> Vec<&'static str> {
+        let mut f = vec![];
+        let has = |b: bool, n: &'static str, f: &mut Vec<&'static str>| {
+            if b {
+                f.push(n)
+            }
+        };
+        has(self.model.is_some() || self.is_builtin_runner(), "model", &mut f);
+        has(self.models.is_some() || self.is_builtin_runner(), "models", &mut f);
+        has(self.permissions.is_some(), "permissions", &mut f);
+        has(self.needs_input.is_some(), "needs_input", &mut f);
+        has(self.resume.is_some(), "resume", &mut f);
+        has(self.continue_.is_some(), "continue", &mut f);
+        has(self.btw.is_some(), "btw", &mut f);
+        has(self.steer.is_some(), "steer", &mut f);
+        has(self.slash.is_some(), "slash", &mut f);
+        has(self.attach.is_some(), "attach", &mut f);
+        has(self.schema.is_some(), "schema", &mut f);
+        has(self.usage.is_some(), "usage", &mut f);
+        has(self.auth.is_some(), "auth", &mut f);
+        has(self.sessions.is_some(), "sessions", &mut f);
+        has(self.transcript.is_some(), "transcript", &mut f);
+        has(self.extras.is_some(), "extras", &mut f);
+        has(self.cancel.is_some(), "cancel", &mut f);
+        f
+    }
+
+    pub fn context_window(&self, model: Option<&str>) -> Option<u64> {
+        let c = self.context.as_ref()?;
+        if let Some(m) = model {
+            if let Some(v) = c.per_model.get(&format!("window_{m}")) {
+                return v.as_integer().map(|i| i as u64);
+            }
+        }
+        c.window
+    }
+}
+
+/// A loaded provider file, or a template waiting for an endpoint.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub provider: Provider,
+    pub template: bool,
+    pub file: std::path::PathBuf,
+}
+
+/// Parse and validate one provider file's text. Returns the provider and
+/// whether it is a template (uses `{endpoint}` but sets none).
+pub fn parse_provider(text: &str, file_stem: Option<&str>) -> Result<(Provider, bool)> {
+    let p: Provider = toml::from_str(text).context("not a valid provider file")?;
+    validate(&p, text, file_stem)?;
+    let template = p.endpoint.is_none() && text.contains("{endpoint}");
+    Ok((p, template))
+}
+
+fn validate(p: &Provider, text: &str, file_stem: Option<&str>) -> Result<()> {
+    if p.name.trim().is_empty() {
+        bail!("`name` is required");
+    }
+    if !p.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+        bail!("`name` may only use letters, digits, '-', '_' and '.'");
+    }
+    if let Some(stem) = file_stem {
+        if stem != p.name {
+            bail!("file name '{stem}.toml' must match name = \"{}\"", p.name);
+        }
+    }
+    match p.runner.as_deref() {
+        None => {
+            if p.run.is_empty() {
+                bail!("`run` is required (or runner = \"ollama-api\")");
+            }
+        }
+        Some("ollama-api") => {}
+        Some(other) => bail!("unknown runner '{other}' (built-in runners: ollama-api)"),
+    }
+    if !matches!(p.output.format.as_str(), "text" | "json" | "jsonl") {
+        bail!("[output] format must be text, json or jsonl");
+    }
+    // Every {placeholder} must be one Relay knows.
+    let re = regex::Regex::new(r"\{([a-z_]+)(?::sh)?\}").unwrap();
+    for cap in re.captures_iter(text) {
+        let name = &cap[1];
+        if !PLACEHOLDERS.contains(&name) {
+            bail!("unknown placeholder {{{name}}} (known: {})", PLACEHOLDERS.join(", "));
+        }
+    }
+    let regexes = p
+        .limits
+        .iter()
+        .flat_map(|l| l.patterns.iter().chain(l.reset.iter()))
+        .chain(p.models.iter().flat_map(|m| m.free.iter().chain(m.exclude.iter())));
+    for r in regexes {
+        regex::RegexBuilder::new(r)
+            .case_insensitive(true)
+            .build()
+            .with_context(|| format!("bad regex '{r}'"))?;
+    }
+    if let Some(ok) = p.auth.as_ref().and_then(|a| a.ok.as_ref()) {
+        crate::matcher::AuthOk::parse(ok)?;
+        let a = p.auth.as_ref().unwrap();
+        if a.run.is_empty() && !ok.starts_with("env:") {
+            bail!("[auth] needs `run` unless ok = \"env:NAME\"");
+        }
+    }
+    if let Some(m) = &p.models {
+        crate::models::check_parse_spec(&m.parse)?;
+    }
+    if let Some(s) = &p.steer {
+        if s.mode == "stdin-jsonl" && p.prompt != PromptMode::StdinJsonl {
+            bail!("[steer] mode = \"stdin-jsonl\" needs prompt = \"stdin-jsonl\"");
+        }
+    }
+    Ok(())
+}
+
+pub fn load_dir(dir: &Path) -> (Vec<Loaded>, Vec<(String, String)>) {
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (out, errors);
+    };
+    let mut files: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    files.sort();
+    for f in files {
+        if f.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let res = std::fs::read_to_string(&f)
+            .map_err(anyhow::Error::from)
+            .and_then(|t| parse_provider(&t, Some(&stem)));
+        match res {
+            Ok((provider, template)) => out.push(Loaded { provider, template, file: f }),
+            Err(e) => errors.push((stem, format!("{e:#}"))),
+        }
+    }
+    (out, errors)
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RelayToml {
+    pub port: u16,
+    pub default_route: Option<String>,
+    pub needs_input_timeout_s: u64,
+    pub auto_compact_pct: u8,
+    pub notify: bool,
+    pub summary_route: String,
+}
+
+impl Default for RelayToml {
+    fn default() -> Self {
+        RelayToml {
+            port: 4791,
+            default_route: Some("quick".into()),
+            needs_input_timeout_s: 600,
+            auto_compact_pct: 80,
+            notify: true,
+            summary_route: "quick".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RouteDef {
+    pub chain: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RoutesToml {
+    pub route: BTreeMap<String, RouteDef>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_detection_and_placeholders() {
+        let t = r#"name = "ollama"
+runner = "ollama-api"
+[models]
+url = "{endpoint}/api/tags"
+parse = "json:models[].name"
+"#;
+        let (p, template) = parse_provider(t, Some("ollama")).unwrap();
+        assert!(template);
+        assert!(p.is_builtin_runner());
+        let bad = "name = \"x\"\nrun = [\"x\", \"{nope}\"]\n";
+        assert!(parse_provider(bad, None).unwrap_err().to_string().contains("unknown placeholder"));
+        let mismatch = "name = \"x\"\nrun = [\"x\"]\n";
+        assert!(parse_provider(mismatch, Some("y")).is_err());
+    }
+
+    #[test]
+    fn mode_order() {
+        assert!(Mode::Readonly < Mode::Ask && Mode::Ask < Mode::Auto && Mode::Auto < Mode::Allow);
+    }
+}

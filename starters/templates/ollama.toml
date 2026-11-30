@@ -1,0 +1,18 @@
+# Template: plain answers from any Ollama-compatible server (built-in HTTP runner).
+# Copy under a new name with an endpoint, e.g. name = "ollama-laptop",
+# endpoint = "http://127.0.0.1:11435" (the relay-provider skill does this).
+name    = "ollama"
+description = "Plain chat with an Ollama server (no tools)"
+runner  = "ollama-api"
+# endpoint = "http://127.0.0.1:11434"
+timeout_s   = 900
+concurrency = 1
+
+[models]
+url     = "{endpoint}/api/tags"
+parse   = "json:models[].name"
+exclude = "embed"
+
+[check]
+url = "{endpoint}/api/version"
+timeout_s = 3
