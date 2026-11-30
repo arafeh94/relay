@@ -273,3 +273,21 @@ async fn events_stream_and_restart_recovery() {
     assert_eq!(r.state, "failed");
     assert!(r.error.unwrap().contains("restarted"));
 }
+
+#[tokio::test]
+async fn session_id_from_stderr_text() {
+    let tp = text_provider("tx", &[], "[output]
+format = \"text\"
+session_regex = \"session (sess-[0-9]+)\"
+[resume]
+args = [\"--resume\", \"{session}\"]
+");
+    let h = H::start(&[("tx", tp)], "").await;
+    let id = start(&h, json!({"prompt": "hello", "cwd": cwd(), "provider": "tx"})).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let session = v["session"].as_str().expect("session parsed from stderr").to_string();
+    assert!(session.starts_with("sess-"), "{v}");
+    h.call("continue_task", json!({"task_id": id, "prompt": "ARGS"})).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(v["answer"].as_str().unwrap().contains(&session), "{v}");
+}

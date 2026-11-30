@@ -531,6 +531,13 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
         structured: st.structured.clone(),
         stderr_tail: tail(&stderr_text, 4000),
     };
+    if out.session.is_none() {
+        if let Some(re) = p.output.session_regex.as_deref().and_then(|r| regex::Regex::new(r).ok()) {
+            let hay = format!("{raw_tail}
+{stderr_text}");
+            out.session = re.captures(&hay).and_then(|c| c.get(1).or_else(|| c.get(0))).map(|m| m.as_str().to_string());
+        }
+    }
     let exit_ok = status.map(|s| s.success()).unwrap_or(false);
     if let Some(kind) = end {
         let msg = match kind {

@@ -58,6 +58,7 @@ version = ["my-cli", "--version"]
               text = "type=result:result"     # answer field(s); text_last = true keeps only the last
               stream = "event.delta.text"     # live log text
               session = "session_id"
+              session_regex = "session (ses_\w+)"   # for CLIs that only print it as text (stdout or stderr)
               tokens_in = ["usage.input_tokens", "usage.cache_read_input_tokens"]   # list = summed
               tokens_out = "usage.output_tokens"
               context = ["type=assistant:message.usage.input_tokens"]   # current context (latest wins)
@@ -106,6 +107,11 @@ add `:sh` (e.g. `{cwd:sh}`) to shell-quote a value placed inside a
   `.cmd` shim to the real `.exe` or `node <entry.js>` itself.
 - WSL: `run = ["wsl", "-e", "bash", "-lc", "cd {cwd:sh} && my-cli -p {prompt:sh}"]`
   with `path_map = { "C:\\" = "/mnt/c/" }`; prefer `prompt = "stdin"` for long prompts.
+- A CLI inside WSL that is a Windows program under the hood (WSL interop finds
+  `/mnt/c/.../npm/claude`) gets Windows paths and reaches Relay on 127.0.0.1;
+  a Linux program needs `path_map` and `relay_url`. `wsl --cd {cwd}` accepts
+  the Windows folder directly. Passing values as `bash -lc '... "$0" "$@"' {model} {args} {prompt}`
+  avoids quoting altogether.
 - A provider that uses `{endpoint}` but sets none is a template and doesn't load.
 - If `provider_test` says `provider_unreachable`, the server/tunnel isn't up:
   tell the user what to start; don't retry in a loop.
