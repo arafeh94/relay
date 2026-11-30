@@ -7,6 +7,7 @@ pub mod events;
 pub mod extras;
 pub mod features;
 pub mod fieldpath;
+pub mod host;
 pub mod install;
 pub mod matcher;
 pub mod models;

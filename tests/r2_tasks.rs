@@ -370,3 +370,18 @@ async fn session_saved_mid_turn_and_safe_restart() {
     assert!(h.app.shutdown.is_cancelled());
     assert!(h.app.restart_requested.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn lowered_mode_is_reported_while_running() {
+    let h = harness().await;
+    let id = start(&h, json!({"prompt": "HOLD:3", "cwd": cwd(), "provider": "fj", "mode": "allow"})).await;
+    let st = wait_state(&h, &id, &["running"], 15).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, st2) = h.call("task_status", json!({"task_id": id})).await;
+    assert_eq!(st2["mode"], "auto", "effective mode set at start: {st} {st2}");
+    assert_eq!(st2["mode_requested"], "allow");
+    assert_eq!(st2["turn_state"], "running");
+    h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let (_, log) = h.call("task_log", json!({"task_id": id})).await;
+    assert!(log["text"].as_str().unwrap().contains("mode allow was requested; fj runs with auto (its max is auto)"), "{log}");
+}

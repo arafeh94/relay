@@ -713,6 +713,8 @@ impl RelayServer {
             work_dir: work.clone(),
             timeout: Duration::from_secs(p.timeout_s.min(900)),
             structured_spec: prep.structured_spec(&p),
+            host_dir: None,
+            meta: serde_json::Value::Null,
         };
         let out = crate::run::run(req, crate::run::RunControl::default()).await;
         let _ = std::fs::remove_dir_all(&work);

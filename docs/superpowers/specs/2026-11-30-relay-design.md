@@ -475,6 +475,20 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
   (stdout/stderr) and `session_file` (newest session file the run wrote;
   `{cwd_name}` placeholder). `continue_task` uses `[continue]` when no session
   id is known. DeepCode resumes with `-r <id>` and forks for btw with `-f`.
+- **Tasks survive a Relay restart**: each task turn runs under a detached
+  `relay agent-host <dir>` process that owns the CLI and its pipes and talks
+  to Relay through files (stdout/stderr logs, steer.jsonl, cancel and
+  close-stdin flags, exit.json). At startup Relay reattaches to hosts still
+  running (or finished meanwhile), parses their output again without logging
+  it twice, and finishes the turn; turns still waiting in a queue start again.
+  The session id is saved the moment the CLI reports it. `relay restart`
+  refuses while tasks run (`--wait`, `--force`). One-shot calls (`ask`, `btw`)
+  and the built-in `ollama-api` runner still run inside the service.
+- **Lowered modes are visible**: when `max` lowers a requested mode, the task
+  log says so and `task_status` shows `mode_requested` next to `mode`.
+  `claude-ollama` allows `allow` (max = allow) and asks through Relay in
+  `auto` (acceptEdits + needs_input), since Claude Code's own auto mode needs
+  an Anthropic model.
 - **`ori` on this PC** is Ori Code inside WSL Ubuntu (`ori code ... prompt`):
   WSL's `ori claude` can't run because WSL only sees the Windows `claude`,
   which can't run ori's Linux key helper. Ori Code runs its tools on its own

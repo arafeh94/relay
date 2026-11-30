@@ -48,6 +48,9 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Internal: run one agent detached from the service (used by tasks)
+    #[command(hide = true)]
+    AgentHost { dir: std::path::PathBuf },
     /// Check a provider step by step (same as the provider_test tool)
     Test { provider: String },
     /// Print the JSON snippet to add Relay to an MCP client (creates a key)
@@ -125,6 +128,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Stdio => relay::shim::run(paths).await?,
+        Cmd::AgentHost { dir } => relay::host::host_main(&dir)?,
         Cmd::Restart { wait, force } => {
             let port = relay::shim::port(&paths);
             let base = format!("http://127.0.0.1:{port}");
