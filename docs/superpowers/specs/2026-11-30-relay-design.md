@@ -150,7 +150,7 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
 **Endpoints are per provider, never fixed.** Any provider file may set
 `endpoint = "http://127.0.0.1:11435"` (used as `{endpoint}` in `run`,
 `env`, `[models]` and `[check]`), so several providers can each use their
-own tunnel or server, e.g. `ollama-laptop` on 11434 and `ollama-gpu` on
+own server: local Ollama on this PC, or remote ones behind tunnels, e.g. `ollama-laptop` on 11434 and `ollama-gpu` on
 11435, `claude-ollama-gpu` on 11435. The Ollama entries ship as **templates**
 with no endpoint: they don't load as providers until one is set, and the
 `relay-provider` skill asks for the address (and a name) each time one is
@@ -171,14 +171,16 @@ added. The same works for any HTTP-backed provider, not only Ollama.
 - **Remote models, local agents** (user's decision): there is no SSH
   transport for CLIs. Agents always run on this PC so their tools act here;
   only the model may be remote. Relay does **not** start or manage tunnels or
-  model servers: the user opens the SSH tunnel and runs Ollama themselves.
+  model servers: the user runs them (Ollama on this PC, or elsewhere behind a
+  tunnel they open). To Relay an endpoint is just a URL; how it's reached is
+  not its concern.
 - **Unreachable providers fail loudly** (user's decision). A provider may
   declare `[check]` (`url = "{endpoint}/api/version"` or
   `run = [...]`), run before every call with a short timeout; spawn failures
   (binary missing) and connection refused count too.
   - Direct call to that provider: immediate error
     `provider_unreachable: <name>: <reason>` (e.g. "nothing listening on
-    127.0.0.1:11435 - is the tunnel open?"), no retries, no waiting.
+    127.0.0.1:11435 - is the server running?"), no retries, no waiting.
   - In a route: skipped, the reason listed in `skipped`; if every hop fails,
     the error lists each provider's reason.
   - `providers` shows it as unreachable with the last reason.
