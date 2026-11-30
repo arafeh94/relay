@@ -133,6 +133,9 @@ pub struct OutputSec {
     /// Regex (first group) that finds the session id in stdout or stderr, for
     /// CLIs that only print it as text.
     pub session_regex: Option<String>,
+    /// Glob of the CLI's session files: after a run, the newest one written
+    /// during it names the session (its file stem). Placeholders allowed.
+    pub session_file: Option<String>,
 }
 
 impl Default for OutputSec {
@@ -152,6 +155,7 @@ impl Default for OutputSec {
             model: OneOrMany::default(),
             text_last: false,
             session_regex: None,
+            session_file: None,
         }
     }
 }
@@ -360,7 +364,7 @@ impl Default for Provider {
 
 pub const PLACEHOLDERS: &[&str] = &[
     "prompt", "prompt_file", "model", "cwd", "session", "path", "schema_file", "relay_mcp_config",
-    "task", "endpoint", "pid", "args", "command", "schema_json",
+    "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name",
 ];
 
 impl Provider {

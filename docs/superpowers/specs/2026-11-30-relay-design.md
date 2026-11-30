@@ -471,6 +471,15 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
   clicking opens the task log. MCP clients get results by `task_result wait_s`;
   push is SSE `/events` + toast.
 - **Extra tools**: `task_decisions` (the audit log), `whoami`.
+- **Session ids printed as text or only on disk**: `[output] session_regex`
+  (stdout/stderr) and `session_file` (newest session file the run wrote;
+  `{cwd_name}` placeholder). `continue_task` uses `[continue]` when no session
+  id is known. DeepCode resumes with `-r <id>` and forks for btw with `-f`.
+- **`ori` on this PC** is Ori Code inside WSL Ubuntu (`ori code ... prompt`):
+  WSL's `ori claude` can't run because WSL only sees the Windows `claude`,
+  which can't run ori's Linux key helper. Ori Code runs its tools on its own
+  (no permission flags); commands it backgrounds live in its exec-server and
+  outlive a cancel.
 
 ## 11. Left to the builder
 - Exact flags per starter CLI (verify against `--help`; Lumen's drivers in

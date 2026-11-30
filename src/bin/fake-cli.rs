@@ -146,6 +146,11 @@ fn main() {
     let fail = prompt.contains("FAIL");
     let limit = prompt.contains("LIMIT") || flag("--force-limit");
 
+    if let Ok(d) = std::env::var("FAKE_SESSION_DIR") {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(std::path::Path::new(&d).join(format!("{session}.jsonl")), "{}
+");
+    }
     if format == "text" {
         if limit {
             eprintln!("Error: usage limit reached, resets in 2h");

@@ -455,6 +455,8 @@ pub struct TurnPlan {
     pub direct: bool,
     pub mode: Option<Mode>,
     pub resume: Option<String>,
+    /// No session id: use the provider's [continue] args.
+    pub continue_last: bool,
     pub prep: Arc<crate::features::Prepared>,
 }
 
@@ -503,12 +505,13 @@ pub async fn run_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan:
     let task2 = task.clone();
     let prompt2 = prompt.clone();
     let resume = plan.resume.clone();
+    let continue_last = plan.continue_last;
     let prep = plan.prep.clone();
     let res = app
         .execute(plan.targets, plan.skips, plan.direct, plan.mode, "task", Some(&task), move |t: Target, choice: ModeChoice| {
             let (app, task, prompt, resume, cwd, dir, live, prep) =
                 (app2.clone(), task2.clone(), prompt2.clone(), resume.clone(), cwd.clone(), dir.clone(), live.clone(), prep.clone());
-            Box::pin(async move { run_one(app, task, n, prompt, resume, cwd, dir, live, prep, t, choice).await })
+            Box::pin(async move { run_one(app, task, n, prompt, resume, continue_last, cwd, dir, live, prep, t, choice).await })
         })
         .await;
 
@@ -594,6 +597,7 @@ async fn run_one(
     n: i64,
     prompt: String,
     resume: Option<String>,
+    continue_last: bool,
     cwd: PathBuf,
     dir: PathBuf,
     live: Arc<Live>,
@@ -634,6 +638,11 @@ async fn run_one(
         match &p.resume {
             Some(r) => section.extend(r.args.iter().cloned()),
             None => return Outcome::fail(FailKind::Config, format!("{} has no [resume] section", p.name)),
+        }
+    } else if continue_last {
+        match &p.continue_ {
+            Some(c) => section.extend(c.args.iter().cloned()),
+            None => return Outcome::fail(FailKind::Config, format!("{} has no [continue] section", p.name)),
         }
     }
     let work = dir.join(format!("turn-{n}"));

@@ -59,6 +59,7 @@ version = ["my-cli", "--version"]
               stream = "event.delta.text"     # live log text
               session = "session_id"
               session_regex = "session (ses_\w+)"   # for CLIs that only print it as text (stdout or stderr)
+              session_file = "~/.my-cli/sessions/*{cwd_name}*/*.jsonl"   # or: newest session file the run wrote (stem = id)
               tokens_in = ["usage.input_tokens", "usage.cache_read_input_tokens"]   # list = summed
               tokens_out = "usage.output_tokens"
               context = ["type=assistant:message.usage.input_tokens"]   # current context (latest wins)
@@ -71,7 +72,7 @@ version = ["my-cli", "--version"]
 [needs_input] mode = "permission-prompt-tool"
               args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
 [resume]      args = ["--resume", "{session}"]
-[continue]    args = ["--continue"]
+[continue]    args = ["--continue"]           # used by continue_task when no session id is known
 [btw]         args = ["--resume", "{session}", "--fork-session"]
 [steer]       mode = "stdin-jsonl"            # or "queue"
 [slash]       mode = "prompt"
@@ -98,7 +99,7 @@ version = ["my-cli", "--version"]
 **Field paths**: `a.b` nested field, `list[]` any array element,
 `path=value` match, `filter=value:path` take `path` from matching events.
 **Placeholders**: `{prompt} {prompt_file} {model} {cwd} {session} {path}
-{schema_file} {schema_json} {relay_mcp_config} {task} {endpoint} {pid} {args}`;
+{schema_file} {schema_json} {relay_mcp_config} {task} {endpoint} {pid} {args} {cwd_name}`;
 add `:sh` (e.g. `{cwd:sh}`) to shell-quote a value placed inside a
 `bash -lc "..."` string.
 

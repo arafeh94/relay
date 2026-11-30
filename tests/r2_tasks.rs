@@ -291,3 +291,51 @@ args = [\"--resume\", \"{session}\"]
     let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
     assert!(v["answer"].as_str().unwrap().contains(&session), "{v}");
 }
+
+#[tokio::test]
+async fn session_from_newest_file_and_continue_without_id() {
+    let sdir = tmpdir("sessfiles");
+    let pat = format!("{}/*.jsonl", sdir.to_string_lossy().replace('\\', "/"));
+    let sf = text_provider("sf", &[], &format!(
+        "[env]
+FAKE_SESSION_DIR = '{}'
+[output]
+format = \"text\"
+session_file = '{pat}'
+[resume]
+args = [\"--resume\", \"{{session}}\"]
+",
+        sdir.to_string_lossy()));
+    let cont = text_provider("cont", &[], "[continue]
+args = [\"--continue-last\"]
+");
+    let h = H::start(&[("sf", sf), ("cont", cont)], "").await;
+    // stale file from before the run must not be picked
+    std::fs::write(sdir.join("old-session.jsonl"), "{}").unwrap();
+    let t = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let f = std::fs::File::options().write(true).open(sdir.join("old-session.jsonl")).unwrap();
+    f.set_modified(t).unwrap();
+    drop(f);
+    let id = start(&h, json!({"prompt": "hi", "cwd": cwd(), "provider": "sf"})).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let s = v["session"].as_str().expect("session from file").to_string();
+    assert!(s.starts_with("sess-"), "{v}");
+    h.call("continue_task", json!({"task_id": id, "prompt": "ARGS"})).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(v["answer"].as_str().unwrap().contains(&format!("\"--resume\",\"{s}\"")), "{v}");
+
+    // no session id at all: [continue] is used
+    let id = start(&h, json!({"prompt": "hi", "cwd": cwd(), "provider": "cont"})).await;
+    h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let (ok, v) = h.call("continue_task", json!({"task_id": id, "prompt": "ARGS"})).await;
+    assert!(ok, "{v}");
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(v["answer"].as_str().unwrap().contains("--continue-last"), "{v}");
+    // neither: a clear error
+    let ft = text_provider("plainx", &[], "");
+    h.write_provider("plainx", &ft);
+    let id = start(&h, json!({"prompt": "hi", "cwd": cwd(), "provider": "plainx"})).await;
+    h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let (ok, v) = h.call("continue_task", json!({"task_id": id, "prompt": "x"})).await;
+    assert!(!ok && v.as_str().unwrap().contains("no session id"), "{v}");
+}

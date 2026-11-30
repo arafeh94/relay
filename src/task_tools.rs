@@ -120,7 +120,7 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
     let _ = std::fs::create_dir_all(app.paths.task_dir(&id));
     app.ext.live(&id);
     app.ext.bump();
-    let plan = TurnPlan { targets, skips, direct, mode, resume: nt.resume_session, prep: Arc::new(prep) };
+    let plan = TurnPlan { targets, skips, direct, mode, resume: nt.resume_session, continue_last: false, prep: Arc::new(prep) };
     tasks::spawn_turn(app.clone(), id.clone(), 1, a.prompt.clone(), plan);
     Ok(json!({"task_id": id, "state": "queued", "cwd": row.cwd, "branch": row.branch, "parent": row.parent}))
 }
@@ -130,14 +130,18 @@ pub fn start_turn(app: &Arc<App>, row: &TaskRow, prompt: String, kind: &str) -> 
     if ACTIVE.contains(&row.state.as_str()) {
         return Err(format!("task {} is {}; wait for it, steer it, or cancel it first", row.id, row.state));
     }
-    let Some(session) = row.session.clone() else {
-        return Err(format!("task {} has no session id, so it can't continue (try handoff)", row.id));
-    };
     let cfg = app.config();
     let pname = row.provider.clone().ok_or("task never ran on a provider")?;
     let p = cfg.provider(&pname)?;
-    if p.resume.is_none() {
-        return Err(format!("{pname} has no [resume] section"));
+    // A known session id resumes exactly that session; without one, a provider's
+    // [continue] (e.g. "the last session in this folder") is used instead.
+    let session = row.session.clone().filter(|_| p.resume.is_some());
+    let continue_last = session.is_none() && p.continue_.is_some();
+    if session.is_none() && !continue_last {
+        return Err(match (&row.session, &p.resume) {
+            (Some(_), None) => format!("{pname} has no [resume] or [continue] section"),
+            _ => format!("task {} has no session id and {pname} has no [continue], so it can't continue (try handoff)", row.id),
+        });
     }
     let n = app.db.turns(&row.id).map_err(|e| e.to_string())?.iter().map(|t| t.n).max().unwrap_or(0) + 1;
     let live = app.ext.reset_live(&row.id);
@@ -152,7 +156,7 @@ pub fn start_turn(app: &Arc<App>, row: &TaskRow, prompt: String, kind: &str) -> 
     app.set_state(&row.id, "queued");
     let mode = row.mode_req.as_deref().map(Mode::parse).transpose().map_err(|e| e.to_string())?;
     let prep = crate::features::Prepared::none();
-    let plan = TurnPlan { targets: vec![Target { provider: p, model: row.model.clone() }], skips: vec![], direct: true, mode, resume: Some(session), prep: Arc::new(prep) };
+    let plan = TurnPlan { targets: vec![Target { provider: p, model: row.model.clone() }], skips: vec![], direct: true, mode, resume: session, continue_last, prep: Arc::new(prep) };
     tasks::spawn_turn(app.clone(), row.id.clone(), n, prompt, plan);
     Ok(n)
 }
