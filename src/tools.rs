@@ -27,6 +27,18 @@ pub fn to_json(v: impl Serialize) -> Result<String, String> {
     serde_json::to_string_pretty(&v).map_err(|e| e.to_string())
 }
 
+/// First line of a version command, or a `version` field when it prints JSON.
+pub fn version_line(s: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(s.trim()) {
+        for path in ["/version", "/data/version"] {
+            if let Some(x) = v.pointer(path).and_then(|x| x.as_str()) {
+                return x.to_string();
+            }
+        }
+    }
+    s.lines().next().unwrap_or("").trim().to_string()
+}
+
 pub fn caller(parts: &Parts) -> Option<Caller> {
     parts.extensions.get::<Caller>().cloned()
 }
@@ -198,7 +210,7 @@ impl RelayServer {
                             .await
                             .ok()
                             .map(|(_, o, e)| if o.trim().is_empty() { e } else { o })
-                            .map(|s| s.lines().next().unwrap_or("").trim().to_string()),
+                            .map(|s| version_line(&s)),
                         Err(_) => None,
                     }
                 };
