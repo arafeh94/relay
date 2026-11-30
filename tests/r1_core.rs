@@ -191,6 +191,35 @@ async fn keys_are_required() {
 }
 
 #[tokio::test]
+async fn session_delete_is_204() {
+    // The Python MCP SDK only accepts 200/204 when it ends a session (rmcp says 202).
+    let h = harness().await;
+    let http = reqwest::Client::new();
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let r = http
+        .post(format!("{}/mcp", h.base))
+        .bearer_auth(&h.key)
+        .header("accept", "application/json, text/event-stream")
+        .json(&init)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let sid = r.headers()["mcp-session-id"].to_str().unwrap().to_string();
+    drop(r);
+    let r = http
+        .delete(format!("{}/mcp", h.base))
+        .bearer_auth(&h.key)
+        .header("mcp-session-id", &sid)
+        .header("mcp-protocol-version", "2025-06-18")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn templates_need_an_endpoint() {
     let h = harness().await;
     let tmpl = "name = \"oll\"\nrunner = \"ollama-api\"\n[models]\nurl = \"{endpoint}/api/tags\"\nparse = \"json:models[].name\"\n";
