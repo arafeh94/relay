@@ -12,6 +12,9 @@ default = "deepseek-flash"
 
 [output]
 format = "text"
+# DeepCode prints no session id; it is the newest session file the run wrote
+# (folders are named <folder name>-<hash>, older ones the full path).
+session_file = "~/.deepcode/projects/*{cwd_name}*/*.jsonl"
 
 # No permission flags: it runs with full access (user's decision: auto = allow).
 [permissions]
@@ -19,8 +22,14 @@ max   = "allow"
 auto  = []
 allow = []
 
+[resume]
+args = ["-r", "{session}"]
+
 [continue]
 args = ["-l"]
+
+[btw]
+args = ["-f", "{session}"]
 
 [limits]
 patterns = ["rate.?limit", "\\b429\\b", "\\b402\\b", "insufficient balance", "quota"]

@@ -134,6 +134,7 @@ pub fn provider_env(p: &Provider, vars: &Vars) -> Result<std::collections::BTree
 pub fn base_vars(p: &Provider, model: Option<&str>, cwd: &std::path::Path) -> Vars {
     let mut v = Vars::new(&p.path_map);
     v.set("cwd", cwd.to_string_lossy());
+    v.set("cwd_name", cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     v.set_opt("endpoint", p.endpoint.clone());
     v.set_opt("model", model.map(String::from).or_else(|| p.default_model()));
     v
@@ -302,6 +303,7 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
         return crate::ollama::run(req, ctl).await;
     }
     let started = Instant::now();
+    let started_wall = std::time::SystemTime::now() - Duration::from_secs(2);
     let p = req.provider.clone();
     let mut vars = base_vars(&p, req.model.as_deref(), &req.cwd);
     for (k, v) in &req.vars {
@@ -538,6 +540,11 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
             out.session = re.captures(&hay).and_then(|c| c.get(1).or_else(|| c.get(0))).map(|m| m.as_str().to_string());
         }
     }
+    if out.session.is_none() {
+        if let Some(pat) = p.output.session_file.as_deref().and_then(|g| vars.subst(g).ok()) {
+            out.session = newest_session_file(&pat, started_wall);
+        }
+    }
     let exit_ok = status.map(|s| s.success()).unwrap_or(false);
     if let Some(kind) = end {
         let msg = match kind {
@@ -577,6 +584,22 @@ pub async fn run(req: RunRequest, mut ctl: RunControl) -> Outcome {
         out.failure = Some(Failure { kind, message: msg });
     }
     out
+}
+
+/// Stem of the newest file matching `pattern` (case-insensitive, `~` = home)
+/// that was modified since `since`.
+pub fn newest_session_file(pattern: &str, since: std::time::SystemTime) -> Option<String> {
+    let pat = match pattern.strip_prefix("~/").or_else(|| pattern.strip_prefix("~\\")) {
+        Some(rest) => dirs::home_dir()?.join(rest).to_string_lossy().into_owned(),
+        None => pattern.to_string(),
+    };
+    let opts = glob::MatchOptions { case_sensitive: false, ..Default::default() };
+    glob::glob_with(&pat.replace('\\', "/"), opts)
+        .ok()?
+        .flatten()
+        .filter_map(|f| std::fs::metadata(&f).and_then(|m| m.modified()).ok().filter(|t| *t >= since).map(|t| (t, f)))
+        .max_by_key(|(t, _)| *t)
+        .and_then(|(_, f)| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
 }
 
 #[cfg(test)]
