@@ -6,7 +6,7 @@ Status: design, awaiting approval (2026-11-30)
 
 One always-on local service that lets any MCP client (Claude Code, IDE plugins,
 Mochi, Lumen, scripts) use any LLM agent CLI on the PC (or on another machine
-in WSL, or with models on a remote Ollama server) through one interface: ask questions, run agent tasks that
+with models on a remote Ollama server) through one interface: ask questions, run agent tasks that
 read and modify files, resume, steer, hand off between providers, and see usage.
 
 Why: model lists and provider logic are hardcoded today (Mochi's `brain.json`,
@@ -70,7 +70,6 @@ name    = "claude"
 run     = ["claude", "-p", "--output-format", "stream-json", "--verbose", "{prompt}"]
 prompt  = "arg"                 # arg | stdin | file ({prompt_file})
 cwd     = "{cwd}"
-via     = "local"               # local | wsl | wsl:<distro>
 timeout_s   = 1800
 concurrency = 4                 # per-provider queue; 1 = one at a time
 env = { SOME_KEY = "cred:relay/some-key" }   # cred: = Windows Credential Manager
@@ -150,8 +149,11 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
   through `cmd.exe`/PowerShell (they mangle quoting). Relay resolves the shim to
   `node <package entry js>` (learned in Lumen's Codex driver) or the real
   `.exe`, and spawns directly with an argument vector.
-- **`via = "wsl"`**: `wsl.exe -e bash -lc '<quoted argv>'`; `cwd` mapped
-  `C:\x` → `/mnt/c/x`.
+- **No special transports** (user's decision): `run` is whatever command the
+  user gives. Running a CLI inside WSL, a container or anything else is just
+  part of that command (e.g. `["wsl", "-e", "bash", "-lc", "cd "$(wslpath '{cwd}')" && ori …"]`);
+  Relay treats it like any other command. `provider_add` asks for the full
+  command.
 - **Remote models, local agents** (user's decision): there is no SSH
   transport for CLIs. Agents always run on this PC so their tools act here;
   only the model may be remote. A provider can declare a `[tunnel]` that
@@ -301,7 +303,7 @@ relay mcp-config       print the JSON snippet to add Relay to Claude Code etc.
 ## 9. Build phases (one PR each, branch `claude/<phase>`)
 
 1. **R1 Core**: service + HTTP MCP + stdio shim, keys, config loading,
-   provider files, spawning (npm-shim resolution, Job Objects, wsl, tunnels
+   provider files, spawning (npm-shim resolution, Job Objects, tunnels
    transports), `providers`, `models`, `auth_status`, `ask`, routes, fallback,
    bench, limit detection, secrets, `provider_test`, starter providers,
    `install`.
