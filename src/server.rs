@@ -70,13 +70,25 @@ pub fn router(app: Arc<App>, extra_hosts: Vec<String>) -> Router {
     let service: StreamableHttpService<crate::tools::RelayServer, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(crate::tools::RelayServer::new(app2.clone())), Arc::new(sessions), cfg);
     let cb = CallbackHosts(Arc::new(extra_hosts));
+    let mcp = Router::new().nest_service("/mcp", service).layer(middleware::from_fn(delete_no_content));
     let protected = Router::new()
-        .nest_service("/mcp", service)
+        .merge(mcp)
         .merge(crate::events::routes(app.clone()))
         .layer(middleware::from_fn_with_state((app.clone(), cb), auth));
     Router::new()
         .route("/health", get(|| async { axum::Json(serde_json::json!({"name": "relay", "version": env!("CARGO_PKG_VERSION")})) }))
         .merge(protected)
+}
+
+/// rmcp answers a session DELETE with 202 (empty body); the Python MCP SDK accepts only 200/204
+/// and logs "Session termination failed: 202". The session is closed either way.
+async fn delete_no_content(req: Request, next: Next) -> Response {
+    let delete = req.method() == axum::http::Method::DELETE;
+    let mut res = next.run(req).await;
+    if delete && res.status() == StatusCode::ACCEPTED {
+        *res.status_mut() = StatusCode::NO_CONTENT;
+    }
+    res
 }
 
 /// Hosts from providers' `relay_url` (non-loopback) that Relay also listens on.
