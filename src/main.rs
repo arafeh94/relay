@@ -44,7 +44,7 @@ enum Cmd {
         /// Wait until no task is active, then restart
         #[arg(long)]
         wait: bool,
-        /// Restart now even though tasks are running (they are killed)
+        /// Restart now even though tasks are running (agent tasks keep running and are picked up again)
         #[arg(long)]
         force: bool,
     },
@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
                     let v: serde_json::Value = r.json().await.unwrap_or_default();
                     if status.is_success() {
                         let killed = v["killed_tasks"].as_array().map(|a| a.len()).unwrap_or(0);
-                        println!("restarting{}", if killed > 0 { format!(" (killed {killed} running task(s))") } else { String::new() });
+                        println!("restarting{}", if killed > 0 { format!(" ({killed} active task(s): agent tasks keep running and are picked up again)") } else { String::new() });
                         break;
                     }
                     if status.as_u16() == 409 && wait {
