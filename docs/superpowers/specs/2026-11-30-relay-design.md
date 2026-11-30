@@ -140,13 +140,21 @@ Placeholders: `{prompt} {prompt_file} {model} {cwd} {session} {path}
 | `opencode` | `opencode run -m {model} --format json` | models via `opencode models`, usage via `opencode stats --json`, `concurrency = 1`, `[cancel]` interrupts its background server |
 | `ori` | `ori claude --model {model} -- -p …` (Windows `ori.exe`) | Claude Code harness on OpenRouter; models from OpenRouter catalog (`:free` first); usage via `ori operations usage --json` |
 | `deepcode` | `deepcode -x -p {prompt}` | continue via `deepcode -l`; models from `~/.deepcode/settings.json` |
-| `ollama` | built-in runner `ollama-api` (HTTP, no CLI) | plain answers for `ask`; models from `/api/tags` |
-| `claude-ollama` | `claude -p …` with `ANTHROPIC_BASE_URL=http://127.0.0.1:11434` | Claude Code agent on this PC, model from Ollama (needs an Ollama version with the Anthropic API) |
-| `opencode-ollama` | `opencode run` with an Ollama provider in its config | OpenCode agent on this PC, model from Ollama |
+| `ollama` (template) | built-in runner `ollama-api` (HTTP, no CLI) against `{endpoint}` | plain answers for `ask`; models from `{endpoint}/api/tags` |
+| `claude-ollama` (template) | `claude -p …` with `ANTHROPIC_BASE_URL={endpoint}` | Claude Code agent on this PC, model from Ollama (needs an Ollama version with the Anthropic API) |
+| `opencode-ollama` (template) | `opencode run` with an Ollama provider pointed at `{endpoint}` | OpenCode agent on this PC, model from Ollama |
 
 Exact flags for each starter are verified against the installed CLI during the
 build (each CLI's `--help`), and `provider_test` must pass for all of them.
 
+**Endpoints are per provider, never fixed.** Any provider file may set
+`endpoint = "http://127.0.0.1:11435"` (used as `{endpoint}` in `run`,
+`env`, `[models]` and `[check]`), so several providers can each use their
+own tunnel or server, e.g. `ollama-laptop` on 11434 and `ollama-gpu` on
+11435, `claude-ollama-gpu` on 11435. The Ollama entries ship as **templates**
+with no endpoint: they don't load as providers until one is set, and the
+`relay-provider` skill asks for the address (and a name) each time one is
+added. The same works for any HTTP-backed provider, not only Ollama.
 ### Running commands
 - **Windows npm shims** (`claude.ps1`, `opencode.ps1`, `deepcode.ps1`): never go
   through `cmd.exe`/PowerShell (they mangle quoting). Relay resolves the shim to
@@ -165,12 +173,12 @@ build (each CLI's `--help`), and `provider_test` must pass for all of them.
   only the model may be remote. Relay does **not** start or manage tunnels or
   model servers: the user opens the SSH tunnel and runs Ollama themselves.
 - **Unreachable providers fail loudly** (user's decision). A provider may
-  declare `[check]` (`url = "http://127.0.0.1:11434/api/version"` or
+  declare `[check]` (`url = "{endpoint}/api/version"` or
   `run = [...]`), run before every call with a short timeout; spawn failures
   (binary missing) and connection refused count too.
   - Direct call to that provider: immediate error
     `provider_unreachable: <name>: <reason>` (e.g. "nothing listening on
-    127.0.0.1:11434 - is the tunnel open?"), no retries, no waiting.
+    127.0.0.1:11435 - is the tunnel open?"), no retries, no waiting.
   - In a route: skipped, the reason listed in `skipped`; if every hop fails,
     the error lists each provider's reason.
   - `providers` shows it as unreachable with the last reason.
@@ -344,7 +352,7 @@ only when `provider_test` passes. Relay never calls a model to add a provider.
 - Live smoke tests per real provider are `#[ignore]` and run manually
   (`cargo test -- --ignored live_`), each one prompt.
 - Each phase ends with `provider_test` passing for claude, opencode, ori,
-  deepcode and the Ollama starters.
+  deepcode, and any Ollama providers the user has set up.
 
 ## 10. Calls made by Claude (user may override)
 - Rust, `rmcp`, port 4791, data dir `%LOCALAPPDATA%\Relay`, name "Relay".
