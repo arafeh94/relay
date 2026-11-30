@@ -1,25 +1,773 @@
-//! Tasks (R2). R1 only needs the state holder and the migration hook.
+//! Tasks (R2): run_task, queues, turns, needs_input (approve/respond),
+//! cancel, continue, worktrees, child tasks, completion notices.
 
+use crate::app::{App, Skip, Target};
+use crate::changes;
 use crate::db::Db;
+use crate::perms::ModeChoice;
+use crate::provider::{Mode, Provider, SteerSec};
+use crate::run::{self, FailKind, Outcome, RunControl, RunRequest};
+use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+pub const ACTIVE: &[&str] = &["queued", "running", "needs_input"];
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS tasks(
+  id TEXT PRIMARY KEY, parent TEXT, created TEXT NOT NULL, updated TEXT NOT NULL, state TEXT NOT NULL,
+  provider TEXT, model TEXT, route TEXT, req_provider TEXT, req_model TEXT, mode_req TEXT, mode TEXT,
+  cwd TEXT NOT NULL, orig_cwd TEXT NOT NULL, worktree TEXT, branch TEXT, base_branch TEXT, repo TEXT,
+  session TEXT, notify INTEGER NOT NULL DEFAULT 1, auto_compact INTEGER NOT NULL DEFAULT 0,
+  error TEXT, caller TEXT, attachments TEXT, schema TEXT, adopted INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent);
+CREATE TABLE IF NOT EXISTS turns(
+  task_id TEXT NOT NULL, n INTEGER NOT NULL, prompt TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'turn',
+  state TEXT NOT NULL, started TEXT, ended TEXT, provider TEXT, model TEXT, answer TEXT, structured TEXT,
+  tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, context INTEGER,
+  error TEXT, before TEXT, after TEXT, skipped TEXT, PRIMARY KEY(task_id, n));
+CREATE TABLE IF NOT EXISTS decisions(
+  id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, at TEXT NOT NULL, tool TEXT, input TEXT,
+  answer TEXT NOT NULL, answered_by TEXT NOT NULL);
+"#;
+
+pub fn migrate(db: &Db) -> anyhow::Result<()> {
+    db.exec_batch(SCHEMA)
+}
+
+// ---------- rows ----------
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TaskRow {
+    pub id: String,
+    pub parent: Option<String>,
+    pub created: String,
+    pub updated: String,
+    pub state: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub route: Option<String>,
+    pub req_provider: Option<String>,
+    pub req_model: Option<String>,
+    pub mode_req: Option<String>,
+    pub mode: Option<String>,
+    pub cwd: String,
+    pub orig_cwd: String,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub repo: Option<String>,
+    pub session: Option<String>,
+    pub notify: bool,
+    pub auto_compact: bool,
+    pub error: Option<String>,
+    pub caller: Option<String>,
+    #[serde(skip)]
+    pub attachments: Option<String>,
+    #[serde(skip)]
+    pub schema: Option<String>,
+    pub adopted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TurnRow {
+    pub n: i64,
+    pub prompt: String,
+    pub kind: String,
+    pub state: String,
+    pub started: Option<String>,
+    pub ended: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub answer: Option<String>,
+    pub structured: Option<String>,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub context: Option<i64>,
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub before: Option<String>,
+    #[serde(skip)]
+    pub after: Option<String>,
+    pub skipped: Option<String>,
+}
+
+const TASK_COLS: &str = "id, parent, created, updated, state, provider, model, route, req_provider, req_model, mode_req, mode, cwd, orig_cwd, worktree, branch, base_branch, repo, session, notify, auto_compact, error, caller, attachments, schema, adopted";
+
+fn task_from(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
+    Ok(TaskRow {
+        id: r.get(0)?,
+        parent: r.get(1)?,
+        created: r.get(2)?,
+        updated: r.get(3)?,
+        state: r.get(4)?,
+        provider: r.get(5)?,
+        model: r.get(6)?,
+        route: r.get(7)?,
+        req_provider: r.get(8)?,
+        req_model: r.get(9)?,
+        mode_req: r.get(10)?,
+        mode: r.get(11)?,
+        cwd: r.get(12)?,
+        orig_cwd: r.get(13)?,
+        worktree: r.get(14)?,
+        branch: r.get(15)?,
+        base_branch: r.get(16)?,
+        repo: r.get(17)?,
+        session: r.get(18)?,
+        notify: r.get::<_, i64>(19)? != 0,
+        auto_compact: r.get::<_, i64>(20)? != 0,
+        error: r.get(21)?,
+        caller: r.get(22)?,
+        attachments: r.get(23)?,
+        schema: r.get(24)?,
+        adopted: r.get::<_, i64>(25)? != 0,
+    })
+}
+
+const TURN_COLS: &str = "n, prompt, kind, state, started, ended, provider, model, answer, structured, tokens_in, tokens_out, context, error, before, after, skipped";
+
+fn turn_from(r: &rusqlite::Row) -> rusqlite::Result<TurnRow> {
+    Ok(TurnRow {
+        n: r.get(0)?,
+        prompt: r.get(1)?,
+        kind: r.get(2)?,
+        state: r.get(3)?,
+        started: r.get(4)?,
+        ended: r.get(5)?,
+        provider: r.get(6)?,
+        model: r.get(7)?,
+        answer: r.get(8)?,
+        structured: r.get(9)?,
+        tokens_in: r.get(10)?,
+        tokens_out: r.get(11)?,
+        context: r.get(12)?,
+        error: r.get(13)?,
+        before: r.get(14)?,
+        after: r.get(15)?,
+        skipped: r.get(16)?,
+    })
+}
+
+impl Db {
+    pub fn task_insert(&self, t: &TaskRow) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                &format!("INSERT INTO tasks({TASK_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)"),
+                params![
+                    t.id, t.parent, t.created, t.updated, t.state, t.provider, t.model, t.route, t.req_provider, t.req_model,
+                    t.mode_req, t.mode, t.cwd, t.orig_cwd, t.worktree, t.branch, t.base_branch, t.repo, t.session,
+                    t.notify as i64, t.auto_compact as i64, t.error, t.caller, t.attachments, t.schema, t.adopted as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+    pub fn task_get(&self, id: &str) -> anyhow::Result<Option<TaskRow>> {
+        self.with(|c| c.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"), params![id], task_from).optional())
+    }
+    pub fn task_set(&self, id: &str, col: &str, val: Option<&str>) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(&format!("UPDATE tasks SET {col} = ?1, updated = ?2 WHERE id = ?3"), params![val, crate::db::now(), id])
+                .map(|_| ())
+        })
+    }
+    pub fn task_list(&self, state: Option<&str>, limit: i64) -> anyhow::Result<Vec<TaskRow>> {
+        self.with(|c| {
+            let sql = match state {
+                Some(_) => format!("SELECT {TASK_COLS} FROM tasks WHERE state = ?1 ORDER BY created DESC LIMIT ?2"),
+                None => format!("SELECT {TASK_COLS} FROM tasks WHERE ?1 IS NULL ORDER BY created DESC LIMIT ?2"),
+            };
+            let mut s = c.prepare(&sql)?;
+            let rows = s.query_map(params![state, limit], task_from)?;
+            rows.collect()
+        })
+    }
+    pub fn task_children(&self, id: &str) -> anyhow::Result<Vec<TaskRow>> {
+        self.with(|c| {
+            let mut s = c.prepare(&format!("SELECT {TASK_COLS} FROM tasks WHERE parent = ?1 ORDER BY created"))?;
+            let rows = s.query_map(params![id], task_from)?;
+            rows.collect()
+        })
+    }
+    pub fn turn_insert(&self, task: &str, n: i64, prompt: &str, kind: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("INSERT INTO turns(task_id, n, prompt, kind, state) VALUES(?1, ?2, ?3, ?4, 'queued')", params![task, n, prompt, kind])
+                .map(|_| ())
+        })
+    }
+    pub fn turn_set(&self, task: &str, n: i64, col: &str, val: Option<&str>) -> anyhow::Result<()> {
+        self.with(|c| c.execute(&format!("UPDATE turns SET {col} = ?1 WHERE task_id = ?2 AND n = ?3"), params![val, task, n]).map(|_| ()))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn turn_finish(&self, task: &str, n: i64, state: &str, o: &Outcome, provider: &str, model: Option<&str>, skipped: &[Skip], structured: Option<&str>) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE turns SET state=?1, ended=?2, provider=?3, model=?4, answer=?5, tokens_in=?6, tokens_out=?7, context=?8, error=?9, skipped=?10, structured=?11 WHERE task_id=?12 AND n=?13",
+                params![
+                    state, crate::db::now(), provider, model, o.answer, o.tokens_in as i64, o.tokens_out as i64,
+                    o.context.map(|x| x as i64), o.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message)),
+                    serde_json::to_string(skipped).ok(), structured, task, n
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+    pub fn turns(&self, task: &str) -> anyhow::Result<Vec<TurnRow>> {
+        self.with(|c| {
+            let mut s = c.prepare(&format!("SELECT {TURN_COLS} FROM turns WHERE task_id = ?1 ORDER BY n"))?;
+            let rows = s.query_map(params![task], turn_from)?;
+            rows.collect()
+        })
+    }
+    pub fn decision_log(&self, task: &str, tool: Option<&str>, input: Option<&str>, answer: &str, by: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO decisions(task_id, at, tool, input, answer, answered_by) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![task, crate::db::now(), tool, input, answer, by],
+            )
+            .map(|_| ())
+        })
+    }
+    pub fn decisions(&self, task: &str) -> anyhow::Result<Vec<Value>> {
+        self.with(|c| {
+            let mut s = c.prepare("SELECT at, tool, input, answer, answered_by FROM decisions WHERE task_id = ?1 ORDER BY id")?;
+            let rows = s.query_map(params![task], |r| {
+                Ok(json!({"at": r.get::<_, String>(0)?, "tool": r.get::<_, Option<String>>(1)?, "input": r.get::<_, Option<String>>(2)?,
+                          "answer": r.get::<_, String>(3)?, "answered_by": r.get::<_, String>(4)?}))
+            })?;
+            rows.collect()
+        })
+    }
+}
+
+// ---------- live state ----------
+
+pub struct Live {
+    pub cancel: CancellationToken,
+    pub steer_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    pub queued_steer: Mutex<Vec<String>>,
+    pub pid: Mutex<Option<u32>>,
+    pub extend: watch::Sender<Duration>,
+    /// Provider whose queue slot this task holds right now.
+    pub slot: Mutex<Option<String>>,
+    pub allow_rules: Mutex<HashSet<String>>,
+}
+
+impl Live {
+    fn new() -> Live {
+        Live {
+            cancel: CancellationToken::new(),
+            steer_tx: Mutex::new(None),
+            queued_steer: Mutex::new(vec![]),
+            pid: Mutex::new(None),
+            extend: watch::channel(Duration::ZERO).0,
+            slot: Mutex::new(None),
+            allow_rules: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
+pub struct Pending {
+    pub question: Value,
+    pub tx: oneshot::Sender<(String, String)>, // (answer, answered_by)
+}
 
 #[derive(Default)]
-pub struct TaskState {}
-
-pub fn migrate(_db: &Db) -> anyhow::Result<()> {
-    Ok(())
+struct Q {
+    running: usize,
+    waiting: VecDeque<(String, oneshot::Sender<()>)>,
 }
 
-impl crate::app::App {
-    pub fn queue_info(&self, _provider: &str) -> serde_json::Value {
-        serde_json::json!({"running": 0, "queued": 0})
+pub struct TaskState {
+    pub live: Mutex<HashMap<String, Arc<Live>>>,
+    queues: Mutex<HashMap<String, Q>>,
+    pub events: broadcast::Sender<Value>,
+    pub pending: Mutex<HashMap<String, Pending>>,
+    pub changed: watch::Sender<u64>,
+}
+
+impl Default for TaskState {
+    fn default() -> Self {
+        TaskState {
+            live: Mutex::new(HashMap::new()),
+            queues: Mutex::new(HashMap::new()),
+            events: crate::events::channel(),
+            pending: Mutex::new(HashMap::new()),
+            changed: watch::channel(0).0,
+        }
     }
 }
 
-impl crate::tools::RelayServer {
-    pub fn task_router() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
-        rmcp::handler::server::router::tool::ToolRouter::new()
+impl TaskState {
+    pub fn bump(&self) {
+        self.changed.send_modify(|v| *v += 1);
+    }
+    pub fn live(&self, id: &str) -> Arc<Live> {
+        self.live.lock().unwrap().entry(id.to_string()).or_insert_with(|| Arc::new(Live::new())).clone()
+    }
+    pub fn get_live(&self, id: &str) -> Option<Arc<Live>> {
+        self.live.lock().unwrap().get(id).cloned()
+    }
+    /// A fresh cancel token for a new turn of a finished task.
+    pub fn reset_live(&self, id: &str) -> Arc<Live> {
+        let mut m = self.live.lock().unwrap();
+        let fresh = Arc::new(Live::new());
+        if let Some(old) = m.get(id) {
+            *fresh.allow_rules.lock().unwrap() = old.allow_rules.lock().unwrap().clone();
+            *fresh.queued_steer.lock().unwrap() = std::mem::take(&mut *old.queued_steer.lock().unwrap());
+        }
+        m.insert(id.to_string(), fresh.clone());
+        fresh
     }
 }
 
-/// Startup work: mark tasks left running by a previous run, start schedules.
-pub async fn on_start(_app: &std::sync::Arc<crate::app::App>) {}
+/// A held queue slot; released on drop.
+pub struct Slot {
+    app: Arc<App>,
+    provider: String,
+    task: String,
+    borrowed: bool,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(l) = self.app.ext.get_live(&self.task) {
+            *l.slot.lock().unwrap() = None;
+        }
+        if self.borrowed {
+            return;
+        }
+        let mut qs = self.app.ext.queues.lock().unwrap();
+        let q = qs.entry(self.provider.clone()).or_default();
+        // Hand the slot to the next waiter that is still waiting.
+        while let Some((_, tx)) = q.waiting.pop_front() {
+            if tx.send(()).is_ok() {
+                return;
+            }
+        }
+        q.running = q.running.saturating_sub(1);
+    }
+}
+
+impl App {
+    pub fn queue_info(&self, provider: &str) -> Value {
+        let qs = self.ext.queues.lock().unwrap();
+        match qs.get(provider) {
+            Some(q) => json!({"running": q.running, "queued": q.waiting.len()}),
+            None => json!({"running": 0, "queued": 0}),
+        }
+    }
+
+    pub fn queue_position(&self, provider: &str, task: &str) -> Option<usize> {
+        let qs = self.ext.queues.lock().unwrap();
+        qs.get(provider).and_then(|q| q.waiting.iter().position(|(t, _)| t == task)).map(|p| p + 1)
+    }
+
+    /// Ancestors of a task (parent first).
+    pub fn ancestors(&self, id: &str) -> Vec<String> {
+        let mut out = vec![];
+        let mut cur = self.db.task_get(id).ok().flatten().and_then(|t| t.parent);
+        while let Some(p) = cur {
+            if out.contains(&p) {
+                break;
+            }
+            out.push(p.clone());
+            cur = self.db.task_get(&p).ok().flatten().and_then(|t| t.parent);
+        }
+        out
+    }
+
+    pub fn ancestor_holding(&self, id: &str, provider: &str) -> Option<String> {
+        self.ancestors(id)
+            .into_iter()
+            .find(|a| self.ext.get_live(a).is_some_and(|l| l.slot.lock().unwrap().as_deref() == Some(provider)))
+    }
+
+    /// Wait for a slot on `p` (FIFO). A child whose ancestor holds a slot on the
+    /// same provider runs in it instead (no parent-waits-on-child deadlock).
+    pub async fn acquire(self: &Arc<Self>, p: &Provider, task: &str, cancel: &CancellationToken) -> Result<Slot, String> {
+        if let Some(a) = self.ancestor_holding(task, &p.name) {
+            if !p.parallel {
+                return Err(format!(
+                    "would_deadlock: ancestor task {a} holds {}'s slot and {} can't run two processes at once",
+                    p.name, p.name
+                ));
+            }
+            if let Some(l) = self.ext.get_live(task) {
+                *l.slot.lock().unwrap() = Some(p.name.clone());
+            }
+            return Ok(Slot { app: self.clone(), provider: p.name.clone(), task: task.into(), borrowed: true });
+        }
+        let rx = {
+            let mut qs = self.ext.queues.lock().unwrap();
+            let q = qs.entry(p.name.clone()).or_default();
+            if q.running < p.concurrency.max(1) && q.waiting.is_empty() {
+                q.running += 1;
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                q.waiting.push_back((task.to_string(), tx));
+                Some(rx)
+            }
+        };
+        if let Some(rx) = rx {
+            self.ext.bump();
+            tokio::select! {
+                r = rx => { if r.is_err() { return Err("queue closed".into()); } }
+                _ = cancel.cancelled() => {
+                    let mut qs = self.ext.queues.lock().unwrap();
+                    if let Some(q) = qs.get_mut(&p.name) {
+                        q.waiting.retain(|(t, _)| t != task);
+                    }
+                    return Err("cancelled while queued".into());
+                }
+            }
+        }
+        if let Some(l) = self.ext.get_live(task) {
+            *l.slot.lock().unwrap() = Some(p.name.clone());
+        }
+        Ok(Slot { app: self.clone(), provider: p.name.clone(), task: task.into(), borrowed: false })
+    }
+
+    pub fn set_state(&self, id: &str, state: &str) {
+        let _ = self.db.task_set(id, "state", Some(state));
+        self.ext.bump();
+    }
+
+    pub fn emit(&self, v: Value) {
+        let _ = self.ext.events.send(v);
+    }
+}
+
+// ---------- the task runner ----------
+
+pub struct TurnPlan {
+    pub targets: Vec<Target>,
+    pub skips: Vec<Skip>,
+    pub direct: bool,
+    pub mode: Option<Mode>,
+    pub resume: Option<String>,
+    pub prep: Arc<crate::features::Prepared>,
+}
+
+pub fn append(path: &PathBuf, text: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+/// Per-task MCP config so the task's CLI can call Relay (approve, child tasks).
+fn write_mcp_config(app: &App, p: &Provider, task: &str, dir: &std::path::Path) -> anyhow::Result<PathBuf> {
+    let key = crate::install::new_key();
+    app.db.add_key(&format!("task:{task}"), &key, "task", Some(task))?;
+    let port = *app.port.lock().unwrap();
+    let base = p.relay_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let cfg = json!({"mcpServers": {"relay": {"type": "http", "url": format!("{}/mcp", base.trim_end_matches('/')), "headers": {"Authorization": format!("Bearer {key}")}}}});
+    let f = dir.join("relay-mcp.json");
+    std::fs::write(&f, serde_json::to_string_pretty(&cfg)?)?;
+    Ok(f)
+}
+
+pub fn spawn_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan: TurnPlan) {
+    tokio::spawn(async move {
+        run_turn(app, task, n, prompt, plan).await;
+    });
+}
+
+pub async fn run_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan: TurnPlan) {
+    let live = app.ext.live(&task);
+    let dir = app.paths.task_dir(&task);
+    let _ = std::fs::create_dir_all(&dir);
+    let Some(row) = app.db.task_get(&task).ok().flatten() else { return };
+    let cwd = PathBuf::from(&row.cwd);
+    let _ = app.db.turn_set(&task, n, "started", Some(&crate::db::now()));
+    append(&dir.join("output.log"), &format!("\n=== turn {n} ===\n"));
+
+    let before = {
+        let c = cwd.clone();
+        tokio::task::spawn_blocking(move || changes::snapshot(&c)).await.ok().and_then(|r| r.ok())
+    };
+    if let Some(b) = &before {
+        let _ = app.db.turn_set(&task, n, "before", serde_json::to_string(b).ok().as_deref());
+    }
+
+    let app2 = app.clone();
+    let task2 = task.clone();
+    let prompt2 = prompt.clone();
+    let resume = plan.resume.clone();
+    let prep = plan.prep.clone();
+    let res = app
+        .execute(plan.targets, plan.skips, plan.direct, plan.mode, "task", Some(&task), move |t: Target, choice: ModeChoice| {
+            let (app, task, prompt, resume, cwd, dir, live, prep) =
+                (app2.clone(), task2.clone(), prompt2.clone(), resume.clone(), cwd.clone(), dir.clone(), live.clone(), prep.clone());
+            Box::pin(async move { run_one(app, task, n, prompt, resume, cwd, dir, live, prep, t, choice).await })
+        })
+        .await;
+
+    let after = {
+        let c = PathBuf::from(&row.cwd);
+        tokio::task::spawn_blocking(move || changes::snapshot(&c)).await.ok().and_then(|r| r.ok())
+    };
+    if let Some(a) = &after {
+        let _ = app.db.turn_set(&task, n, "after", serde_json::to_string(a).ok().as_deref());
+    }
+    let _ = app.db.revoke_task_keys(&task);
+    let _ = std::fs::remove_file(app.paths.task_dir(&task).join("relay-mcp.json"));
+    if let Some(l) = app.ext.get_live(&task) {
+        *l.steer_tx.lock().unwrap() = None;
+        *l.pid.lock().unwrap() = None;
+    }
+
+    let (state, error) = match &res {
+        Ok(r) => {
+            let st = match &r.outcome.failure {
+                None => "done",
+                Some(f) if f.kind == FailKind::Cancelled => "cancelled",
+                Some(_) => "failed",
+            };
+            let structured = if r.outcome.ok() && row.schema.is_some() {
+                serde_json::from_str::<Value>(&crate::features::strip_fences(&r.outcome.answer)).ok().map(|v| v.to_string())
+            } else {
+                None
+            };
+            let _ = app.db.turn_finish(&task, n, st, &r.outcome, &r.provider, r.model.as_deref(), &r.skipped, structured.as_deref());
+            let _ = app.db.task_set(&task, "provider", Some(&r.provider));
+            let _ = app.db.task_set(&task, "model", r.model.as_deref());
+            let _ = app.db.task_set(&task, "mode", r.mode.map(|m| m.as_str()));
+            if let Some(s) = &r.outcome.session {
+                let _ = app.db.task_set(&task, "session", Some(s));
+            }
+            (st, r.outcome.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message)))
+        }
+        Err(e) => {
+            let o = Outcome::fail(FailKind::Error, e.clone());
+            let cancelled = app.ext.get_live(&task).is_some_and(|l| l.cancel.is_cancelled());
+            let st = if cancelled { "cancelled" } else { "failed" };
+            let _ = app.db.turn_finish(&task, n, st, &o, "", None, &[], None);
+            (st, Some(e.clone()))
+        }
+    };
+    let _ = app.db.task_set(&task, "error", error.as_deref());
+    if state == "done" {
+        crate::sessions::maybe_auto_compact(&app, &task).await;
+    }
+    app.set_state(&task, state);
+    let turn = app.db.turns(&task).ok().and_then(|t| t.into_iter().find(|x| x.n == n));
+    notice(&app, &task, state, turn.as_ref().and_then(|t| t.answer.clone()), error);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one(
+    app: Arc<App>,
+    task: String,
+    n: i64,
+    prompt: String,
+    resume: Option<String>,
+    cwd: PathBuf,
+    dir: PathBuf,
+    live: Arc<Live>,
+    prep: Arc<crate::features::Prepared>,
+    t: Target,
+    choice: ModeChoice,
+) -> Outcome {
+    let p = t.provider.clone();
+    if let Err(e) = prep.supports(&p) {
+        return Outcome::fail(FailKind::Config, e);
+    }
+    let _ = app.db.task_set(&task, "provider", Some(&p.name));
+    app.set_state(&task, "queued");
+    let slot = match app.acquire(&p, &task, &live.cancel).await {
+        Ok(s) => s,
+        Err(e) if e.starts_with("would_deadlock") => return Outcome::fail(FailKind::Config, e),
+        Err(e) => return Outcome::fail(FailKind::Cancelled, e),
+    };
+    let _ = app.db.task_set(&task, "provider", Some(&p.name));
+    let _ = app.db.task_set(&task, "model", t.model.clone().or(p.default_model()).as_deref());
+    let _ = app.db.turn_set(&task, n, "provider", Some(&p.name));
+    app.set_state(&task, "running");
+    app.emit(json!({"event": "task", "task_id": task, "state": "running", "provider": p.name, "model": t.model}));
+
+    let mut section = choice.args.clone();
+    let mut vars: Vec<(String, String)> = vec![("task".into(), task.clone())];
+    if let Some(ni) = &p.needs_input {
+        match write_mcp_config(&app, &p, &task, &dir) {
+            Ok(f) => {
+                vars.push(("relay_mcp_config".into(), f.to_string_lossy().into()));
+                section.extend(ni.args.iter().cloned());
+            }
+            Err(e) => return Outcome::fail(FailKind::Config, format!("can't write the task's MCP config: {e:#}")),
+        }
+    }
+    if let Some(s) = &resume {
+        vars.push(("session".into(), s.clone()));
+        match &p.resume {
+            Some(r) => section.extend(r.args.iter().cloned()),
+            None => return Outcome::fail(FailKind::Config, format!("{} has no [resume] section", p.name)),
+        }
+    }
+    let work = dir.join(format!("turn-{n}"));
+    let (prompt, blocks) = match prep.apply(&p, &prompt, &work, &mut section, &mut vars) {
+        Ok(x) => x,
+        Err(e) => return Outcome::fail(FailKind::Config, e),
+    };
+
+    let steer_rx = if p.steer.as_ref().map(|s: &SteerSec| s.mode.as_str()) == Some("stdin-jsonl") {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *live.steer_tx.lock().unwrap() = Some(tx);
+        Some(rx)
+    } else {
+        None
+    };
+    let out_log = dir.join("output.log");
+    let ev_log = dir.join("events.jsonl");
+    let secrets: Vec<String> = p
+        .env
+        .values()
+        .filter(|v| v.starts_with("cred:"))
+        .filter_map(|v| crate::secrets::resolve(v).ok())
+        .filter(|s| s.len() >= 4)
+        .collect();
+    let redact = move |s: &str| -> String {
+        let mut s = s.to_string();
+        for x in &secrets {
+            s = s.replace(x.as_str(), "[redacted]");
+        }
+        s
+    };
+    let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
+        let text = redact(text);
+        match stream {
+            "event" => append(&ev_log, &format!("{text}\n")),
+            "stderr" => append(&out_log, &text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>()),
+            _ => append(&out_log, &text),
+        }
+    });
+    let live2 = live.clone();
+    let ctl = RunControl {
+        cancel: live.cancel.child_token(),
+        steer: steer_rx,
+        log: Some(log),
+        on_pid: Some(Box::new(move |pid| {
+            *live2.pid.lock().unwrap() = Some(pid);
+        })),
+        extend: Some(live.extend.subscribe()),
+    };
+    let req = RunRequest {
+        provider: p.clone(),
+        model: t.model.clone(),
+        prompt,
+        cwd,
+        section_args: section,
+        vars,
+        extra_blocks: blocks,
+        env: Default::default(),
+        work_dir: work,
+        timeout: Duration::from_secs(p.timeout_s),
+    };
+    let out = run::run(req, ctl).await;
+    let pid = *live.pid.lock().unwrap();
+    drop(slot);
+    append(&dir.join("output.log"), "\n");
+    if out.failure.as_ref().is_some_and(|f| f.kind == FailKind::Cancelled) {
+        let session = out.session.clone().or_else(|| app.db.task_get(&task).ok().flatten().and_then(|r| r.session));
+        run_cancel_cmd(&p, &task, session.as_deref(), pid).await;
+    }
+    out
+}
+
+/// The provider's `[cancel]` command, after the process-tree kill.
+async fn run_cancel_cmd(p: &Provider, task: &str, session: Option<&str>, pid: Option<u32>) {
+    let Some(c) = &p.cancel else { return };
+    let mut vars = run::base_vars(p, None, &std::env::temp_dir());
+    vars.set("task", task);
+    vars.set_opt("session", session.map(String::from));
+    vars.set_opt("pid", pid.map(|x| x.to_string()));
+    if let Ok(argv) = vars.subst_all(&c.run) {
+        let env = run::provider_env(p, &vars).unwrap_or_default();
+        let _ = crate::spawn::run_capture(&argv, &std::env::temp_dir(), &env, Duration::from_secs(20)).await;
+    }
+}
+
+pub fn notice(app: &App, task: &str, state: &str, answer: Option<String>, error: Option<String>) {
+    let row = app.db.task_get(task).ok().flatten();
+    let short: String = answer.clone().or(error.clone()).unwrap_or_default().chars().take(180).collect();
+    app.emit(json!({"event": "task", "task_id": task, "state": state, "provider": row.as_ref().and_then(|r| r.provider.clone()),
+                    "summary": short, "error": error}));
+    let want = row.as_ref().map(|r| r.notify).unwrap_or(true) && app.config().relay.notify;
+    if want && matches!(state, "done" | "failed" | "needs_input") {
+        let title = format!("Relay: task {} {}", &task[..task.len().min(8)], state.replace('_', " "));
+        crate::events::toast(&title, &short, Some(&app.paths.task_dir(task).join("output.log")));
+    }
+}
+
+/// Mark tasks left active by a previous run as failed (their processes died with it).
+pub async fn on_start(app: &Arc<App>) {
+    for st in ACTIVE {
+        if let Ok(rows) = app.db.task_list(Some(st), 10_000) {
+            for r in rows {
+                let _ = app.db.task_set(&r.id, "error", Some("relay restarted while the task was active; continue_task resumes it if it has a session"));
+                let _ = app.db.task_set(&r.id, "state", Some("failed"));
+                if let Ok(turns) = app.db.turns(&r.id) {
+                    for t in turns.iter().filter(|t| ACTIVE.contains(&t.state.as_str())) {
+                        let _ = app.db.turn_set(&r.id, t.n, "state", Some("failed"));
+                    }
+                }
+            }
+        }
+    }
+    crate::extras::start_scheduler(app.clone());
+}
+
+// ---------- needs_input ----------
+
+pub fn is_in_subtree(app: &App, root: &str, id: &str) -> bool {
+    id == root || app.ancestors(id).iter().any(|a| a == root)
+}
+
+/// The CLI's permission-prompt hook. Blocks until `respond` or timeout (deny).
+pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Value {
+    let live = app.ext.live(task);
+    let input_s = input.to_string();
+    if live.allow_rules.lock().unwrap().contains(tool) {
+        let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "allow (allow_session rule)", "relay");
+        return json!({"behavior": "allow", "updatedInput": input});
+    }
+    let (tx, rx) = oneshot::channel();
+    let question = json!({"tool": tool, "input": input, "asked_at": crate::db::now()});
+    app.ext.pending.lock().unwrap().insert(task.to_string(), Pending { question, tx });
+    app.set_state(task, "needs_input");
+    let preview: String = format!("{tool}: {input_s}").chars().take(160).collect();
+    notice(app, task, "needs_input", Some(format!("wants to use {preview}")), None);
+    let timeout = app.config().relay.needs_input_timeout_s;
+    let started = Instant::now();
+    let cancel = live.cancel.clone();
+    let answer = tokio::select! {
+        r = rx => r.ok(),
+        _ = tokio::time::sleep(Duration::from_secs(timeout)) => None,
+        _ = cancel.cancelled() => Some(("deny".to_string(), "cancel".to_string())),
+    };
+    app.ext.pending.lock().unwrap().remove(task);
+    live.extend.send_modify(|d| *d += started.elapsed());
+    let (ans, by) = answer.unwrap_or_else(|| ("deny".into(), format!("timeout after {timeout}s")));
+    let _ = app.db.decision_log(task, Some(tool), Some(&input_s), &ans, &by);
+    if !live.cancel.is_cancelled() {
+        app.set_state(task, "running");
+    }
+    match ans.as_str() {
+        "allow" => json!({"behavior": "allow", "updatedInput": input}),
+        "allow_session" => {
+            live.allow_rules.lock().unwrap().insert(tool.to_string());
+            json!({"behavior": "allow", "updatedInput": input})
+        }
+        "deny" => json!({"behavior": "deny", "message": format!("The user denied this ({by}).")}),
+        text => json!({"behavior": "deny", "message": format!("The user answered instead of allowing: {text}")}),
+    }
+}

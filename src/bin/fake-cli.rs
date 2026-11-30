@@ -43,6 +43,10 @@ fn main() {
         println!("fake/alpha-free\nfake/beta\nfake/gamma-free");
         return;
     }
+    if args.first().map(String::as_str) == Some("touch") {
+        let _ = std::fs::write(args.get(1).cloned().unwrap_or_default(), args.get(2..).map(|a| a.join(" ")).unwrap_or_default());
+        return;
+    }
     if args.first().map(String::as_str) == Some("check") {
         if std::env::var("FAKE_DOWN").is_ok() {
             eprintln!("server down");
@@ -74,10 +78,41 @@ fn main() {
         args.last().cloned().unwrap_or_default()
     };
 
+    // Keywords inside a CHILD:<provider>/<prompt> token belong to the child.
+    let own: String = prompt.split_whitespace().filter(|w| !w.starts_with("CHILD:")).collect::<Vec<_>>().join(" ");
+    if let Some(i) = own.find("SLEEP:") {
+        let n: u64 = own[i + 6..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1);
+        std::thread::sleep(Duration::from_secs(n));
+    }
+    let mcp = val("--mcp-config");
+    let mut mcp_note = String::new();
+    if prompt.contains("ASK_PERMISSION") {
+        mcp_note = match mcp.as_deref().map(|f| mcp_call(f, "approve", json!({"tool_name": "Bash", "input": {"command": "echo hi"}}))) {
+            Some(Ok(v)) => {
+                let inner: Value = serde_json::from_str(&tool_text(&v)).unwrap_or(Value::Null);
+                format!(" permission: {}", inner["behavior"].as_str().unwrap_or("?"))
+            }
+            Some(Err(e)) => format!(" permission error: {e}"),
+            None => " permission: no mcp config".into(),
+        };
+    }
+    if let Some(i) = prompt.find("CHILD:") {
+        let spec: String = prompt[i + 6..].chars().take_while(|c| !c.is_whitespace()).collect();
+        let (prov, child_prompt) = spec.split_once('/').unwrap_or((spec.as_str(), "SLEEP:20"));
+        let cwd = std::env::current_dir().unwrap().to_string_lossy().to_string();
+        mcp_note = match mcp.as_deref().map(|f| mcp_call(f, "run_task", json!({"prompt": child_prompt.replace('_', " "), "cwd": cwd, "provider": prov}))) {
+            Some(Ok(v)) => format!(" child: {}", tool_text(&v)).replace('\n', " "),
+            Some(Err(e)) => format!(" child error: {e}"),
+            None => " child: no mcp config".into(),
+        };
+        if prompt.contains("CHILD_WAIT") {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+    }
     if prompt.contains("SLOW") {
         std::thread::sleep(Duration::from_secs(30));
     }
-    let mut answer = format!("echo: {}", prompt.trim());
+    let mut answer = format!("echo: {}{mcp_note}", prompt.trim());
     if prompt.contains("ARGS") {
         answer = serde_json::to_string(&args).unwrap();
     }
@@ -158,4 +193,53 @@ fn wait_eof(jsonl_in: bool) {
     }
     let stdin = std::io::stdin();
     for _ in stdin.lock().lines() {}
+}
+
+fn tool_text(v: &Value) -> String {
+    if let Some(e) = v.get("error") {
+        return format!("rpc error: {e}");
+    }
+    let text = v.pointer("/result/content/0/text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    if v.pointer("/result/isError").and_then(|b| b.as_bool()) == Some(true) {
+        return format!("tool error: {text}");
+    }
+    text
+}
+
+/// Minimal MCP client: initialize, then call one tool (reads the per-task config).
+fn mcp_call(config: &str, tool: &str, args: Value) -> Result<Value, String> {
+    let cfg: Value = serde_json::from_str(&std::fs::read_to_string(config).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let srv = &cfg["mcpServers"]["relay"];
+    let url = srv["url"].as_str().ok_or("no url")?.to_string();
+    let auth = srv["headers"]["Authorization"].as_str().ok_or("no auth")?.to_string();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        let c = reqwest::Client::new();
+        let post = |body: Value, session: Option<String>| {
+            let mut r = c.post(&url).header("authorization", &auth).header("accept", "application/json, text/event-stream").json(&body);
+            if let Some(s) = session {
+                r = r.header("mcp-session-id", s).header("mcp-protocol-version", "2025-06-18");
+            }
+            r.send()
+        };
+        let init = post(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-cli", "version": "1"}}}), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let session = init.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()).map(String::from);
+        let _ = init.text().await;
+        let _ = post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), session.clone()).await.map(|r| r.text());
+        let r = post(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": args}}), session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let body = r.text().await.map_err(|e| e.to_string())?;
+        for line in body.lines() {
+            let l = line.strip_prefix("data:").map(str::trim).unwrap_or(line.trim());
+            if let Ok(v) = serde_json::from_str::<Value>(l) {
+                if v.get("id") == Some(&json!(2)) {
+                    return Ok(v);
+                }
+            }
+        }
+        Err(format!("no reply in: {body}"))
+    })
 }

@@ -1,0 +1,275 @@
+//! R2 integration tests: tasks, queues, needs_input, cancel, continue,
+//! changes, worktrees, child tasks, events.
+
+mod common;
+use common::*;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const NI: &str = "[needs_input]\nmode = \"permission-prompt-tool\"\nargs = [\"--mcp-config\", \"{relay_mcp_config}\"]\n";
+
+async fn harness() -> H {
+    let cancel_toml = format!("[cancel]\nrun = ['{}', \"touch\", \"{{task}}.cancelled\"]\n", fake());
+    let one = json_provider("one", &[], &format!("{NI}{cancel_toml}")).replace("concurrency = 2", "concurrency = 1");
+    let solo = json_provider("solo", &[], NI).replace("concurrency = 2", "concurrency = 1\nparallel = false");
+    H::start(
+        &[
+            ("fj", json_provider("fj", &[], NI)),
+            ("one", one),
+            ("solo", solo),
+            ("ft", text_provider("ft", &[], "")),
+        ],
+        "[route.main]\nchain = [\"fj\"]\n",
+    )
+    .await
+}
+
+async fn start(h: &H, args: Value) -> String {
+    let (ok, v) = h.call("run_task", args).await;
+    assert!(ok, "run_task: {v}");
+    v["task_id"].as_str().unwrap().to_string()
+}
+
+async fn wait_state(h: &H, id: &str, want: &[&str], secs: u64) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (_, v) = h.call("task_status", json!({"task_id": id})).await;
+        if want.contains(&v["state"].as_str().unwrap_or("")) {
+            return v;
+        }
+        assert!(std::time::Instant::now() < deadline, "task {id} never reached {want:?}: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn cwd() -> String {
+    tmpdir("cwd").to_string_lossy().to_string()
+}
+
+#[tokio::test]
+async fn run_result_log_and_list() {
+    let h = harness().await;
+    let id = start(&h, json!({"prompt": "do the thing", "cwd": cwd(), "provider": "fj"})).await;
+    let (ok, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["state"], "done", "{v}");
+    assert_eq!(v["answer"], "echo: do the thing");
+    assert_eq!(v["tokens_out"], 34);
+    assert_eq!(v["mode"], "auto");
+    let (_, log) = h.call("task_log", json!({"task_id": id})).await;
+    assert!(log["text"].as_str().unwrap().contains("thinking about it."), "{log}");
+    let next = log["next"].as_u64().unwrap();
+    let (_, log2) = h.call("task_log", json!({"task_id": id, "since": next})).await;
+    assert_eq!(log2["text"], "");
+    let (_, st) = h.call("task_status", json!({"task_id": id})).await;
+    assert_eq!(st["context"]["used"], 7 + 1000 + 10, "{st}");
+    assert_eq!(st["context"]["window"], Value::Null);
+    let (_, list) = h.call("tasks", json!({})).await;
+    assert!(list.as_array().unwrap().iter().any(|t| t["task_id"] == id));
+}
+
+#[tokio::test]
+async fn changes_in_plain_folder_and_git() {
+    let h = harness().await;
+    let plain = cwd();
+    std::fs::write(format!("{plain}/old.txt"), "x").unwrap();
+    let id = start(&h, json!({"prompt": "EDIT:new.txt", "cwd": plain, "provider": "fj"})).await;
+    h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let (ok, v) = h.call("task_changes", json!({"task_id": id})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["added"], json!(["new.txt"]), "{v}");
+
+    let repo = cwd();
+    let g = |args: &[&str]| relay::changes::git(std::path::Path::new(&repo), args).unwrap();
+    g(&["init", "-q"]);
+    std::fs::write(format!("{repo}/a.txt"), "one\n").unwrap();
+    std::fs::write(format!("{repo}/untracked.txt"), "u\n").unwrap();
+    g(&["add", "a.txt"]);
+    g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    let id = start(&h, json!({"prompt": "EDIT:a.txt EDIT:b.txt", "cwd": repo, "provider": "fj"})).await;
+    h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let (ok, v) = h.call("task_changes", json!({"task_id": id, "diff": true})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["modified"], json!(["a.txt"]), "{v}");
+    assert!(v["diff"].as_str().unwrap().contains("edited by fake-cli"));
+    assert!(!v["modified"].as_array().unwrap().iter().any(|f| f == "untracked.txt"), "pre-existing untracked file unchanged");
+}
+
+#[tokio::test]
+async fn queue_cancel_and_cancel_command() {
+    let h = harness().await;
+    let dir = cwd();
+    let a = start(&h, json!({"prompt": "SLEEP:30", "cwd": dir, "provider": "one"})).await;
+    wait_state(&h, &a, &["running"], 15).await;
+    let b = start(&h, json!({"prompt": "second", "cwd": dir, "provider": "one"})).await;
+    let st = wait_state(&h, &b, &["queued"], 5).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, st2) = h.call("task_status", json!({"task_id": b})).await;
+    assert_eq!(st2["queue_position"], 1, "{st} {st2}");
+
+    let t = std::time::Instant::now();
+    let (ok, v) = h.call("cancel", json!({"task_id": a})).await;
+    assert!(ok, "{v}");
+    assert!(t.elapsed().as_secs() < 10, "cancel must kill, not wait for the sleep");
+    let st = wait_state(&h, &a, &["cancelled"], 10).await;
+    assert_eq!(st["state"], "cancelled");
+    // [cancel] command ran (writes <task>.cancelled in the temp dir it runs in)
+    let marker = std::env::temp_dir().join(format!("{a}.cancelled"));
+    for _ in 0..50 {
+        if marker.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(marker.exists(), "[cancel] command should have run");
+    // b gets the slot
+    let (_, v) = h.call("task_result", json!({"task_id": b, "wait_s": 30})).await;
+    assert_eq!(v["state"], "done", "{v}");
+}
+
+#[tokio::test]
+async fn continue_resumes_the_session() {
+    let h = harness().await;
+    let id = start(&h, json!({"prompt": "first", "cwd": cwd(), "provider": "fj", "model": "m-x"})).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let session = v["session"].as_str().unwrap().to_string();
+    let (ok, v) = h.call("continue_task", json!({"task_id": id, "prompt": "ARGS"})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["turn"], 2);
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let ans = v["answer"].as_str().unwrap();
+    assert!(ans.contains("--resume") && ans.contains(&session), "{ans}");
+    assert!(ans.contains("m-x"), "pinned to the model that ran: {ans}");
+    // running tasks can't be continued
+    let id2 = start(&h, json!({"prompt": "SLEEP:5", "cwd": cwd(), "provider": "fj"})).await;
+    wait_state(&h, &id2, &["running"], 10).await;
+    let (ok, v) = h.call("continue_task", json!({"task_id": id2, "prompt": "x"})).await;
+    assert!(!ok, "{v}");
+}
+
+#[tokio::test]
+async fn needs_input_allow_deny_timeout() {
+    let h = harness().await;
+    let id = start(&h, json!({"prompt": "ASK_PERMISSION", "cwd": cwd(), "provider": "fj"})).await;
+    let st = wait_state(&h, &id, &["needs_input"], 20).await;
+    assert_eq!(st["pending_question"]["tool"], "Bash", "{st}");
+    let (ok, v) = h.call("respond", json!({"task_id": id, "answer": "allow"})).await;
+    assert!(ok, "{v}");
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(v["answer"].as_str().unwrap().contains("permission: allow"), "{v}");
+
+    let id = start(&h, json!({"prompt": "ASK_PERMISSION", "cwd": cwd(), "provider": "fj"})).await;
+    wait_state(&h, &id, &["needs_input"], 20).await;
+    h.call("respond", json!({"task_id": id, "answer": "use git status instead"})).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(v["answer"].as_str().unwrap().contains("permission: deny"), "{v}");
+
+    std::fs::write(h.app.paths.relay_toml(), "port = 0\nneeds_input_timeout_s = 1\n").unwrap();
+    let id = start(&h, json!({"prompt": "ASK_PERMISSION", "cwd": cwd(), "provider": "fj"})).await;
+    wait_state(&h, &id, &["done"], 30).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id})).await;
+    assert!(v["answer"].as_str().unwrap_or("").contains("permission: deny"), "{v}");
+    let (_, d) = h.call("task_decisions", json!({"task_id": id})).await;
+    assert!(d[0]["answered_by"].as_str().unwrap().starts_with("timeout"), "{d}");
+
+    // approve is only for task keys
+    let (ok, _) = h.call("approve", json!({"tool_name": "Bash"})).await;
+    assert!(!ok);
+}
+
+#[tokio::test]
+async fn child_tasks_lineage_slots_and_cancel() {
+    let h = harness().await;
+    // parent on `one` (concurrency 1) starts a child on `one`: it runs in the parent's slot
+    let id = start(&h, json!({"prompt": "CHILD:one/SLEEP:20 CHILD_WAIT", "cwd": cwd(), "provider": "one"})).await;
+    let child = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, st) = h.call("task_status", json!({"task_id": id})).await;
+            if let Some(c) = st["children"].as_array().and_then(|a| a.first()) {
+                break c["task_id"].as_str().unwrap().to_string();
+            }
+            assert!(std::time::Instant::now() < deadline, "no child: {st}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let cst = wait_state(&h, &child, &["running"], 10).await;
+    assert_eq!(cst["parent"], id.as_str());
+    let (ok, v) = h.call("cancel", json!({"task_id": id})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["cancelled"].as_array().unwrap().len(), 2, "{v}");
+    wait_state(&h, &child, &["cancelled"], 10).await;
+
+    // a CLI that can't run twice: the child is refused at once
+    let id = start(&h, json!({"prompt": "CHILD:solo/x", "cwd": cwd(), "provider": "solo"})).await;
+    let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(v["answer"].as_str().unwrap().contains("would_deadlock"), "{v}");
+}
+
+#[tokio::test]
+async fn worktree_isolation_merge_and_discard() {
+    let h = harness().await;
+    let repo = cwd();
+    let g = |args: &[&str]| relay::changes::git(std::path::Path::new(&repo), args).unwrap();
+    g(&["init", "-q", "-b", "main"]);
+    std::fs::write(format!("{repo}/a.txt"), "one\n").unwrap();
+    g(&["add", "."]);
+    g(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+
+    let (ok, v) = h.call("run_task", json!({"prompt": "EDIT:new.txt", "cwd": repo, "provider": "fj", "isolate": true})).await;
+    assert!(ok, "{v}");
+    let id = v["task_id"].as_str().unwrap().to_string();
+    assert_eq!(v["branch"], format!("relay/{id}"));
+    let (_, r) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert_eq!(r["changes"]["added"], json!(["new.txt"]), "{r}");
+    assert!(!std::path::Path::new(&format!("{repo}/new.txt")).exists(), "original untouched");
+    let (ok, v) = h.call("task_merge", json!({"task_id": id})).await;
+    assert!(ok, "{v}");
+    assert!(std::path::Path::new(&format!("{repo}/new.txt")).exists(), "merged: {v}");
+
+    let (_, v) = h.call("run_task", json!({"prompt": "EDIT:other.txt", "cwd": repo, "provider": "fj", "isolate": true})).await;
+    let id = v["task_id"].as_str().unwrap().to_string();
+    h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    let (ok, v) = h.call("task_discard", json!({"task_id": id})).await;
+    assert!(ok, "{v}");
+    assert!(!std::path::Path::new(&format!("{repo}/other.txt")).exists());
+    assert!(!g(&["branch"]).contains(&format!("relay/{id}")));
+
+    let plain = cwd();
+    let (ok, v) = h.call("run_task", json!({"prompt": "x", "cwd": plain, "provider": "fj", "isolate": true})).await;
+    assert!(!ok && v.as_str().unwrap().contains("git repo"), "{v}");
+}
+
+#[tokio::test]
+async fn events_stream_and_restart_recovery() {
+    let h = harness().await;
+    let resp = reqwest::Client::new()
+        .get(format!("{}/events", h.base))
+        .header("authorization", format!("Bearer {}", h.key))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let id = start(&h, json!({"prompt": "evt", "cwd": cwd(), "provider": "fj", "notify": false})).await;
+    let mut stream = resp.bytes_stream();
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    use futures::StreamExt;
+    while !seen.contains("\"done\"") {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(b))) => seen.push_str(&String::from_utf8_lossy(&b)),
+            _ => break,
+        }
+    }
+    assert!(seen.contains(&id) && seen.contains("\"done\""), "{seen}");
+    let unauth = reqwest::Client::new().get(format!("{}/events", h.base)).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // a task left "running" by a dead service is marked failed at startup
+    let row = relay::tasks::TaskRow { id: "stale1".into(), created: relay::db::now(), updated: relay::db::now(), state: "running".into(), cwd: ".".into(), orig_cwd: ".".into(), ..Default::default() };
+    h.app.db.task_insert(&row).unwrap();
+    relay::tasks::on_start(&h.app).await;
+    let r = h.app.db.task_get("stale1").unwrap().unwrap();
+    assert_eq!(r.state, "failed");
+    assert!(r.error.unwrap().contains("restarted"));
+}

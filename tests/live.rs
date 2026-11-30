@@ -50,3 +50,45 @@ fn ollama(template: &str, name: &str, model: &str) -> Option<(String, String)> {
     let Some((f, t)) = ollama("opencode-ollama", "opencode-ollama-live", "qwen3.5-9b-128k:latest") else { return eprintln!("skipped") };
     live("opencode-ollama-live", Some((&f, t))).await
 }
+
+#[path = "common/mod.rs"]
+mod common;
+
+/// Real Claude in `ask` mode: its permission prompt comes to Relay (needs_input),
+/// we allow it, and the command runs.
+#[tokio::test]
+#[ignore]
+async fn live_claude_needs_input() {
+    use serde_json::json;
+    let claude = relay::install::STARTERS.iter().find(|(n, _)| *n == "claude.toml").unwrap().1.to_string();
+    let h = common::H::start(&[("claude", claude)], "").await;
+    let dir = common::tmpdir("live-ni");
+    let (ok, v) = h
+        .call("run_task", json!({"prompt": "Use the Write tool to create the file probe.txt containing exactly relay-ok-42 . Then reply with only the word: written-relay-ok-42",
+                                  "cwd": dir.to_string_lossy(), "provider": "claude", "model": "claude-haiku-5-5", "mode": "ask", "notify": false}))
+        .await;
+    assert!(ok, "{v}");
+    let id = v["task_id"].as_str().unwrap().to_string();
+    let mut answered = false;
+    for _ in 0..240 {
+        let (_, st) = h.call("task_status", json!({"task_id": id})).await;
+        match st["state"].as_str().unwrap() {
+            "needs_input" => {
+                println!("asked: {}", st["pending_question"]);
+                h.call("respond", json!({"task_id": id, "answer": "allow"})).await;
+                answered = true;
+            }
+            "done" | "failed" | "cancelled" => break,
+            _ => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (_, r) = h.call("task_result", json!({"task_id": id, "wait_s": 60})).await;
+    println!("{r:#}");
+    let (_, d) = h.call("task_decisions", json!({"task_id": id})).await;
+    println!("decisions: {d}");
+    assert!(answered, "Claude never asked Relay for permission");
+    assert!(r["answer"].as_str().unwrap_or("").contains("relay-ok-42"), "{r}");
+    assert_eq!(std::fs::read_to_string(dir.join("probe.txt")).unwrap_or_default().trim(), "relay-ok-42");
+    assert_eq!(r["changes"]["added"], json!(["probe.txt"]));
+}
