@@ -6,9 +6,31 @@ interface: ask, run agent tasks that read and modify files, resume, steer,
 hand off between providers, schedule, and see usage. Providers are TOML files,
 not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/superpowers/specs/2026-11-30-relay-design.md).
 
+## Requirements
+
+| What | Why | Install |
+|---|---|---|
+| Windows 10/11 x64 | Relay runs as a per-user Windows service-like process | — |
+| Git | Clone this repository (private: needs GitHub read access, e.g. `gh auth login`) | `winget install Git.Git` |
+| Rust 1.85 or newer (edition 2024) | Build Relay | `winget install Rustlang.Rustup`, then `rustup default stable` |
+| MSVC C++ build tools | The Rust MSVC toolchain links with them | `winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` (skip if Visual Studio with C++ is installed) |
+| Node.js LTS | Most provider CLIs are npm packages | `winget install OpenJS.NodeJS.LTS` |
+
+**Provider CLIs** (install only the ones you want; a provider whose CLI is missing shows as offline and is skipped by routes):
+
+| Provider | CLI it runs | Install |
+|---|---|---|
+| `claude` | Claude Code (`claude`) | `npm install -g @anthropic-ai/claude-code`, then run `claude` once to sign in |
+| `opencode` | OpenCode (`opencode`) | `npm install -g opencode-ai`, then `opencode auth login` for any paid providers (free models work without) |
+| `ori` | Ori (`ori`): Claude Code on OpenRouter | see Ori's own documentation; needs an OpenRouter key |
+| `deepcode` | DeepCode CLI (`deepcode`) | see DeepCode's own documentation; model and key in `~/.deepcode/settings.json` |
+| `ollama`, `claude-ollama`, `opencode-ollama` | an Ollama server (local or tunnelled) | templates in `providers\templates\`: copy one and set its `endpoint` |
+
 ## Install
 
 ```powershell
+git clone https://github.com/arafeh94/relay.git
+cd relay
 cargo build --release
 .\target\release\relay.exe install        # --no-autostart, --no-claude to skip parts
 ```
@@ -17,8 +39,33 @@ cargo build --release
 `relay.db`), copies `relay.exe`/`relayw.exe` to `%LOCALAPPDATA%\Relay\bin`,
 starts Relay at login (no window, restarted if it crashes), adds `relay` to
 Claude Code (user scope) with its own key, installs the `relay-provider`
-skill, and starts the service on `http://127.0.0.1:4791/mcp`.
+skill, and starts the service on `http://127.0.0.1:4791/mcp`. No admin rights needed.
 
+**Check it works:**
+
+```powershell
+$relay = "$env:LOCALAPPDATA\Relay\bin\relay.exe"
+& $relay --version                 # prints "relay 0.1.0" (or newer)
+& $relay key list                  # lists client keys (the service is reachable)
+& $relay test claude               # step-by-step check of one provider; repeat per provider you installed
+```
+
+A provider that fails `relay test` can be fixed with the `relay-provider` skill ("fix the Relay provider for X") or by editing its TOML in `%LOCALAPPDATA%\Relay\providers\`.
+
+**Update** after pulling: `cargo build --release`, then `relay.exe install` again (it replaces the binaries and keeps your config, keys and database), or `relay restart --wait` if only config changed.
+
+**Uninstall:** `relay uninstall` (keeps `%LOCALAPPDATA%\Relay`), or `relay uninstall --purge` to delete it too.
+
+## Installing with a coding agent
+
+If you are an AI coding agent (Claude Code or similar) asked to install Relay, follow this order and verify each step before the next:
+
+1. **Check requirements** with `git --version`, `cargo --version` (must be 1.85+), `node --version`. Install anything missing with the `winget` commands above. The MSVC build tools install is large: tell the user and ask before running it. If `cargo build` fails with a linker error (`link.exe` not found), that is the missing piece.
+2. **Clone and build:** `git clone https://github.com/arafeh94/relay.git`, then `cargo build --release` in the clone. Do not continue on a build error.
+3. **Install:** `.\target\release\relay.exe install`. Then run the three checks in "Check it works". The service must answer before you go on.
+4. **Providers:** ask the user which ones they want (or use the CLIs already on PATH: check `Get-Command claude, opencode, ori, deepcode`). Install missing CLIs with the table above, let the user sign in interactively (`claude`, `opencode auth login`), then `relay test <name>` each one. Use the `relay-provider` skill for new or broken providers; do not hand-edit secrets into TOML files (use `relay secret set`).
+5. **Client keys:** a project that calls Relay over HTTP needs its own key: `relay key add <project>`. The key is printed once: have the user run it in their own terminal, or put it straight into the app's own secret store. Never write keys to files in a repository or to logs.
+6. **Report** which providers passed `relay test` and which are offline, and why.
 ## Connect a project or client
 
 Relay only listens on this PC, and only while it runs (it starts at login;
