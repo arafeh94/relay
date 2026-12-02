@@ -720,4 +720,89 @@ mod tests {
         let a = build_argv(&req, &v).unwrap();
         assert_eq!(a, vec!["ori", "claude", "--model", "m:free", "--", "-p", "--resume", "s1", "hi"]);
     }
+
+    /// Feed a starter's output lines through the real parser.
+    fn parse_with(starter: &str, lines: &[&str], exit_ok: bool) -> Outcome {
+        let text = crate::install::STARTERS.iter().find(|(n, _)| *n == format!("{starter}.toml")).unwrap().1;
+        let (p, _) = crate::provider::parse_provider(text, Some(starter)).unwrap();
+        let mut parser = Parser::new(&p, None);
+        for l in lines {
+            parser.feed(l, None, None);
+        }
+        let vars = Vars::new(&p.path_map);
+        parser.finish(&p, &vars, Duration::from_secs(1), None, exit_ok, Some(if exit_ok { 0 } else { 1 }), "", 0, std::time::SystemTime::now())
+    }
+
+    #[test]
+    fn codex_events_parse() {
+        // Captured from codex-cli 0.169.0.
+        let o = parse_with("codex", &[
+            r#"{"type":"thread.started","thread_id":"01a238d6-077c"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"echo hi","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"echo hi","aggregated_output":"hi\r\n","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"hi"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":33383,"cached_input_tokens":16384,"output_tokens":147}}"#,
+        ], true);
+        assert!(o.ok(), "{:?}", o.failure);
+        assert_eq!((o.answer.as_str(), o.session.as_deref()), ("hi", Some("01a238d6-077c")));
+        assert_eq!((o.tokens_in, o.tokens_out, o.tool_seen), (33383, 147, true));
+
+        let o = parse_with("codex", &[
+            r#"{"type":"thread.started","thread_id":"t"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `x` not found."}}"#,
+            r#"{"type":"error","message":"The 'x' model is not supported when using Codex with a ChatGPT account."}"#,
+            r#"{"type":"turn.failed","error":{"message":"The 'x' model is not supported when using Codex with a ChatGPT account."}}"#,
+        ], false);
+        let f = o.failure.unwrap();
+        assert!(f.message.contains("is not supported"), "{}", f.message);
+    }
+
+    #[test]
+    fn gemini_events_parse() {
+        // Shapes from Gemini CLI 0.72.0 (packages/core/src/output/types.ts).
+        let o = parse_with("gemini", &[
+            r#"{"type":"init","timestamp":"t","session_id":"5f2c-uuid","model":"gemini-3.5-flash"}"#,
+            r#"{"type":"message","timestamp":"t","role":"user","content":"say hello"}"#,
+            r#"{"type":"tool_use","timestamp":"t","tool_name":"read_file","tool_id":"1","parameters":{}}"#,
+            r#"{"type":"tool_result","timestamp":"t","tool_id":"1","status":"error","error":{"type":"x","message":"nope"}}"#,
+            r#"{"type":"message","timestamp":"t","role":"assistant","content":"Hel","delta":true}"#,
+            r#"{"type":"message","timestamp":"t","role":"assistant","content":"lo there","delta":true}"#,
+            r#"{"type":"result","timestamp":"t","status":"success","stats":{"total_tokens":120,"input_tokens":100,"output_tokens":20,"cached":40,"input":60,"duration_ms":900,"tool_calls":1}}"#,
+        ], true);
+        assert!(o.ok(), "{:?}", o.failure);
+        assert_eq!(o.answer, "Hello there", "deltas joined, user echo left out");
+        assert_eq!((o.session.as_deref(), o.model.as_deref()), (Some("5f2c-uuid"), Some("gemini-3.5-flash")));
+        assert_eq!((o.tokens_in, o.tokens_out, o.tool_seen), (100, 20, true));
+
+        let o = parse_with("gemini", &[
+            r#"{"type":"init","timestamp":"t","session_id":"s","model":"m"}"#,
+            r#"{"type":"result","timestamp":"t","status":"error","error":{"type":"QUOTA_EXCEEDED","message":"You have exhausted your daily quota on this model."},"stats":{}}"#,
+        ], false);
+        let f = o.failure.unwrap();
+        assert!(matches!(f.kind, FailKind::Limit { .. }), "{:?}", f.kind);
+        assert!(f.message.contains("exhausted your daily quota"), "{}", f.message);
+    }
+
+    #[test]
+    fn qwen_events_parse() {
+        // Shapes from Qwen Code 0.29.2 (packages/cli/src/nonInteractive/types.ts).
+        let o = parse_with("qwen", &[
+            r#"{"type":"system","subtype":"init","session_id":"q-1","model":"qwen3.7-max","permission_mode":"plan"}"#,
+            r#"{"type":"stream_event","session_id":"q-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Pa"}}}"#,
+            r#"{"type":"assistant","session_id":"q-1","message":{"model":"qwen3.7-max","content":[{"type":"tool_use","id":"t1","name":"read_file","input":{}}]}}"#,
+            r#"{"type":"user","session_id":"q-1","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}"#,
+            r#"{"type":"result","subtype":"success","session_id":"q-1","is_error":false,"result":"Paris.","usage":{"input_tokens":900,"output_tokens":12,"cache_read_input_tokens":800}}"#,
+        ], true);
+        assert!(o.ok(), "{:?}", o.failure);
+        assert_eq!((o.answer.as_str(), o.session.as_deref(), o.model.as_deref()), ("Paris.", Some("q-1"), Some("qwen3.7-max")));
+        assert_eq!((o.tokens_in, o.tokens_out, o.tool_seen), (900, 12, true));
+
+        let o = parse_with("qwen", &[
+            r#"{"type":"system","subtype":"init","session_id":"q-2","model":"m"}"#,
+            r#"{"type":"result","subtype":"error_during_execution","session_id":"q-2","is_error":true,"error":{"message":"You've used up your weekly credits. Your credits are expected to reset in 2 days and 3 hours."}}"#,
+        ], false);
+        let f = o.failure.unwrap();
+        assert!(matches!(f.kind, FailKind::Limit { .. }), "{:?} {}", f.kind, f.message);
+    }
 }

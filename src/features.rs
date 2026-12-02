@@ -98,7 +98,7 @@ impl Prepared {
         &self,
         p: &Provider,
         prompt: &str,
-        _work: &Path,
+        work: &Path,
         section: &mut Vec<String>,
         vars: &mut Vec<(String, String)>,
     ) -> Result<(String, Vec<Value>), String> {
@@ -141,6 +141,14 @@ impl Prepared {
             vars.push(("schema_json".into(), compact.clone()));
             if self.native_schema(p) {
                 if let Some(s) = &p.schema {
+                    if s.args.iter().any(|a| crate::template::has_placeholder(a, "schema_file")) {
+                        // For CLIs that take the schema as a file (Codex --output-schema).
+                        let f = work.join("schema.json");
+                        std::fs::create_dir_all(work)
+                            .and_then(|_| std::fs::write(&f, schema.to_string()))
+                            .map_err(|e| format!("can't write the schema file: {e}"))?;
+                        vars.push(("schema_file".into(), f.to_string_lossy().into_owned()));
+                    }
                     section.extend(s.args.iter().cloned());
                 }
             } else {
