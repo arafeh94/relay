@@ -1,0 +1,69 @@
+# OpenAI Codex CLI (headless `codex exec`). Prompt on stdin, JSONL events out.
+# Checked against codex-cli 0.169.0.
+name    = "codex"
+description = "OpenAI Codex with your ChatGPT sign-in or API key"
+run     = ["codex", "exec", "--json", "--skip-git-repo-check", "--color", "never", "{args}", "-"]
+prompt  = "stdin"
+timeout_s   = 1800
+concurrency = 4
+version = ["codex", "--version"]
+
+# No default here: Codex uses the model set in its own config.toml.
+[model]
+args = ["-m", "{model}"]
+
+[models]
+run   = ["codex", "debug", "models"]
+parse = "json:models[].slug"
+where = "visibility=list"
+refresh_h = 6
+
+[output]
+format     = "jsonl"
+text       = "item.type=agent_message:item.text"
+text_last  = true
+stream     = "item.type=agent_message:item.text"
+session    = "type=thread.started:thread_id"
+tokens_in  = "type=turn.completed:usage.input_tokens"
+tokens_out = "type=turn.completed:usage.output_tokens"
+context    = "type=turn.completed:usage.input_tokens"
+error      = "type=turn.failed"
+error_text = "type=turn.failed:error.message"
+tool       = ["item.type=command_execution", "item.type=file_change", "item.type=mcp_tool_call"]
+done       = "type=turn.completed"
+
+# `codex exec` never stops to ask, so there is no `ask` mode.
+[permissions]
+max      = "auto"
+readonly = ["-s", "read-only"]
+auto     = ["-s", "workspace-write"]
+allow    = ["--dangerously-bypass-approvals-and-sandbox"]
+
+[resume]
+args = ["resume", "{session}"]
+
+[continue]
+args = ["resume", "--last"]
+
+[btw]
+args = ["fork", "{session}"]
+
+[attach]
+images     = "args"
+image_args = ["-i", "{path}"]
+files      = "inline"
+
+[schema]
+args = ["--output-schema", "{schema_file}"]
+
+[auth]
+run        = ["codex", "login", "status"]
+ok         = "regex:^Logged in"
+login_hint = "codex login"
+
+[limits]
+patterns = ["usage limit", "rate.?limit", "\\b429\\b", "quota", "too many requests"]
+reset    = "try again (?:at|in) ([^.\\n\"]+)"
+
+[extras]
+run = ["codex", "mcp", "list"]

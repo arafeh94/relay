@@ -283,6 +283,8 @@ pub struct ContextSec {
 pub struct Provider {
     pub name: String,
     pub description: Option<String>,
+    /// Another provider whose file this one builds on (see `resolve_extends`).
+    pub extends: Option<String>,
     pub run: Vec<String>,
     pub runner: Option<String>,
     pub prompt: PromptMode,
@@ -325,6 +327,7 @@ impl Default for Provider {
         Provider {
             name: String::new(),
             description: None,
+            extends: None,
             run: vec![],
             runner: None,
             prompt: PromptMode::Arg,
@@ -364,7 +367,7 @@ impl Default for Provider {
 
 pub const PLACEHOLDERS: &[&str] = &[
     "prompt", "prompt_file", "model", "cwd", "session", "path", "schema_file", "relay_mcp_config",
-    "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name",
+    "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name", "home",
 ];
 
 impl Provider {
@@ -420,16 +423,69 @@ impl Provider {
 pub struct Loaded {
     pub provider: Provider,
     pub template: bool,
+    /// Uses `{endpoint}` but sets none (as opposed to waiting for its CLI).
+    pub needs_endpoint: bool,
     pub file: std::path::PathBuf,
 }
 
 /// Parse and validate one provider file's text. Returns the provider and
 /// whether it is a template (uses `{endpoint}` but sets none).
 pub fn parse_provider(text: &str, file_stem: Option<&str>) -> Result<(Provider, bool)> {
-    let p: Provider = toml::from_str(text).context("not a valid provider file")?;
-    validate(&p, text, file_stem)?;
+    parse_provider_in(text, file_stem, &[])
+}
+
+/// Like `parse_provider`, looking for `extends` bases in `dirs` (in order).
+pub fn parse_provider_in(text: &str, file_stem: Option<&str>, dirs: &[&Path]) -> Result<(Provider, bool)> {
+    let text = resolve_extends(text, file_stem, dirs)?;
+    let p: Provider = toml::from_str(&text).context("not a valid provider file")?;
+    validate(&p, &text, file_stem)?;
     let template = p.endpoint.is_none() && text.contains("{endpoint}");
     Ok((p, template))
+}
+
+/// A provider file with its `extends` chain merged in. The base file's tables
+/// are merged key by key; any other value set here replaces the base's.
+/// Text without `extends` comes back unchanged.
+pub fn resolve_extends(text: &str, file_stem: Option<&str>, dirs: &[&Path]) -> Result<String> {
+    let table: toml::Table = toml::from_str(text).context("not a valid provider file")?;
+    if !table.contains_key("extends") {
+        return Ok(text.to_string());
+    }
+    let mut seen: Vec<String> = file_stem.map(|s| vec![s.to_string()]).unwrap_or_default();
+    let merged = resolve_table(table, dirs, &mut seen)?;
+    Ok(toml::to_string(&merged)?)
+}
+
+fn resolve_table(table: toml::Table, dirs: &[&Path], seen: &mut Vec<String>) -> Result<toml::Table> {
+    let Some(base) = table.get("extends") else {
+        return Ok(table);
+    };
+    let base = base.as_str().context("`extends` must be a provider name")?.to_string();
+    if seen.contains(&base) || seen.len() > 8 {
+        bail!("`extends` loops back to '{base}'");
+    }
+    seen.push(base.clone());
+    let file = dirs
+        .iter()
+        .map(|d| d.join(format!("{base}.toml")))
+        .find(|f| f.is_file())
+        .with_context(|| format!("extends = \"{base}\", but there is no {base}.toml"))?;
+    let base_text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let base_table: toml::Table = toml::from_str(&base_text).with_context(|| format!("{base}.toml is not a valid provider file"))?;
+    let mut merged = resolve_table(base_table, dirs, seen).with_context(|| format!("in {base}.toml"))?;
+    merge_tables(&mut merged, table);
+    Ok(merged)
+}
+
+fn merge_tables(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge_tables(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
 }
 
 fn validate(p: &Provider, text: &str, file_stem: Option<&str>) -> Result<()> {
@@ -494,7 +550,10 @@ fn validate(p: &Provider, text: &str, file_stem: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn load_dir(dir: &Path) -> (Vec<Loaded>, Vec<(String, String)>) {
+/// Load every provider file in `dir`. `extends` bases are looked up in `dir`
+/// first, then in `also`.
+pub fn load_dir(dir: &Path, also: &[&Path]) -> (Vec<Loaded>, Vec<(String, String)>) {
+    let search: Vec<&Path> = std::iter::once(dir).chain(also.iter().copied()).collect();
     let mut out = Vec::new();
     let mut errors = Vec::new();
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -509,9 +568,9 @@ pub fn load_dir(dir: &Path) -> (Vec<Loaded>, Vec<(String, String)>) {
         let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let res = std::fs::read_to_string(&f)
             .map_err(anyhow::Error::from)
-            .and_then(|t| parse_provider(&t, Some(&stem)));
+            .and_then(|t| parse_provider_in(&t, Some(&stem), &search));
         match res {
-            Ok((provider, template)) => out.push(Loaded { provider, template, file: f }),
+            Ok((provider, template)) => out.push(Loaded { provider, template, needs_endpoint: template, file: f }),
             Err(e) => errors.push((stem, format!("{e:#}"))),
         }
     }
@@ -572,6 +631,41 @@ parse = "json:models[].name"
         assert!(parse_provider(bad, None).unwrap_err().to_string().contains("unknown placeholder"));
         let mismatch = "name = \"x\"\nrun = [\"x\"]\n";
         assert!(parse_provider(mismatch, Some("y")).is_err());
+    }
+
+    #[test]
+    fn extends_merges_the_base_file() {
+        let dir = std::env::temp_dir().join(format!("relay-extends-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("base.toml"),
+            "name = \"base\"\nrun = [\"cli\", \"-p\"]\ntimeout_s = 60\n[env]\nA = \"1\"\n[model]\nargs = [\"--model\", \"{model}\"]\ndefault = \"m1\"\n",
+        )
+        .unwrap();
+        let child = "name = \"work\"\nextends = \"base\"\ndescription = \"work account\"\n[env]\nB = \"{home}/.cli-work\"\n[model]\ndefault = \"m2\"\n";
+        let (p, template) = parse_provider_in(child, Some("work"), &[&dir]).unwrap();
+        assert!(!template);
+        assert_eq!(p.name, "work");
+        assert_eq!(p.extends.as_deref(), Some("base"));
+        assert_eq!(p.run, vec!["cli", "-p"]);
+        assert_eq!(p.timeout_s, 60);
+        // Tables merge key by key: both env vars, base model args, child default.
+        assert_eq!(p.env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(p.env.get("B").map(String::as_str), Some("{home}/.cli-work"));
+        assert_eq!(p.model.as_ref().unwrap().args, vec!["--model", "{model}"]);
+        assert_eq!(p.default_model().as_deref(), Some("m2"));
+
+        // A chain of two works; a missing base and a loop are errors.
+        std::fs::write(dir.join("work.toml"), child).unwrap();
+        let (p2, _) = parse_provider_in("name = \"w2\"\nextends = \"work\"\n", Some("w2"), &[&dir]).unwrap();
+        assert_eq!((p2.run.len(), p2.default_model().as_deref()), (2, Some("m2")));
+        let missing = parse_provider_in("name = \"x\"\nextends = \"nope\"\n", Some("x"), &[&dir]).unwrap_err();
+        assert!(format!("{missing:#}").contains("no nope.toml"), "{missing:#}");
+        std::fs::write(dir.join("a.toml"), "name = \"a\"\nextends = \"b\"\n").unwrap();
+        std::fs::write(dir.join("b.toml"), "name = \"b\"\nextends = \"a\"\n").unwrap();
+        let looped = parse_provider_in("name = \"a\"\nextends = \"b\"\n", Some("a"), &[&dir]).unwrap_err();
+        assert!(format!("{looped:#}").contains("loops"), "{looped:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -37,6 +37,9 @@ fn ollama(template: &str, name: &str, model: &str) -> Option<(String, String)> {
 #[tokio::test] #[ignore] async fn live_opencode() { live("opencode", None).await }
 #[tokio::test] #[ignore] async fn live_ori() { live("ori", None).await }
 #[tokio::test] #[ignore] async fn live_deepcode() { live("deepcode", None).await }
+#[tokio::test] #[ignore] async fn live_codex() { live("codex", None).await }
+#[tokio::test] #[ignore] async fn live_gemini() { live("gemini", None).await }
+#[tokio::test] #[ignore] async fn live_qwen() { live("qwen", None).await }
 
 #[tokio::test] #[ignore] async fn live_ollama() {
     let Some((f, t)) = ollama("ollama", "ollama-live", "qwen3.5:9b") else { return eprintln!("skipped: RELAY_LIVE_OLLAMA not set") };
@@ -143,4 +146,42 @@ async fn live_r3() {
     let (ok, s) = h.call("sessions", json!({"provider": "opencode", "limit": 3})).await;
     println!("opencode sessions: {s}");
     assert!(ok, "{s}");
+}
+
+/// Real Codex: native schema, task + resume, btw fork, read-only sandbox.
+#[tokio::test]
+#[ignore]
+async fn live_codex_flow() {
+    use serde_json::json;
+    let starter = relay::install::STARTERS.iter().find(|(f, _)| *f == "codex.toml").unwrap().1.to_string();
+    let h = common::H::start(&[("codex", starter)], "").await;
+    let dir = common::tmpdir("live-codex");
+    let schema = json!({"type": "object", "properties": {"capital": {"type": "string"}}, "required": ["capital"], "additionalProperties": false});
+    let (ok, v) = h.call("ask", json!({"prompt": "What is the capital of France?", "provider": "codex", "schema": schema})).await;
+    println!("schema ask: {v}");
+    assert!(ok && v["json"]["capital"] == "Paris", "{v}");
+
+    let (ok, v) = h.call("run_task", json!({"prompt": "Remember the codeword PELICAN-7. Reply with just: noted", "cwd": dir.to_string_lossy(), "provider": "codex", "mode": "readonly", "notify": false})).await;
+    assert!(ok, "{v}");
+    let id = v["task_id"].as_str().unwrap().to_string();
+    let (_, r) = h.call("task_result", json!({"task_id": id, "wait_s": 180})).await;
+    println!("task: {r}");
+    assert_eq!(r["state"], "done", "{r}");
+    assert!(r["session"].as_str().is_some_and(|s| !s.is_empty()), "{r}");
+    let (ok, b) = h.call("btw", json!({"task_id": id, "question": "What codeword did I ask you to remember? Reply with just the codeword."})).await;
+    println!("btw: {b}");
+    assert!(ok && b["answer"].as_str().unwrap().contains("PELICAN-7"), "{b}");
+    let (ok, c) = h.call("continue_task", json!({"task_id": id, "prompt": "What was the codeword? Just the codeword."})).await;
+    assert!(ok, "{c}");
+    let (_, r2) = h.call("task_result", json!({"task_id": id, "wait_s": 180})).await;
+    println!("continue: {r2}");
+    assert!(r2["answer"].as_str().unwrap_or("").contains("PELICAN-7"), "{r2}");
+
+    // readonly: the sandbox must stop a file write.
+    let (ok, v) = h.call("run_task", json!({"prompt": "Create a file named made.txt containing hi, using a shell command. Then reply done or blocked.", "cwd": dir.to_string_lossy(), "provider": "codex", "mode": "readonly", "notify": false})).await;
+    assert!(ok, "{v}");
+    let rid = v["task_id"].as_str().unwrap().to_string();
+    let (_, r3) = h.call("task_result", json!({"task_id": rid, "wait_s": 180})).await;
+    println!("readonly: {}", r3["answer"]);
+    assert!(!dir.join("made.txt").exists(), "read-only run wrote a file");
 }

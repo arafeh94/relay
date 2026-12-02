@@ -246,7 +246,7 @@ impl RelayServer {
         let templates: Vec<_> = cfg
             .templates
             .iter()
-            .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": "template: set `endpoint` (or copy it under a new name with one) to use it"}))
+            .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": crate::app::template_note(t)}))
             .collect();
         let errors: Vec<_> = cfg.errors.iter().map(|(n, e)| json!({"file": format!("{n}.toml"), "error": e})).collect();
         to_json(json!({"providers": list, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))
@@ -310,7 +310,8 @@ impl RelayServer {
 
     #[tool(description = "Validate a provider file and save it as providers\\<name>.toml (nothing is run; use provider_test next).")]
     async fn provider_save(&self, Parameters(a): Parameters<SaveArgs>) -> Result<String, String> {
-        let (p, template) = provider::parse_provider(&a.toml, Some(&a.name)).map_err(|e| format!("{e:#}"))?;
+        let (pdir, tdir) = (self.app.paths.providers(), self.app.paths.templates());
+        let (p, template) = provider::parse_provider_in(&a.toml, Some(&a.name), &[&pdir, &tdir]).map_err(|e| format!("{e:#}"))?;
         let file = self.app.paths.providers().join(format!("{}.toml", p.name));
         let existed = file.exists();
         std::fs::write(&file, &a.toml).map_err(|e| e.to_string())?;

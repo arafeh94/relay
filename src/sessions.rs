@@ -44,9 +44,23 @@ fn expand(p: &str) -> String {
     }
 }
 
-/// Claude Code's projects folder (CLAUDE_CONFIG_DIR aware).
-pub fn claude_projects() -> PathBuf {
-    crate::install::claude_dir().join("projects")
+/// Claude Code's config folder for this provider: its own `[env]
+/// CLAUDE_CONFIG_DIR` (a profile such as claude-work), else Relay's
+/// CLAUDE_CONFIG_DIR, else ~/.claude.
+pub fn claude_dir_for(p: &Provider) -> PathBuf {
+    if let Some(v) = p.env.get("CLAUDE_CONFIG_DIR") {
+        // No path_map: Relay reads these files itself, on this PC.
+        match crate::template::Vars::new(&Default::default()).subst(v) {
+            Ok(s) if !s.trim().is_empty() => return PathBuf::from(expand(s.trim())),
+            _ => {}
+        }
+    }
+    crate::install::claude_dir()
+}
+
+/// Claude Code's projects folder for this provider.
+pub fn claude_projects(p: &Provider) -> PathBuf {
+    claude_dir_for(p).join("projects")
 }
 
 fn mtime(p: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -143,7 +157,7 @@ pub async fn list_sessions(p: &Provider, cwd: Option<&str>, limit: usize) -> Res
     let parser = s.parser.as_deref().unwrap_or(s.source.as_str());
     match parser {
         "claude-jsonl" => {
-            let pat = claude_projects().join("*").join("*.jsonl");
+            let pat = claude_projects(p).join("*").join("*.jsonl");
             let mut out = vec![];
             for f in glob_files(&pat.to_string_lossy()) {
                 if let Some(i) = scan_claude_file(&f, None, "cwd") {
@@ -241,7 +255,7 @@ pub async fn load_transcript(p: &Provider, session: &str, cwd: Option<&str>) -> 
         "claude-jsonl" | "files" => {
             let pat = match (parser, p.sessions.as_ref().and_then(|s| s.glob.clone())) {
                 ("files", Some(g)) => g,
-                _ => claude_projects().join("*").join("*.jsonl").to_string_lossy().into_owned(),
+                _ => claude_projects(p).join("*").join("*.jsonl").to_string_lossy().into_owned(),
             };
             let f = find_file(&pat, session).ok_or_else(|| format!("no session file for {session}"))?;
             Ok(claude_file(f))
@@ -719,5 +733,22 @@ impl RelayServer {
         let out = crate::run::run(req, crate::run::RunControl::default()).await;
         let _ = std::fs::remove_dir_all(&work);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_folder_follows_the_provider_profile() {
+        let mut p = Provider { name: "claude-work".into(), ..Default::default() };
+        p.env.insert("CLAUDE_CONFIG_DIR".into(), "{home}/.claude-work".into());
+        assert_eq!(claude_projects(&p), home().join(".claude-work").join("projects"));
+        p.env.insert("CLAUDE_CONFIG_DIR".into(), "~/.claude-ultra".into());
+        assert_eq!(claude_dir_for(&p), home().join(".claude-ultra"));
+        // No profile: Relay's own folder, as before.
+        p.env.clear();
+        assert_eq!(claude_dir_for(&p), crate::install::claude_dir());
     }
 }

@@ -1,0 +1,61 @@
+# Google Gemini CLI (headless `gemini -p`). JSONL events out.
+# Written from the Gemini CLI 0.72.0 docs and source; not yet run against the real CLI.
+# A second account: extends = "gemini" with [env] GEMINI_CLI_HOME = "{home}/gemini-<name>".
+name    = "gemini"
+description = "Google Gemini CLI with your Google sign-in or API key"
+run     = ["gemini", "--output-format", "stream-json", "{args}", "--prompt", "{prompt}"]
+prompt  = "arg"
+timeout_s   = 1800
+concurrency = 4
+version = ["gemini", "--version"]
+
+[env]
+# Headless runs in a folder Gemini doesn't trust would drop back to the default mode.
+GEMINI_CLI_TRUST_WORKSPACE = "true"
+
+# No default here: Gemini picks one itself ("auto").
+[model]
+args = ["--model", "{model}"]
+
+[models]
+static = ["auto", "pro", "flash", "flash-lite"]
+run    = ["gemini", "models", "list", "--output-format", "json"]
+parse  = "json:[].id"
+refresh_h = 6
+
+# The answer arrives only as deltas: `stream` joins them, so no `text` here.
+[output]
+format     = "jsonl"
+stream     = "role=assistant:content"
+session    = "type=init:session_id"
+model      = "type=init:model"
+tokens_in  = "type=result:stats.input_tokens"
+tokens_out = "type=result:stats.output_tokens"
+context    = "type=result:stats.input_tokens"
+error      = "type=result:error"
+error_text = "type=result:error.message"
+tool       = "type=tool_use"
+done       = "type=result"
+
+# Headless Gemini denies anything that would need approval, so there is no `ask`.
+[permissions]
+max      = "auto"
+readonly = ["--approval-mode", "plan"]
+auto     = ["--approval-mode", "auto_edit"]
+allow    = ["--approval-mode", "yolo"]
+
+[resume]
+args = ["--resume", "{session}"]
+
+[continue]
+args = ["--resume", "latest"]
+
+[attach]
+files = "inline"
+
+[limits]
+patterns = ["RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED", "exhausted your", "\\b429\\b", "rate.?limit"]
+reset    = "retry (?:after|in) ([^.\\n\"]+)"
+
+[extras]
+run = ["gemini", "mcp", "list"]

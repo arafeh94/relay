@@ -23,13 +23,26 @@ pub struct Config {
     pub route_error: Option<String>,
 }
 
+/// What a template is waiting for: an `endpoint`, or its CLI.
+pub fn template_note(t: &Loaded) -> String {
+    if t.needs_endpoint {
+        return "set `endpoint` in its file (or copy it under a new name with one) to use it".into();
+    }
+    let cli = t.provider.run.first().cloned().unwrap_or_default();
+    if crate::spawn::resolve(&cli).is_ok() {
+        format!("`{cli}` is installed now: run `relay install` (or restart Relay) to turn it on")
+    } else {
+        format!("`{cli}` is not installed: {}", crate::install::install_hint(&cli))
+    }
+}
+
 impl Config {
     pub fn provider(&self, name: &str) -> Result<Arc<Provider>, String> {
         if let Some(p) = self.providers.get(name) {
             return Ok(p.clone());
         }
-        if self.templates.iter().any(|t| t.provider.name == name) {
-            return Err(format!("{name} is a template: set `endpoint` in its file to use it"));
+        if let Some(t) = self.templates.iter().find(|t| t.provider.name == name) {
+            return Err(format!("{name} is a template: {}", template_note(t)));
         }
         if let Some((_, e)) = self.errors.iter().find(|(n, _)| n == name) {
             return Err(format!("{name}.toml has an error: {e}"));
@@ -124,8 +137,9 @@ impl App {
             .ok()
             .and_then(|t| toml::from_str::<RelayToml>(&t).ok())
             .unwrap_or_default();
-        let (loaded, mut errors) = provider::load_dir(&self.paths.providers());
-        let (tmpl, terr) = provider::load_dir(&self.paths.templates());
+        let (pdir, tdir) = (self.paths.providers(), self.paths.templates());
+        let (loaded, mut errors) = provider::load_dir(&pdir, &[&tdir]);
+        let (tmpl, terr) = provider::load_dir(&tdir, &[&pdir]);
         errors.extend(terr);
         let mut providers = BTreeMap::new();
         let mut templates = Vec::new();
