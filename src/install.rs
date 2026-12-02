@@ -41,21 +41,111 @@ fn write_if_missing(path: &Path, text: &str, report: &mut Vec<String>) -> Result
     Ok(())
 }
 
+/// Put a starter where it belongs: live in `providers\` when its CLI is on
+/// PATH, else in `providers\templates\` with a note saying how to get it.
+/// A live file is never touched (it may hold the user's edits), nor moved
+/// back to the templates when the CLI can't be found. Returns whether the
+/// provider is live.
+fn place_provider(paths: &Paths, name: &str, text: &str, cli_found: &dyn Fn(&str) -> bool, report: &mut Vec<String>) -> Result<bool> {
+    let live = paths.providers().join(name);
+    let waiting = paths.templates().join(name);
+    if live.exists() {
+        report.push(format!("kept   {}", live.display()));
+        let _ = std::fs::remove_file(&waiting);
+        return Ok(true);
+    }
+    let cli = provider_cli(text).unwrap_or_default();
+    if cli_found(&cli) {
+        std::fs::write(&live, text)?;
+        let _ = std::fs::remove_file(&waiting);
+        report.push(format!("wrote  {} (`{cli}` found)", live.display()));
+        return Ok(true);
+    }
+    let hint = install_hint(&cli);
+    std::fs::write(&waiting, format!("# Not active: `{cli}` was not found on PATH.\n# To use it: {hint}.\n{text}"))?;
+    report.push(format!("waits  {}: `{cli}` not found ({hint})", name.trim_end_matches(".toml")));
+    Ok(false)
+}
+
+/// Claude Code profiles in the user's home: `.claude-<x>` folders that hold a
+/// Claude config. Names that a shipped provider uses are left out.
+pub fn claude_profiles(home: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(home) else { return vec![] };
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter_map(|n| n.strip_prefix('.').map(String::from))
+        .filter(|n| n.starts_with("claude-") && n.len() > "claude-".len())
+        .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'))
+        .filter(|n| !STARTERS.iter().chain(TEMPLATES).any(|(f, _)| f.trim_end_matches(".toml") == n))
+        .filter(|n| [".claude.json", ".credentials.json"].iter().any(|f| home.join(format!(".{n}")).join(f).is_file()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// How to get each starter's CLI, for the note on a starter that waits as a template.
+pub const CLI_INSTALL: &[(&str, &str)] = &[
+    ("claude", "npm install -g @anthropic-ai/claude-code"),
+    ("opencode", "npm install -g opencode-ai"),
+    ("ori", "see Ori's documentation"),
+    ("deepcode", "see DeepCode's documentation"),
+];
+
+pub fn install_hint(cli: &str) -> String {
+    let how = CLI_INSTALL.iter().find(|(c, _)| *c == cli).map(|(_, h)| format!(" ({h})")).unwrap_or_default();
+    format!("install `{cli}`{how}, then run `relay install` again")
+}
+
+/// The program a provider file runs (first word of `run`), if any.
+pub fn provider_cli(text: &str) -> Option<String> {
+    let t: toml::Table = toml::from_str(text).ok()?;
+    t.get("run")?.as_array()?.first()?.as_str().map(String::from)
+}
+
 /// Data dir, starter files and the stdio key. Safe to run again (keeps edits).
 pub fn init_data(paths: &Paths) -> Result<Vec<String>> {
+    let home = dirs::home_dir().unwrap_or_default();
+    init_data_with(paths, &home, &|cli| crate::spawn::resolve(cli).is_ok())
+}
+
+/// `init_data` with the home folder and the "is this CLI installed?" check
+/// passed in (tests use a fake home and a fake PATH).
+pub fn init_data_with(paths: &Paths, home: &Path, cli_found: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
     paths.ensure()?;
     std::fs::create_dir_all(paths.templates())?;
     let mut report = Vec::new();
     write_if_missing(&paths.relay_toml(), RELAY_TOML, &mut report)?;
     write_if_missing(&paths.routes_toml(), ROUTES_TOML, &mut report)?;
-    for (name, text) in STARTERS {
-        write_if_missing(&paths.providers().join(name), text, &mut report)?;
-    }
     for (name, text) in TEMPLATES {
         // Templates are ours: refresh them so fixes arrive with updates.
         std::fs::write(paths.templates().join(name), text)?;
     }
     report.push(format!("wrote  {} (templates)", paths.templates().display()));
+    let mut claude_live = false;
+    for (name, text) in STARTERS {
+        let live = place_provider(paths, name, text, cli_found, &mut report)?;
+        claude_live |= live && *name == "claude.toml";
+    }
+    for profile in claude_profiles(home) {
+        let name = format!("{profile}.toml");
+        let text = format!(
+            "# Claude Code profile in ~/.{profile}, found by `relay install`.\n\
+             name    = \"{profile}\"\n\
+             extends = \"claude\"\n\
+             description = \"Claude Code, profile .{profile}\"\n\n\
+             [env]\n\
+             CLAUDE_CONFIG_DIR = \"{{home}}/.{profile}\"\n"
+        );
+        if claude_live {
+            write_if_missing(&paths.providers().join(&name), &text, &mut report)?;
+            let _ = std::fs::remove_file(paths.templates().join(&name));
+        } else if !paths.providers().join(&name).exists() {
+            std::fs::write(paths.templates().join(&name), &text)?;
+            report.push(format!("waits  {profile}: Claude Code is not installed ({})", install_hint("claude")));
+        }
+    }
     let db = Db::open(&paths.db())?;
     crate::tasks::migrate(&db)?;
     if !paths.stdio_key().exists() {
@@ -179,4 +269,90 @@ pub fn remove_from_claude() {
         let _ = std::process::Command::new(r.program).args(["mcp", "remove", "relay", "-s", "user"]).output();
     }
     let _ = std::fs::remove_dir_all(claude_dir().join("skills").join("relay-provider"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("relay-install-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A fake home: two real profiles, one folder without a Claude config,
+    /// and one whose name a shipped template already uses.
+    fn fake_home() -> PathBuf {
+        let home = tmp("home");
+        for (dir, file) in [(".claude-work", ".claude.json"), (".claude-ultra", ".credentials.json"), (".claude-ollama", ".claude.json")] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            std::fs::write(home.join(dir).join(file), "{}").unwrap();
+        }
+        std::fs::create_dir_all(home.join(".claude-empty")).unwrap();
+        home
+    }
+
+    #[test]
+    fn finds_only_real_profiles() {
+        let home = fake_home();
+        assert_eq!(claude_profiles(&home), vec!["claude-ultra", "claude-work"]);
+        assert!(claude_profiles(&home.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn starters_go_live_only_when_their_cli_is_found() {
+        let (home, data) = (fake_home(), tmp("data"));
+        let paths = Paths::at(&data);
+        let only = |names: &'static [&'static str]| move |c: &str| names.contains(&c);
+        let report = init_data_with(&paths, &home, &only(&["claude"])).unwrap();
+
+        // claude and its profiles are live; the rest wait with a note.
+        for n in ["claude", "claude-work", "claude-ultra"] {
+            assert!(paths.providers().join(format!("{n}.toml")).is_file(), "{n} live: {report:?}");
+        }
+        assert!(!paths.providers().join("claude-empty.toml").exists());
+        assert!(!paths.providers().join("opencode.toml").exists());
+        let waiting = std::fs::read_to_string(paths.templates().join("opencode.toml")).unwrap();
+        assert!(waiting.starts_with("# Not active: `opencode` was not found on PATH."), "{waiting}");
+        assert!(waiting.contains("npm install -g opencode-ai"));
+        assert!(report.iter().any(|l| l.starts_with("waits  opencode")), "{report:?}");
+
+        // Everything loads: profiles resolve `extends`, waiting starters are templates.
+        let (live, errors) = crate::provider::load_dir(&paths.providers(), &[&paths.templates()]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let work = live.iter().find(|l| l.provider.name == "claude-work").unwrap();
+        assert_eq!(work.provider.run.first().map(String::as_str), Some("claude"));
+        assert_eq!(work.provider.env.get("CLAUDE_CONFIG_DIR").map(String::as_str), Some("{home}/.claude-work"));
+        let (tmpl, errors) = crate::provider::load_dir(&paths.templates(), &[&paths.providers()]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let oc = tmpl.iter().find(|l| l.provider.name == "opencode").unwrap();
+        assert!(!oc.needs_endpoint);
+
+        // The user edits claude.toml; opencode gets installed; claude goes off PATH.
+        let edited = std::fs::read_to_string(paths.providers().join("claude.toml")).unwrap() + "\n# my edit\n";
+        std::fs::write(paths.providers().join("claude.toml"), &edited).unwrap();
+        init_data_with(&paths, &home, &only(&["opencode"])).unwrap();
+        assert!(paths.providers().join("opencode.toml").is_file(), "promoted");
+        assert!(!paths.templates().join("opencode.toml").exists(), "no copy left waiting");
+        assert_eq!(std::fs::read_to_string(paths.providers().join("claude.toml")).unwrap(), edited, "kept, not demoted");
+        assert!(paths.providers().join("claude-work.toml").is_file());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn profiles_wait_with_claude() {
+        let (home, data) = (fake_home(), tmp("data"));
+        let paths = Paths::at(&data);
+        init_data_with(&paths, &home, &|_| false).unwrap();
+        assert!(!paths.providers().join("claude-work.toml").exists());
+        assert!(paths.templates().join("claude-work.toml").is_file());
+        // Installing Claude Code later turns both on.
+        init_data_with(&paths, &home, &|c| c == "claude").unwrap();
+        assert!(paths.providers().join("claude-work.toml").is_file());
+        assert!(!paths.templates().join("claude-work.toml").exists());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }

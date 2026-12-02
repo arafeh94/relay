@@ -264,6 +264,21 @@ async fn profile_extends_its_base_provider() {
     assert!(v.as_str().unwrap().contains("no nope.toml"), "{v}");
 }
 
+#[tokio::test]
+async fn a_starter_without_its_cli_waits_with_a_hint() {
+    let h = harness().await;
+    let waiting = "# Not active\nname = \"nocli\"\nrun = [\"relay-test-no-such-cli\", \"-p\"]\n";
+    std::fs::create_dir_all(h.app.paths.templates()).unwrap();
+    std::fs::write(h.app.paths.templates().join("nocli.toml"), waiting).unwrap();
+    let (_, v) = h.call("providers", json!({})).await;
+    let t = v["templates"].as_array().unwrap().iter().find(|t| t["name"] == "nocli").cloned().unwrap();
+    let note = t["note"].as_str().unwrap();
+    assert!(note.contains("`relay-test-no-such-cli` is not installed") && note.contains("relay install"), "{note}");
+    let (ok, v) = h.call("ask", json!({"prompt": "x", "provider": "nocli"})).await;
+    assert!(!ok);
+    assert!(v.as_str().unwrap().contains("is not installed"), "{v}");
+}
+
 #[test]
 fn starter_files_parse() {
     for (name, text) in relay::install::STARTERS.iter().chain(relay::install::TEMPLATES) {

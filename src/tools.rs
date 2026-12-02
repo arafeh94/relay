@@ -246,7 +246,7 @@ impl RelayServer {
         let templates: Vec<_> = cfg
             .templates
             .iter()
-            .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": "template: set `endpoint` (or copy it under a new name with one) to use it"}))
+            .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": crate::app::template_note(t)}))
             .collect();
         let errors: Vec<_> = cfg.errors.iter().map(|(n, e)| json!({"file": format!("{n}.toml"), "error": e})).collect();
         to_json(json!({"providers": list, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))

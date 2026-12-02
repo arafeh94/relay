@@ -16,7 +16,7 @@ not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/sup
 | MSVC C++ build tools | The Rust MSVC toolchain links with them | `winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` (skip if Visual Studio with C++ is installed) |
 | Node.js LTS | Most provider CLIs are npm packages | `winget install OpenJS.NodeJS.LTS` |
 
-**Provider CLIs** (install only the ones you want; a provider whose CLI is missing shows as offline and is skipped by routes):
+**Provider CLIs** (install only the ones you want; `relay install` turns on a provider only when its CLI is on PATH, and keeps the others in `providers\templates\` with the command to install them. Install a CLI later and run `relay install` again, or restart Relay, to turn it on):
 
 | Provider | CLI it runs | Install |
 |---|---|---|
@@ -134,8 +134,10 @@ instead. To hear when a task ends without polling, read `GET /events` (below).
 skill), or write the file by hand and run `relay test <name>`.
 
 **Profiles** (a second account of the same CLI): a provider file can build on
-another with `extends`, setting only what differs. For a Claude Code profile
-kept in `~/.claude-work`:
+another with `extends`, setting only what differs. `relay install` finds
+Claude Code profiles by itself: every `~/.claude-<name>` folder that holds a
+Claude config becomes a `claude-<name>` provider. The file it writes for
+`~/.claude-work`:
 
 ```toml
 # providers\claude-work.toml

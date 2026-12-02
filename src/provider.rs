@@ -423,6 +423,8 @@ impl Provider {
 pub struct Loaded {
     pub provider: Provider,
     pub template: bool,
+    /// Uses `{endpoint}` but sets none (as opposed to waiting for its CLI).
+    pub needs_endpoint: bool,
     pub file: std::path::PathBuf,
 }
 
@@ -568,7 +570,7 @@ pub fn load_dir(dir: &Path, also: &[&Path]) -> (Vec<Loaded>, Vec<(String, String
             .map_err(anyhow::Error::from)
             .and_then(|t| parse_provider_in(&t, Some(&stem), &search));
         match res {
-            Ok((provider, template)) => out.push(Loaded { provider, template, file: f }),
+            Ok((provider, template)) => out.push(Loaded { provider, template, needs_endpoint: template, file: f }),
             Err(e) => errors.push((stem, format!("{e:#}"))),
         }
     }
