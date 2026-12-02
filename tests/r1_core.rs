@@ -238,6 +238,32 @@ async fn templates_need_an_endpoint() {
     assert!(t.elapsed().as_secs() < 10);
 }
 
+#[tokio::test]
+async fn profile_extends_its_base_provider() {
+    let h = harness().await;
+    h.write_provider("base", &text_provider("base", &[], "[env]\nSHARED = \"yes\"\n"));
+    // A profile: three lines on top of the base, saved through the MCP tool.
+    let profile = "name = \"base-work\"\nextends = \"base\"\n[env]\nPROFILE_DIR = \"{home}/.base-work\"\n";
+    let (ok, v) = h.call("provider_save", json!({"name": "base-work", "toml": profile})).await;
+    assert!(ok, "{v}");
+    let (_, v) = h.call("providers", json!({})).await;
+    let list = v["providers"].as_array().unwrap();
+    let feat = |n: &str| list.iter().find(|p| p["name"] == n).map(|p| p["features"].clone());
+    assert!(feat("base-work").is_some(), "{v}");
+    assert_eq!(feat("base-work"), feat("base"));
+    // The profile's env reaches the CLI, {home} filled in; the base's env too.
+    let home = dirs::home_dir().unwrap().to_string_lossy().into_owned();
+    let (ok, v) = h.call("ask", json!({"prompt": "ENV:PROFILE_DIR", "provider": "base-work"})).await;
+    assert!(ok, "{v}");
+    assert!(v["answer"].as_str().unwrap().contains(&format!("env PROFILE_DIR={home}/.base-work")), "{v}");
+    let (_, v) = h.call("ask", json!({"prompt": "ENV:SHARED", "provider": "base-work"})).await;
+    assert!(v["answer"].as_str().unwrap().contains("env SHARED=yes"), "{v}");
+    // A missing base is reported, not saved.
+    let (ok, v) = h.call("provider_save", json!({"name": "orphan", "toml": "name = \"orphan\"\nextends = \"nope\"\n"})).await;
+    assert!(!ok);
+    assert!(v.as_str().unwrap().contains("no nope.toml"), "{v}");
+}
+
 #[test]
 fn starter_files_parse() {
     for (name, text) in relay::install::STARTERS.iter().chain(relay::install::TEMPLATES) {

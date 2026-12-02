@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([a-z_]+)(:sh)?\}").unwrap());
 
 /// Placeholders that hold paths on this PC and go through `path_map`.
-const PATH_VARS: &[&str] = &["cwd", "prompt_file", "path", "schema_file", "relay_mcp_config"];
+const PATH_VARS: &[&str] = &["cwd", "prompt_file", "path", "schema_file", "relay_mcp_config", "home"];
 
 #[derive(Debug, Clone, Default)]
 pub struct Vars {
@@ -20,7 +20,12 @@ impl Vars {
     pub fn new(path_map: &BTreeMap<String, String>) -> Vars {
         let mut pm: Vec<(String, String)> = path_map.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
         pm.sort_by_key(|(a, _)| std::cmp::Reverse(a.len())); // longest prefix first
-        Vars { map: HashMap::new(), path_map: pm }
+        let mut map = HashMap::new();
+        // The user's home folder on this PC, so provider files never hold a user name.
+        if let Some(h) = dirs::home_dir() {
+            map.insert("home".to_string(), h.to_string_lossy().into_owned());
+        }
+        Vars { map, path_map: pm }
     }
     pub fn set(&mut self, k: &str, v: impl Into<String>) -> &mut Self {
         self.map.insert(k.to_string(), v.into());
@@ -96,5 +101,11 @@ mod tests {
         assert_eq!(v.subst("cd {cwd:sh} && x {prompt:sh}").unwrap(), r"cd '/mnt/c/Users/me/proj' && x 'it'\''s'");
         assert_eq!(v.subst("{prompt}").unwrap(), "it's");
         assert!(v.subst("{model}").is_err());
+    }
+
+    #[test]
+    fn home_is_always_set() {
+        let home = dirs::home_dir().unwrap().to_string_lossy().into_owned();
+        assert_eq!(Vars::new(&BTreeMap::new()).subst("{home}/.x").unwrap(), format!("{home}/.x"));
     }
 }

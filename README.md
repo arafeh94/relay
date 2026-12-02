@@ -133,6 +133,22 @@ instead. To hear when a task ends without polling, read `GET /events` (below).
 `endpoint`. Ask your agent to "add a Relay provider" (the `relay-provider`
 skill), or write the file by hand and run `relay test <name>`.
 
+**Profiles** (a second account of the same CLI): a provider file can build on
+another with `extends`, setting only what differs. For a Claude Code profile
+kept in `~/.claude-work`:
+
+```toml
+# providers\claude-work.toml
+name    = "claude-work"
+extends = "claude"
+[env]
+CLAUDE_CONFIG_DIR = "{home}/.claude-work"
+```
+
+It runs with that profile's sign-in and settings, and its sessions and
+transcripts are read from that folder. Tables merge with the base key by key;
+other values replace the base's. `{home}` is the user's home folder.
+
 Routes (`routes.toml`) are fallback chains: `provider[:model-glob]`.
 
 ## Tools

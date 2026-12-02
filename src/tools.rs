@@ -310,7 +310,8 @@ impl RelayServer {
 
     #[tool(description = "Validate a provider file and save it as providers\\<name>.toml (nothing is run; use provider_test next).")]
     async fn provider_save(&self, Parameters(a): Parameters<SaveArgs>) -> Result<String, String> {
-        let (p, template) = provider::parse_provider(&a.toml, Some(&a.name)).map_err(|e| format!("{e:#}"))?;
+        let (pdir, tdir) = (self.app.paths.providers(), self.app.paths.templates());
+        let (p, template) = provider::parse_provider_in(&a.toml, Some(&a.name), &[&pdir, &tdir]).map_err(|e| format!("{e:#}"))?;
         let file = self.app.paths.providers().join(format!("{}.toml", p.name));
         let existed = file.exists();
         std::fs::write(&file, &a.toml).map_err(|e| e.to_string())?;

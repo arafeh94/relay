@@ -99,7 +99,8 @@ version = ["my-cli", "--version"]
 **Field paths**: `a.b` nested field, `list[]` any array element,
 `path=value` match, `filter=value:path` take `path` from matching events.
 **Placeholders**: `{prompt} {prompt_file} {model} {cwd} {session} {path}
-{schema_file} {schema_json} {relay_mcp_config} {task} {endpoint} {pid} {args} {cwd_name}`;
+{schema_file} {schema_json} {relay_mcp_config} {task} {endpoint} {pid} {args} {cwd_name} {home}`
+(`{home}` = the user's home folder, so a file never holds a user name);
 add `:sh` (e.g. `{cwd:sh}`) to shell-quote a value placed inside a
 `bash -lc "..."` string.
 
@@ -114,5 +115,17 @@ add `:sh` (e.g. `{cwd:sh}`) to shell-quote a value placed inside a
   the Windows folder directly. Passing values as `bash -lc '... "$0" "$@"' {model} {args} {prompt}`
   avoids quoting altogether.
 - A provider that uses `{endpoint}` but sets none is a template and doesn't load.
+- **A second account or profile** of a CLI (e.g. Claude Code with
+  `CLAUDE_CONFIG_DIR`): don't copy the whole file. Write only what differs and
+  name the base with `extends`; its tables merge key by key, other values
+  replace the base's. Claude's sessions and transcripts then come from that
+  profile's folder.
+  ```toml
+  name    = "claude-work"
+  extends = "claude"
+  description = "Claude Code, work account"
+  [env]
+  CLAUDE_CONFIG_DIR = "{home}/.claude-work"
+  ```
 - If `provider_test` says `provider_unreachable`, the server/tunnel isn't up:
   tell the user what to start; don't retry in a loop.

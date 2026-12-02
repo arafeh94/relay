@@ -124,8 +124,9 @@ impl App {
             .ok()
             .and_then(|t| toml::from_str::<RelayToml>(&t).ok())
             .unwrap_or_default();
-        let (loaded, mut errors) = provider::load_dir(&self.paths.providers());
-        let (tmpl, terr) = provider::load_dir(&self.paths.templates());
+        let (pdir, tdir) = (self.paths.providers(), self.paths.templates());
+        let (loaded, mut errors) = provider::load_dir(&pdir, &[&tdir]);
+        let (tmpl, terr) = provider::load_dir(&tdir, &[&pdir]);
         errors.extend(terr);
         let mut providers = BTreeMap::new();
         let mut templates = Vec::new();
