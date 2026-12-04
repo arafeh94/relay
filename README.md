@@ -32,7 +32,7 @@ not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/sup
 ## Install
 
 **Download:** take `relay-<version>-windows-x64.zip` from
-[Releases](https://github.com/arafeh94/relay/releases), unzip it anywhere and run `.elay.exe install`. Nothing
+[Releases](https://github.com/arafeh94/relay/releases), unzip it anywhere and run `.\relay.exe install`. Nothing
 to build. Releases will be signed (see [Code signing policy](#code-signing-policy)); until they are, Windows Smart
 App Control blocks them just like a build, see below.
 
@@ -62,7 +62,7 @@ $relay = "$env:LOCALAPPDATA\Relay\bin\relay.exe"
 
 A provider that fails `relay test` can be fixed with the `relay-provider` skill ("fix the Relay provider for X") or by editing its TOML in `%LOCALAPPDATA%\Relay\providers\`.
 
-**Update** after pulling: `cargo build --release`, then `relay.exe install` again (it replaces the binaries and keeps your config, keys and database), or `relay restart --wait` if only config changed.
+**Update:** download the newer release and run its `relay.exe install` (or, from source, pull, `cargo build --release`, then `relay.exe install`) again (it replaces the binaries and keeps your config, keys and database), or `relay restart --wait` if only config changed.
 
 **Smart App Control:** if Windows says *"Part of this app has been blocked ... can't confirm who published
 ...dll"* while building, Windows 11's Smart App Control is on: it blocks files nobody signed, and building Rust
@@ -76,9 +76,29 @@ Relay should stop and tell the user instead of retrying.
 
 If you are an AI coding agent (Claude Code or similar) asked to install Relay, follow this order and verify each step before the next:
 
-1. **Check requirements** with `git --version`, `cargo --version` (must be 1.85+), `node --version`. Install anything missing with the `winget` commands above. The MSVC build tools install is large: tell the user and ask before running it. If `cargo build` fails with a linker error (`link.exe` not found), that is the missing piece.
-2. **Clone and build:** `git clone https://github.com/arafeh94/relay.git`, then `cargo build --release` in the clone. Do not continue on a build error. If Windows reports that part of the app was blocked ("can't confirm who published"), that is Smart App Control: stop and tell the user (see "Smart App Control" above); do not retry.
-3. **Install:** `.\target\release\relay.exe install`. Then run the three checks in "Check it works". The service must answer before you go on.
+1. **Download the latest release** (no git, Rust or build tools needed), check it, unzip it and install:
+
+   ```powershell
+   $dir = Join-Path $env:TEMP "relay-install"; New-Item -ItemType Directory -Force $dir | Out-Null
+   $rel = Invoke-RestMethod https://api.github.com/repos/arafeh94/relay/releases/latest
+   foreach ($a in $rel.assets) { Invoke-WebRequest $a.browser_download_url -OutFile (Join-Path $dir $a.name) }
+   $zip = Get-ChildItem $dir -Filter *.zip | Select-Object -First 1
+   $want = ((Get-Content "$($zip.FullName).sha256") -split '\s+')[0]
+   if ((Get-FileHash $zip.FullName -Algorithm SHA256).Hash -ne $want) { throw "checksum mismatch: stop" }
+   Expand-Archive $zip.FullName (Join-Path $dir "relay") -Force
+   & (Join-Path $dir "relay\relay.exe") install
+   ```
+
+   `install` copies Relay into `%LOCALAPPDATA%\Relay\bin`, so the download folder can be deleted afterwards. If
+   Windows blocks `relay.exe` ("can't confirm who published"), that is Smart App Control: stop and tell the user (see
+   "Smart App Control" above); do not retry or try to get around it.
+2. **Only if the user asks for a build from source, or there is no release:** check `git --version` and
+   `cargo --version` (must be 1.85+), install anything missing with the `winget` commands above (the MSVC build
+   tools install is large: tell the user and ask first; a `link.exe` not found error means it is missing), then
+   `git clone https://github.com/arafeh94/relay.git`, `cargo build --release` in the clone and
+   `.\target\release\relay.exe install`. Do not continue on a build error; Smart App Control as in step 1.
+3. **Check it works:** run the three checks in "Check it works". The service must answer before you go on. Node.js
+   (`node --version`) is only needed for the provider CLIs that install through npm.
 4. **Providers:** ask the user which ones they want (or use the CLIs already on PATH: check `Get-Command claude, opencode, ori, deepcode`). Install missing CLIs with the table above, let the user sign in interactively (`claude`, `opencode auth login`), then `relay test <name>` each one. Use the `relay-provider` skill for new or broken providers; do not hand-edit secrets into TOML files (use `relay secret set`).
 5. **Client keys:** a project that calls Relay over HTTP needs its own key: `relay key add <project>`. The key is printed once: have the user run it in their own terminal, or put it straight into the app's own secret store. Never write keys to files in a repository or to logs.
 6. **Report** which providers passed `relay test` and which are offline, and why.

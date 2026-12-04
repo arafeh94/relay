@@ -78,7 +78,7 @@ jobs:
           $from = if ($env:SIGN -eq 'true') { 'signed' } else { 'dist' }
           $zip = "relay-$env:TAG-windows-x64.zip"
           Compress-Archive -Path "$from/*" -DestinationPath $zip
-          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+          [IO.File]::WriteAllText("$PWD/$zip.sha256", (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip`n") # LF: sha256sum -c reads it
           "ZIP=$zip" >> $env:GITHUB_ENV
 
       - name: Publish
