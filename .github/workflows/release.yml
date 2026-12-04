@@ -1,0 +1,91 @@
+# Builds Relay for Windows from a version tag (v0.1.0, ...) and publishes it as a GitHub release.
+#
+# Signing: once SignPath Foundation has accepted Relay (README, "Code signing policy"), the build is sent to
+# SignPath and waits there until an approver approves the request; the release then carries the signed files.
+# Until the SIGNPATH_API_TOKEN secret is set, releases are unsigned.
+#
+# Set up after acceptance, in the repo's Settings > Secrets and variables > Actions:
+#   secret   SIGNPATH_API_TOKEN          the CI user's API token from SignPath
+#   variable SIGNPATH_ORGANIZATION_ID    the organization id SignPath gives you
+#   variable SIGNPATH_PROJECT_SLUG       optional, default "relay"
+#   variable SIGNPATH_POLICY_SLUG        optional, default "release-signing"
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.0); made from main if it doesn't exist"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      SIGN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version matches the tag
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) { throw "Cargo.toml says $version, the tag is $env:TAG" }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release --locked --bin relay --bin relayw
+
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/relay.exe, target/release/relayw.exe, LICENSE dist/
+          & dist/relay.exe --version
+
+      - name: Upload unsigned
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-windows-x64-unsigned
+          path: dist/
+          if-no-files-found: error
+
+      - name: Sign with SignPath
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'relay' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 86400
+          output-artifact-directory: signed
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $from = if ($env:SIGN -eq 'true') { 'signed' } else { 'dist' }
+          $zip = "relay-$env:TAG-windows-x64.zip"
+          Compress-Archive -Path "$from/*" -DestinationPath $zip
+          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content "$zip.sha256" -Encoding ascii
+          "ZIP=$zip" >> $env:GITHUB_ENV
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $signed = if ($env:SIGN -eq 'true') { 'Signed by SignPath Foundation.' } else { 'Not signed yet: Windows Smart App Control may block it (see README).' }
+          $notes = "Unzip, then run ``relay.exe install``. $signed"
+          gh release create $env:TAG $env:ZIP "$env:ZIP.sha256" --title "Relay $env:TAG" --notes $notes --target $env:GITHUB_SHA

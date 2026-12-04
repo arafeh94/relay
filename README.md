@@ -31,6 +31,13 @@ not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/sup
 
 ## Install
 
+**Download:** take `relay-<version>-windows-x64.zip` from
+[Releases](https://github.com/arafeh94/relay/releases), unzip it anywhere and run `.elay.exe install`. Nothing
+to build. Releases will be signed (see [Code signing policy](#code-signing-policy)); until they are, Windows Smart
+App Control blocks them just like a build, see below.
+
+**From source:**
+
 ```powershell
 git clone https://github.com/arafeh94/relay.git
 cd relay
@@ -57,6 +64,12 @@ A provider that fails `relay test` can be fixed with the `relay-provider` skill 
 
 **Update** after pulling: `cargo build --release`, then `relay.exe install` again (it replaces the binaries and keeps your config, keys and database), or `relay restart --wait` if only config changed.
 
+**Smart App Control:** if Windows says *"Part of this app has been blocked ... can't confirm who published
+...dll"* while building, Windows 11's Smart App Control is on: it blocks files nobody signed, and building Rust
+makes many. Turn it off in Windows Security > App & browser control > Smart App Control (on many Windows versions
+it can't be turned back on without resetting Windows), or wait for signed releases. A coding agent installing
+Relay should stop and tell the user instead of retrying.
+
 **Uninstall:** `relay uninstall` (keeps `%LOCALAPPDATA%\Relay`), or `relay uninstall --purge` to delete it too.
 
 ## Installing with a coding agent
@@ -64,7 +77,7 @@ A provider that fails `relay test` can be fixed with the `relay-provider` skill 
 If you are an AI coding agent (Claude Code or similar) asked to install Relay, follow this order and verify each step before the next:
 
 1. **Check requirements** with `git --version`, `cargo --version` (must be 1.85+), `node --version`. Install anything missing with the `winget` commands above. The MSVC build tools install is large: tell the user and ask before running it. If `cargo build` fails with a linker error (`link.exe` not found), that is the missing piece.
-2. **Clone and build:** `git clone https://github.com/arafeh94/relay.git`, then `cargo build --release` in the clone. Do not continue on a build error.
+2. **Clone and build:** `git clone https://github.com/arafeh94/relay.git`, then `cargo build --release` in the clone. Do not continue on a build error. If Windows reports that part of the app was blocked ("can't confirm who published"), that is Smart App Control: stop and tell the user (see "Smart App Control" above); do not retry.
 3. **Install:** `.\target\release\relay.exe install`. Then run the three checks in "Check it works". The service must answer before you go on.
 4. **Providers:** ask the user which ones they want (or use the CLIs already on PATH: check `Get-Command claude, opencode, ori, deepcode`). Install missing CLIs with the table above, let the user sign in interactively (`claude`, `opencode auth login`), then `relay test <name>` each one. Use the `relay-provider` skill for new or broken providers; do not hand-edit secrets into TOML files (use `relay secret set`).
 5. **Client keys:** a project that calls Relay over HTTP needs its own key: `relay key add <project>`. The key is printed once: have the user run it in their own terminal, or put it straight into the app's own secret store. Never write keys to files in a repository or to logs.
@@ -183,3 +196,27 @@ cargo test                              # fake-cli integration tests, no network
 cargo test -- --ignored live_           # one real prompt per provider
 $env:RELAY_LIVE_OLLAMA="http://127.0.0.1:11435"; cargo test -- --ignored live_ollama
 ```
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+Releases are built from this repository by GitHub Actions ([`release.yml`](.github/workflows/release.yml)) and
+signed only after an approver approves each release.
+
+- Committers and reviewers: [arafeh94](https://github.com/arafeh94)
+- Approvers: [arafeh94](https://github.com/arafeh94)
+
+## Privacy
+
+This program will not transfer any information to other networked systems unless specifically requested by the
+user or the person installing or operating it.
+
+Relay listens only on this PC (`127.0.0.1`). It runs the agent CLIs and model servers you set up as providers,
+and those send your prompts to the services they belong to (Anthropic, OpenAI, Google, Ollama and so on) under
+those services' own terms. Relay itself sends nothing anywhere else.
+
+## License
+
+[MIT](LICENSE)

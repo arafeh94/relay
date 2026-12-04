@@ -2,6 +2,9 @@
 name = "relay"
 version = "0.1.0"
 edition = "2024"
+description = "Relay: one local MCP server for every LLM agent CLI on this PC"
+license = "MIT"
+repository = "https://github.com/arafeh94/relay"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -32,3 +35,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security_Credentials", "Win32_System_Console"] }
+
+# A Windows version resource (product name and version) on relay.exe and relayw.exe: code signing checks it.
+[build-dependencies]
+winresource = "0.1"
