@@ -53,6 +53,12 @@ pub struct ProviderOpt {
     pub provider: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema, Default)]
+pub struct ProvidersArgs {
+    /// Only providers of this kind: generative (text and agent work) or decision (one decision with a confidence).
+    pub kind: Option<crate::provider::ProviderKind>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ModelsArgs {
     /// Provider name; omit for all providers.
@@ -194,10 +200,11 @@ impl RelayServer {
 
 #[tool_router(router = core_router)]
 impl RelayServer {
-    #[tool(description = "List providers: reachable, auth status, version, bench state, queue, supported features. Templates (no endpoint yet) and broken files are listed too.")]
-    async fn providers(&self) -> Result<String, String> {
+    #[tool(description = "List providers: kind (generative: text and agent work; decision: one decision with a confidence), reachable, auth status, version, bench state, queue, supported features. Templates (no endpoint yet) and broken files are listed too. `kind` filters.")]
+    async fn providers(&self, Parameters(a): Parameters<ProvidersArgs>) -> Result<String, String> {
         let cfg = self.app.config();
-        let futs = cfg.providers.values().map(|p| {
+        let wanted = |k: crate::provider::ProviderKind| a.kind.is_none_or(|w| w == k);
+        let futs = cfg.providers.values().filter(|p| wanted(p.kind)).map(|p| {
             let app = self.app.clone();
             let p = p.clone();
             async move {
@@ -227,6 +234,7 @@ impl RelayServer {
                 let q = app.queue_info(&p.name);
                 json!({
                     "name": p.name,
+                    "kind": p.kind,
                     "description": p.description,
                     "reachable": reach.is_ok(),
                     "unreachable_reason": reach.err(),
@@ -246,7 +254,8 @@ impl RelayServer {
         let templates: Vec<_> = cfg
             .templates
             .iter()
-            .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": crate::app::template_note(t)}))
+            .filter(|t| wanted(t.provider.kind))
+            .map(|t| json!({"name": t.provider.name, "kind": t.provider.kind, "description": t.provider.description, "file": t.file, "note": crate::app::template_note(t)}))
             .collect();
         let errors: Vec<_> = cfg.errors.iter().map(|(n, e)| json!({"file": format!("{n}.toml"), "error": e})).collect();
         to_json(json!({"providers": list, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))

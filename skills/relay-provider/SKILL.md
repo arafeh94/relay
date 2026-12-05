@@ -38,6 +38,7 @@ Relay never calls a model to write a provider. Finish only when
 
 ```toml
 name    = "my-cli"
+kind    = "generative"     # generative (default: text, agent work) | decision (one decision + confidence, e.g. a classifier)
 run     = ["my-cli", "--print", "{args}", "{prompt}"]   # {args} = where mode/resume/model args go (else appended)
 prompt  = "arg"            # arg | stdin | file ({prompt_file}) | stdin-jsonl (Claude stream-json)
 timeout_s   = 1800

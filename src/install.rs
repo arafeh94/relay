@@ -377,6 +377,10 @@ mod tests {
         let jeff = live.iter().find(|l| l.provider.name == "jeff").unwrap();
         let script = bridge.to_string_lossy().replace('\\', "/");
         assert_eq!(jeff.provider.run.first().map(String::as_str), Some("uv"));
+        assert_eq!(jeff.provider.kind, crate::provider::ProviderKind::Decision);
+        let claude_kind = crate::provider::load_dir(&paths.templates(), &[&paths.providers()]).0;
+        let claude = claude_kind.iter().find(|l| l.provider.name == "claude").unwrap();
+        assert_eq!(claude.provider.kind, crate::provider::ProviderKind::Generative, "kind defaults to generative");
         assert!(jeff.provider.run.contains(&script), "{:?}", jeff.provider.run);
         assert!(!std::fs::read_to_string(paths.providers().join("jeff.toml")).unwrap().contains("@SCRIPTS@"));
         let _ = std::fs::remove_dir_all(&home);

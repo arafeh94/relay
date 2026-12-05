@@ -40,6 +40,17 @@ pub enum PromptMode {
     StdinJsonl,
 }
 
+/// What a provider gives back: `generative` writes text and does agent work
+/// (Claude Code, OpenCode, Ollama ...); `decision` returns one decision with a
+/// confidence (a classifier, router or detector, e.g. Jeff).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Generative,
+    Decision,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -283,6 +294,8 @@ pub struct ContextSec {
 pub struct Provider {
     pub name: String,
     pub description: Option<String>,
+    /// generative (default) or decision.
+    pub kind: ProviderKind,
     /// Another provider whose file this one builds on (see `resolve_extends`).
     pub extends: Option<String>,
     pub run: Vec<String>,
@@ -327,6 +340,7 @@ impl Default for Provider {
         Provider {
             name: String::new(),
             description: None,
+            kind: ProviderKind::Generative,
             extends: None,
             run: vec![],
             runner: None,

@@ -7,6 +7,7 @@
 # The default, jeff.safety.guard.attempt, takes plain text: is it a prompt-injection attempt?
 # `relay install` writes the bridge script to @SCRIPTS@; uv fetches jeff-sdk for it.
 name        = "jeff"
+kind        = "decision"
 description = "Jeff decision functions (classify/route/detect with confidence) via api.jeffhub.ai"
 run         = ["uv", "run", "--quiet", "--script", "@SCRIPTS@/jeff_bridge.py", "{args}"]
 prompt      = "stdin"
