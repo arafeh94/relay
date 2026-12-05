@@ -10,6 +10,7 @@
                                         {"input": ..., "context": {...}, "labels": ...}
   jeff_bridge.py --auth                 exit 0 when the token is accepted
   jeff_bridge.py --version              the jeff-sdk version
+  jeff_bridge.py --describe --function <id>   its input, context fields and labels, and a prompt to fill in
 
 Server: JEFF_URL (default https://api.jeffhub.ai). Token: JEFF_API_KEY (read from the Windows user
 environment too, so a Relay started before it was set still sees it)."""
@@ -57,12 +58,44 @@ def summary(decision: dict) -> str:
     return text
 
 
+def describe(function: dict) -> dict:
+    """What a caller sends for `function`: its input, context fields and labels, and a prompt to fill in."""
+    defaults = DEFAULT_CONTEXT.get(function["id"], {})
+    context = [{"name": field["code_name"], "required": field["required"] and field["code_name"] not in defaults,
+                "description": field["description"],
+                **({"default": defaults[field["code_name"]]} if field["code_name"] in defaults else {})}
+               for field in function["context"]]
+    spec = function["labels"]
+    source = spec.get("source")
+    example = {"input": f"<{function['input']['key']}: {function['input']['description']}>"}
+    needed = [field for field in context if field["required"]]
+    if needed:
+        example["context"] = {field["name"]: f"<{field['description']}>" for field in needed}
+    if source == "fixed":
+        labels = {"from": "fixed", "pass": "nothing: the options are built in",
+                  "options": spec.get("fixed") or "true / false (a yes-or-no decision)"}
+    elif source == "caller":
+        reserved = list(spec.get("fixed_first") or {})
+        labels = {"from": "caller", "pass": "an object of option key (a word) -> description",
+                  "max": spec.get("max"), "reserved_keys": reserved}
+        example["labels"] = {"option_a": "<when to choose option_a>", "option_b": "<when to choose option_b>"}
+    else:
+        labels = {"from": source, "pass": "a list of option keys", "options": spec.get("fixed")}
+        example["labels"] = ["<option key>", "<option key>"]
+    return {"function": function["id"], "aliases": function["aliases"], "interface": function["interface"],
+            "input": {"name": function["input"]["key"], "description": function["input"]["description"]},
+            "context": context, "labels": labels,
+            "prompt": example if len(example) > 1 else "plain text (the input)",
+            "note": "send `prompt` as the ask prompt (JSON) with model = this function"}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--function")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--auth", action="store_true")
     parser.add_argument("--version", action="store_true")
+    parser.add_argument("--describe", action="store_true")
     parser.add_argument("--timeout-s", type=float, default=60)
     args = parser.parse_args()
 
@@ -77,9 +110,15 @@ def main() -> int:
     url = os.environ.get("JEFF_URL", "https://api.jeffhub.ai")
     try:
         with jeff.Jeff.remote(url, token(), timeout_s=args.timeout_s) as client:
-            if args.list or args.auth:
+            if args.list or args.auth or args.describe:
                 listing = function_listing(client)
-                if args.list:
+                if args.describe:
+                    found = [f for f in listing["functions"] if args.function in (f["id"], *f["aliases"])]
+                    if not found:
+                        emit({"error": f"unknown function {args.function!r}; `models` lists them"})
+                        return 1
+                    emit(describe(found[0]))
+                elif args.list:
                     for item in listing["functions"]:
                         print(item["id"])
                 else:

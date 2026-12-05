@@ -330,6 +330,8 @@ pub struct Provider {
     pub sessions: Option<SessionsSec>,
     pub transcript: Option<TranscriptSec>,
     pub extras: Option<RunSec>,
+    /// What one model expects ({model}); the `describe` tool runs it.
+    pub describe: Option<RunSec>,
     pub context: Option<ContextSec>,
     pub check: Option<CheckSec>,
     pub cancel: Option<RunSec>,
@@ -372,6 +374,7 @@ impl Default for Provider {
             sessions: None,
             transcript: None,
             extras: None,
+            describe: None,
             context: None,
             check: None,
             cancel: None,
@@ -417,6 +420,7 @@ impl Provider {
         has(self.sessions.is_some(), "sessions", &mut f);
         has(self.transcript.is_some(), "transcript", &mut f);
         has(self.extras.is_some(), "extras", &mut f);
+        has(self.describe.is_some(), "describe", &mut f);
         has(self.cancel.is_some(), "cancel", &mut f);
         f
     }

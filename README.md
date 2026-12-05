@@ -27,7 +27,7 @@ not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/sup
 | `codex` | OpenAI Codex CLI (`codex`) | `npm install -g @openai/codex`, then `codex login` (ChatGPT sign-in or API key) |
 | `gemini` | Google Gemini CLI (`gemini`) | `npm install -g @google/gemini-cli`, then run `gemini` once to sign in (or set `GEMINI_API_KEY`). Written from its docs, not yet tested against the real CLI |
 | `qwen` | Qwen Code (`qwen`) | `npm install -g @qwen-code/qwen-code` (Node 22+), then run `qwen` and `/auth` to sign in (subscription, ModelStudio plan or API key; the free tier has ended). Written from its docs, not yet tested against the real CLI |
-| `jeff` | Jeff decision functions (`uv run` of a bridge script `relay install` writes): classify / route / detect with a confidence, one decision per call, not an agent. `model` = the function id, prompt = plain text or `{"input", "context", "labels"}` JSON | `winget install astral-sh.uv` (uv fetches `jeff-sdk`), and a jeffhub.ai key in the `JEFF_API_KEY` environment variable |
+| `jeff` | Jeff decision functions (`uv run` of a bridge script `relay install` writes): classify / route / detect with a confidence, one decision per call, not an agent. `model` = the function id, prompt = plain text or `{"input", "context", "labels"}` JSON; `describe` shows what a function needs. A decision provider answers `ask` only: tasks, schedules and routes refuse it | `winget install astral-sh.uv` (uv fetches `jeff-sdk`), and a jeffhub.ai key in the `JEFF_API_KEY` environment variable |
 | `ollama`, `claude-ollama`, `opencode-ollama` | an Ollama server (local or tunnelled) | templates in `providers\templates\`: copy one and set its `endpoint` |
 
 ## Install

@@ -132,6 +132,14 @@ pub struct ExtrasArgs {
     pub provider: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DescribeArgs {
+    /// Provider name.
+    pub provider: String,
+    /// The model (for a decision provider: the function) to describe; default: the provider's default model.
+    pub model: Option<String>,
+}
+
 #[tool_router(router = extra_router, vis = "pub")]
 impl RelayServer {
     #[tool(description = "Schedule a run_task: `at` (one time) or `cron` (5 fields, local time). Takes everything run_task takes. Returns schedule_id.")]
@@ -148,7 +156,7 @@ impl RelayServer {
         }
         let cfg = self.app.config();
         if let Some(p) = &a.task.provider {
-            cfg.provider(p)?;
+            crate::app::generative_only(&*cfg.provider(p)?, "a scheduled task")?;
         }
         if let Some(r) = &a.task.route {
             if !cfg.routes.route.contains_key(r) {
@@ -217,6 +225,23 @@ impl RelayServer {
         let text = if out.trim().is_empty() { err } else { out };
         let parsed = serde_json::from_str::<Value>(text.trim()).ok();
         to_json(json!({"provider": p.name, "ok": ok, "command": argv.join(" "), "output": parsed.unwrap_or(Value::String(text.trim().to_string()))}))
+    }
+
+    #[tool(description = "What one model of a provider expects (the provider's [describe] command). For a decision provider such as Jeff: the function's input, its context fields (required or not, with descriptions) and labels, i.e. what to put in the `ask` prompt JSON.")]
+    async fn describe(&self, Parameters(a): Parameters<DescribeArgs>) -> Result<String, String> {
+        let p = self.app.config().provider(&a.provider)?;
+        let d = p.describe.as_ref().ok_or_else(|| format!("not supported by {}", p.name))?;
+        let model = a.model.clone().or_else(|| p.default_model());
+        let vars = crate::run::base_vars(&p, model.as_deref(), &std::env::temp_dir());
+        let argv = vars.subst_all(&d.run).map_err(|e| e.to_string())?;
+        let env = crate::run::provider_env(&p, &vars).map_err(|e| format!("{e:#}"))?;
+        let (ok, out, err) = crate::spawn::run_capture(&argv, &dirs::home_dir().unwrap_or_default(), &env, Duration::from_secs(90))
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let text = if out.trim().is_empty() { err } else { out };
+        let parsed = serde_json::from_str::<Value>(text.trim()).ok();
+        let body = json!({"provider": p.name, "model": model, "ok": ok, "description": parsed.unwrap_or(Value::String(text.trim().to_string()))});
+        if ok { to_json(body) } else { Err(to_json(body)?) }
     }
 }
 

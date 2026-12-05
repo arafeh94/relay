@@ -279,6 +279,44 @@ async fn a_starter_without_its_cli_waits_with_a_hint() {
     assert!(v.as_str().unwrap().contains("is not installed"), "{v}");
 }
 
+#[tokio::test]
+async fn decision_providers_answer_ask_only() {
+    let describe = format!("[describe]\nrun = ['{}', \"--format\", \"text\", \"describe {{model}}\"]\n", fake());
+    let fd = text_provider("fd", &[], &describe).replacen("name = \"fd\"\n", "name = \"fd\"\nkind = \"decision\"\n", 1);
+    let h = H::start(&[("fd", fd), ("ft", text_provider("ft", &[], ""))], "[route.main]\nchain = [\"fd\", \"ft\"]\n").await;
+
+    // Tagged, and filtered by kind.
+    let (_, v) = h.call("providers", json!({})).await;
+    let kind = |n: &str| v["providers"].as_array().unwrap().iter().find(|p| p["name"] == n).map(|p| p["kind"].clone()).unwrap();
+    assert_eq!(kind("fd"), "decision");
+    assert_eq!(kind("ft"), "generative");
+    let (_, v) = h.call("providers", json!({"kind": "decision"})).await;
+    let names: Vec<_> = v["providers"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
+    assert_eq!(names, vec![json!("fd")], "{v}");
+
+    // `ask` works; tasks and schedules refuse it; a route skips it and falls through.
+    let (ok, v) = h.call("ask", json!({"prompt": "is this spam", "provider": "fd"})).await;
+    assert!(ok, "{v}");
+    let cwd = h.dir.to_string_lossy().into_owned();
+    let (ok, v) = h.call("run_task", json!({"prompt": "fix it", "cwd": cwd, "provider": "fd"})).await;
+    assert!(!ok && v.as_str().unwrap().contains("fd is a decision provider"), "{v}");
+    let (ok, v) = h.call("schedule", json!({"prompt": "fix it", "cwd": cwd, "provider": "fd", "at": "in 30m"})).await;
+    assert!(!ok && v.as_str().unwrap().contains("decision provider"), "{v}");
+    let (ok, v) = h.call("ask", json!({"prompt": "route me", "route": "main"})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["provider"], "ft");
+    assert!(v["skipped"].as_array().unwrap().iter().any(|s| s["target"] == "fd" && s["reason"].as_str().unwrap().contains("decision provider")), "{v}");
+
+    // `describe` runs the provider's [describe] with {model} filled in.
+    let (ok, v) = h.call("describe", json!({"provider": "fd", "model": "m1"})).await;
+    assert!(ok, "{v}");
+    assert!(v["description"].as_str().unwrap().contains("describe m1"), "{v}");
+    let (_, v) = h.call("providers", json!({"kind": "decision"})).await;
+    assert!(v["providers"][0]["features"].as_array().unwrap().contains(&json!("describe")), "{v}");
+    let (ok, v) = h.call("describe", json!({"provider": "ft"})).await;
+    assert!(!ok && v.as_str().unwrap().contains("not supported by ft"), "{v}");
+}
+
 #[test]
 fn starter_files_parse() {
     for (name, text) in relay::install::STARTERS.iter().chain(relay::install::TEMPLATES) {

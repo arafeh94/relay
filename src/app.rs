@@ -23,6 +23,18 @@ pub struct Config {
     pub route_error: Option<String>,
 }
 
+/// Agent work (tasks, schedules) and route chains need a generative provider:
+/// a decision provider (kind = "decision", e.g. Jeff) only answers `ask`.
+pub fn generative_only(p: &Provider, what: &str) -> Result<(), String> {
+    if p.kind == crate::provider::ProviderKind::Decision {
+        return Err(format!(
+            "{} is a decision provider (one decision with a confidence, no agent work): it can't be used in {what}; call it with `ask`",
+            p.name
+        ));
+    }
+    Ok(())
+}
+
 /// What a template is waiting for: an `endpoint`, or its CLI.
 pub fn template_note(t: &Loaded) -> String {
     if t.needs_endpoint {
@@ -325,6 +337,10 @@ impl App {
                     continue;
                 }
             };
+            if let Err(e) = generative_only(&p, "a route") {
+                skips.push(Skip { target: entry.clone(), reason: e });
+                continue;
+            }
             match pat {
                 None => out.push(Target { provider: p, model: None }),
                 Some(pat) if pat.contains(['*', '?', '[']) => {

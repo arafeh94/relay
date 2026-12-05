@@ -63,6 +63,9 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
     let mode = parse_mode(a.mode.as_deref())?;
     let cfg = app.config();
     let (targets, skips, direct) = app.targets(&cfg, a.provider.as_deref(), a.model.as_deref(), a.route.as_deref()).await?;
+    if direct {
+        crate::app::generative_only(&targets[0].provider, "a task")?;
+    }
     if targets.is_empty() && !skips.is_empty() {
         let list = skips.iter().map(|s| format!("{}: {}", s.target, s.reason)).collect::<Vec<_>>().join("; ");
         return Err(format!("no usable provider: {list}"));
