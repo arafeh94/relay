@@ -290,6 +290,9 @@ pub struct TaskState {
     pub live: Mutex<HashMap<String, Arc<Live>>>,
     queues: Mutex<HashMap<String, Q>>,
     pub events: broadcast::Sender<Value>,
+    /// Live task text (`/events?task=` only), apart from `events` so plain
+    /// listeners neither see it nor fall behind because of it.
+    pub text: broadcast::Sender<Value>,
     pub pending: Mutex<HashMap<String, Pending>>,
     pub changed: watch::Sender<u64>,
 }
@@ -300,6 +303,7 @@ impl Default for TaskState {
             live: Mutex::new(HashMap::new()),
             queues: Mutex::new(HashMap::new()),
             events: crate::events::channel(),
+            text: crate::events::channel(),
             pending: Mutex::new(HashMap::new()),
             changed: watch::channel(0).0,
         }
@@ -622,13 +626,27 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
         }
         s
     };
+    // Live text for `/events?task=`: what goes into output.log, with its byte
+    // position there. The lock keeps stdout and stderr writes in order.
+    let (live_text, _) = crate::stream::batcher({
+        let (tx, task) = (app.ext.text.clone(), task.to_string());
+        move |c: crate::stream::Chunk| {
+            let _ = tx.send(json!({"event": "text", "task_id": task, "offset": c.offset, "next": c.next, "text": c.text}));
+            async {}
+        }
+    });
+    let out_lock = Mutex::new(());
     let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
         let text = redact(text);
-        match stream {
-            "event" => append(&ev_log, &format!("{text}\n")),
-            "stderr" => append(&out_log, &text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>()),
-            _ => append(&out_log, &text),
-        }
+        let out = match stream {
+            "event" => return append(&ev_log, &format!("{text}\n")),
+            "stderr" => text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>(),
+            _ => text,
+        };
+        let _g = out_lock.lock().unwrap();
+        let at = std::fs::metadata(&out_log).map(|m| m.len()).unwrap_or(0);
+        append(&out_log, &out);
+        live_text.push(at, &out);
     });
     let live2 = live.clone();
     RunControl {

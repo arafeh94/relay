@@ -21,6 +21,7 @@ pub mod server;
 pub mod sessions;
 pub mod shim;
 pub mod spawn;
+pub mod stream;
 pub mod task_tools;
 pub mod tasks;
 pub mod template;

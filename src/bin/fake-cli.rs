@@ -173,6 +173,14 @@ fn main() {
         let n: u64 = own[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1);
         std::thread::sleep(Duration::from_secs(n));
     }
+    // DRIP:n streams n small text pieces, 30 ms apart (live streaming tests).
+    if let Some(i) = own.find("DRIP:") {
+        let n: u64 = own[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1);
+        for k in 0..n {
+            out(json!({"type": "stream_event", "session_id": session, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": format!("w{k} ")}}}));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
     if tool {
         out(json!({"type": "assistant", "session_id": session, "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));
     }

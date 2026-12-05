@@ -9,7 +9,8 @@ use axum::http::request::Parts;
 use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, tool::Extension, wrapper::Parameters},
-    model::{ServerCapabilities, ServerConfig},
+    model::{ProgressNotificationParam, ServerCapabilities, ServerConfig},
+    service::{RequestContext, RoleServer},
     schemars, tool, tool_handler, tool_router,
 };
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,9 @@ pub struct AskArgs {
     pub attachments: Option<Vec<Attachment>>,
     /// JSON Schema the answer must match; the result is validated JSON.
     pub schema: Option<Value>,
+    /// Send the answer's text while it is written, as MCP progress
+    /// notifications on this call's progress token. Default false.
+    pub stream: Option<bool>,
 }
 
 impl RelayServer {
@@ -123,6 +127,7 @@ impl RelayServer {
         cwd: std::path::PathBuf,
         timeout: Option<Duration>,
         prep: &crate::features::Prepared,
+        log: Option<run::LogSink>,
     ) -> run::Outcome {
         let p = t.provider.clone();
         let work = self.app.paths.tasks().join(format!("ask-{}", uuid::Uuid::new_v4().simple()));
@@ -147,12 +152,17 @@ impl RelayServer {
             host_dir: None,
             meta: serde_json::Value::Null,
         };
-        let out = run::run(req, RunControl::default()).await;
+        let out = run::run(req, RunControl { log, ..Default::default() }).await;
         let _ = std::fs::remove_dir_all(&work);
         out
     }
 
     pub async fn ask_inner(&self, a: AskArgs) -> Result<(ExecResult, Option<Value>), String> {
+        self.ask_with(a, None).await
+    }
+
+    /// `ask`, with the answer's live text sent to `log` as it arrives.
+    pub async fn ask_with(&self, a: AskArgs, log: Option<run::LogSink>) -> Result<(ExecResult, Option<Value>), String> {
         let cfg = self.app.config();
         let mode = parse_mode(a.mode.as_deref())?;
         let cwd = match &a.cwd {
@@ -174,12 +184,12 @@ impl RelayServer {
         let res = self
             .app
             .execute(targets, skips, direct, mode, "ask", None, move |t: Target, choice: ModeChoice| {
-                let (this, prep, prompt, cwd) = (this.clone(), prep2.clone(), prompt.clone(), cwd.clone());
+                let (this, prep, prompt, cwd, log) = (this.clone(), prep2.clone(), prompt.clone(), cwd.clone(), log.clone());
                 Box::pin(async move {
                     if let Err(e) = prep.supports(&t.provider) {
                         return run::Outcome::fail(run::FailKind::Config, e);
                     }
-                    this.schema_loop(&t, &choice, &prompt, cwd, &prep).await
+                    this.schema_loop(&t, &choice, &prompt, cwd, &prep, log).await
                 })
             })
             .await?;
@@ -282,8 +292,33 @@ impl RelayServer {
     }
 
     #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given. Returns the answer, the model used, and which providers were skipped and why.")]
-    async fn ask(&self, Parameters(a): Parameters<AskArgs>) -> Result<String, String> {
-        let (res, structured) = self.ask_inner(a).await?;
+    async fn ask(&self, Parameters(a): Parameters<AskArgs>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
+        // stream=true: the answer's text as it arrives, as progress
+        // notifications (message = new text, progress = bytes so far). Asked
+        // for explicitly: some clients (rmcp) put a progress token on every call.
+        let token = if a.stream == Some(true) { ctx.meta.get_progress_token() } else { None };
+        let (res, structured) = match token {
+            None => self.ask_inner(a).await?,
+            Some(token) => {
+                let peer = ctx.peer.clone();
+                let (b, done) = crate::stream::batcher(move |c: crate::stream::Chunk| {
+                    let (peer, token) = (peer.clone(), token.clone());
+                    async move {
+                        let _ = peer.notify_progress(ProgressNotificationParam::new(token, c.next as f64).with_message(c.text)).await;
+                    }
+                });
+                let count = crate::stream::Counter::new(b);
+                let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
+                    if stream == "text" {
+                        count.push(text);
+                    }
+                });
+                let r = self.ask_with(a, Some(log)).await;
+                // Every sink clone is gone with the run: send the rest before the result.
+                let _ = tokio::time::timeout(Duration::from_secs(2), done).await;
+                r?
+            }
+        };
         let o = &res.outcome;
         let body = json!({
             "answer": if structured.is_some() { Value::Null } else { json!(o.answer) },

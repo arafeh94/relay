@@ -161,6 +161,45 @@ asyncio.run(main())
 Without a key, start `relay.exe stdio` with the library's stdio client
 instead. To hear when a task ends without polling, read `GET /events` (below).
 
+## Streaming
+
+Optional: clients that don't ask get exactly what they got before. Text is
+sent in chunks gathered over about 100 ms.
+
+**`ask`:** pass `stream: true` and the answer's text arrives as MCP progress
+notifications on the call's progress token while it is written (`message` =
+the new text, `progress` = bytes so far), then the usual result. Without
+`stream: true` no progress is sent, even if the call carries a token (some
+client libraries put one on every call). In Python, `progress_callback`
+supplies the token:
+
+```python
+async def on_text(progress, total, message):
+    print(message, end="", flush=True)
+
+r = await s.call_tool("ask", {"prompt": "...", "provider": "claude", "stream": True}, progress_callback=on_text)
+```
+
+If a route falls back to another provider, the text of the failed attempt
+was already streamed: the final result is the answer.
+
+**Tasks:** `GET /events?task=<id>` (same bearer key) carries that task's
+notices plus its live output as `text` events:
+
+```
+event: text
+data: {"event":"text","task_id":"...","offset":1200,"next":1234,"text":"..."}
+```
+
+`offset`..`next` is where the text sits in the task's output (bytes), the same
+positions `task_log` uses. To show a task from the start, read
+`task_log since=0` first, then skip `text` events whose `next` is not past
+your cursor. If an event's `offset` is past your cursor, or you get a
+`lagged` event, read the gap with `task_log since=<cursor>`. The final `task`
+notice can arrive just before the last `text`: on it, read
+`task_log since=<cursor>` once more. Plain `GET /events` sends task notices
+only, as before.
+
 ## Providers
 
 `%LOCALAPPDATA%\Relay\providers\*.toml`. Shipped: `claude`, `opencode`, `ori`,
@@ -199,7 +238,7 @@ Routes (`routes.toml`) are fallback chains: `provider[:model-glob]`.
 | Sessions | `sessions`, `resume_session`, `transcript` |
 | Scheduling | `schedule`, `schedules`, `unschedule` |
 
-`GET /events` (SSE, same bearer key) streams task notices.
+`GET /events` (SSE, same bearer key) streams task notices; `?task=<id>` adds that task's live text (see [Streaming](#streaming)).
 
 ## CLI
 

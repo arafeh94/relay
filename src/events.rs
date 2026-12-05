@@ -18,19 +18,40 @@ pub fn channel() -> broadcast::Sender<Value> {
     broadcast::channel(256).0
 }
 
-async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+fn sse(v: &Value) -> Event {
+    let kind = v.get("event").and_then(|e| e.as_str()).unwrap_or("task").to_string();
+    Event::default().event(kind).data(v.to_string())
+}
+
+/// `GET /events`: task notices for every task. `GET /events?task=<id>`: that
+/// task's notices plus its live text (`text` events with `offset`/`next` byte
+/// positions in its output.log), and a `lagged` event if some were missed.
+async fn events(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let mut rx = app.ext.events.subscribe();
+    let only = q.get("task").cloned();
+    // Subscribed now, before the response starts, so nothing in between is lost.
+    let mut text = only.as_ref().map(|_| app.ext.text.subscribe());
     let stream = async_stream(move |tx| async move {
+        let mine = |v: &Value| only.as_deref().is_none_or(|id| v.get("task_id").and_then(|t| t.as_str()) == Some(id));
         loop {
-            match rx.recv().await {
-                Ok(v) => {
-                    let kind = v.get("event").and_then(|e| e.as_str()).unwrap_or("task").to_string();
-                    if tx.send(Ok(Event::default().event(kind).data(v.to_string()))).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            let (r, from_text) = tokio::select! {
+                r = rx.recv() => (r, false),
+                r = async { match text.as_mut() { Some(t) => t.recv().await, None => std::future::pending().await } } => (r, true),
+            };
+            let ev = match r {
+                Ok(v) if mine(&v) => sse(&v),
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(n)) => match &only {
+                    Some(id) => sse(&serde_json::json!({"event": "lagged", "task_id": id, "missed": n, "text": from_text})),
+                    None => continue,
+                },
                 Err(_) => break,
+            };
+            if tx.send(Ok(ev)).await.is_err() {
+                break;
             }
         }
     });

@@ -229,12 +229,14 @@ async fn forward(conn: &Conn, msg: Value) {
     if ctype.starts_with("text/event-stream") {
         use futures::StreamExt;
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        // Split on bytes, decode whole lines: a character split across two
+        // network chunks (streamed non-ASCII text) stays intact.
+        let mut buf: Vec<u8> = Vec::new();
         let mut data = String::new();
         while let Some(Ok(chunk)) = stream.next().await {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..pos]).trim_end_matches('\r').to_string();
                 buf.drain(..=pos);
                 if line.is_empty() {
                     if !data.is_empty() {

@@ -89,7 +89,7 @@ pub async fn run(srv: &RelayServer, name: &str) -> Value {
     let t = Target { provider: p.clone(), model };
     let timeout = Duration::from_secs(p.timeout_s.min(300));
     let out = srv
-        .one_shot(&t, &choice, "Reply with exactly the word: pong".into(), app.paths.scratch(), Some(timeout), &Prepared::none())
+        .one_shot(&t, &choice, "Reply with exactly the word: pong".into(), app.paths.scratch(), Some(timeout), &Prepared::none(), None)
         .await;
     let _ = app.db.log_call(&crate::db::CallRow {
         provider: p.name.clone(),

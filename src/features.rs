@@ -186,8 +186,8 @@ pub fn validate(schema: &Value, v: &Value) -> Result<(), String> {
 
 impl RelayServer {
     /// One call; with a schema, validate and retry up to 2 times with the error.
-    pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared) -> Outcome {
-        let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), None, prep).await;
+    pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared, log: Option<crate::run::LogSink>) -> Outcome {
+        let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), None, prep, log.clone()).await;
         let Some(schema) = &prep.schema else { return out };
         let mut attempt = 0;
         loop {
@@ -218,7 +218,7 @@ impl RelayServer {
                 out.answer.chars().take(4000).collect::<String>()
             );
             let (tin, tout) = (out.tokens_in, out.tokens_out);
-            out = self.one_shot(t, choice, retry, cwd.clone(), None, prep).await;
+            out = self.one_shot(t, choice, retry, cwd.clone(), None, prep, log.clone()).await;
             out.tokens_in += tin;
             out.tokens_out += tout;
         }
