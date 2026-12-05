@@ -55,6 +55,11 @@ def summary(decision: dict) -> str:
     text = f"{shown} (confidence {confidence:.2f})" if isinstance(confidence, (int, float)) else str(shown)
     if decision.get("abstained"):
         text += " [abstained: low confidence]"
+    # Every option's probability on a second line, so callers can show the whole ranking, not just the pick.
+    scores = decision.get("probabilities")
+    if isinstance(scores, dict) and scores:
+        ranked = dict(sorted(((str(k), round(float(v), 4)) for k, v in scores.items()), key=lambda kv: -kv[1]))
+        text += "\nscores: " + json.dumps(ranked, ensure_ascii=False)
     return text
 
 
