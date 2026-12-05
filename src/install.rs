@@ -15,7 +15,11 @@ pub const STARTERS: &[(&str, &str)] = &[
     ("codex.toml", include_str!("../starters/codex.toml")),
     ("gemini.toml", include_str!("../starters/gemini.toml")),
     ("qwen.toml", include_str!("../starters/qwen.toml")),
+    ("jeff.toml", include_str!("../starters/jeff.toml")),
 ];
+/// Helper scripts starters run, written to `<data>\scripts` (refreshed on every
+/// install, like the templates). A starter names that folder as `@SCRIPTS@`.
+pub const SCRIPTS: &[(&str, &str)] = &[("jeff_bridge.py", include_str!("../starters/jeff_bridge.py"))];
 pub const TEMPLATES: &[(&str, &str)] = &[
     ("ollama.toml", include_str!("../starters/templates/ollama.toml")),
     ("claude-ollama.toml", include_str!("../starters/templates/claude-ollama.toml")),
@@ -97,6 +101,7 @@ pub const CLI_INSTALL: &[(&str, &str)] = &[
     ("codex", "npm install -g @openai/codex, then `codex login`"),
     ("gemini", "npm install -g @google/gemini-cli, then run `gemini` once to sign in"),
     ("qwen", "npm install -g @qwen-code/qwen-code, then run `qwen` and `/auth` to sign in"),
+    ("uv", "winget install astral-sh.uv; jeff also needs a jeffhub.ai key in the JEFF_API_KEY environment variable"),
 ];
 
 pub fn install_hint(cli: &str) -> String {
@@ -129,9 +134,17 @@ pub fn init_data_with(paths: &Paths, home: &Path, cli_found: &dyn Fn(&str) -> bo
         std::fs::write(paths.templates().join(name), text)?;
     }
     report.push(format!("wrote  {} (templates)", paths.templates().display()));
+    std::fs::create_dir_all(paths.scripts())?;
+    for (name, text) in SCRIPTS {
+        std::fs::write(paths.scripts().join(name), text)?;
+    }
+    report.push(format!("wrote  {} (scripts)", paths.scripts().display()));
+    // Forward slashes: the path goes into TOML strings, where `\` escapes.
+    let scripts = paths.scripts().to_string_lossy().replace('\\', "/");
     let mut claude_live = false;
     for (name, text) in STARTERS {
-        let live = place_provider(paths, name, text, cli_found, &mut report)?;
+        let text = text.replace("@SCRIPTS@", &scripts);
+        let live = place_provider(paths, name, &text, cli_found, &mut report)?;
         claude_live |= live && *name == "claude.toml";
     }
     for profile in claude_profiles(home) {
@@ -343,6 +356,29 @@ mod tests {
         assert!(!paths.templates().join("opencode.toml").exists(), "no copy left waiting");
         assert_eq!(std::fs::read_to_string(paths.providers().join("claude.toml")).unwrap(), edited, "kept, not demoted");
         assert!(paths.providers().join("claude-work.toml").is_file());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn jeff_runs_its_bridge_script_through_uv() {
+        let (home, data) = (fake_home(), tmp("data"));
+        let paths = Paths::at(&data);
+        init_data_with(&paths, &home, &|_| false).unwrap();
+        let bridge = paths.scripts().join("jeff_bridge.py");
+        assert!(std::fs::read_to_string(&bridge).unwrap().contains("jeff-sdk"), "bridge written");
+        let waiting = std::fs::read_to_string(paths.templates().join("jeff.toml")).unwrap();
+        assert!(waiting.starts_with("# Not active: `uv` was not found on PATH."), "{waiting}");
+        assert!(waiting.contains("JEFF_API_KEY"));
+
+        init_data_with(&paths, &home, &|c| c == "uv").unwrap();
+        let (live, errors) = crate::provider::load_dir(&paths.providers(), &[&paths.templates()]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let jeff = live.iter().find(|l| l.provider.name == "jeff").unwrap();
+        let script = bridge.to_string_lossy().replace('\\', "/");
+        assert_eq!(jeff.provider.run.first().map(String::as_str), Some("uv"));
+        assert!(jeff.provider.run.contains(&script), "{:?}", jeff.provider.run);
+        assert!(!std::fs::read_to_string(paths.providers().join("jeff.toml")).unwrap().contains("@SCRIPTS@"));
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&data);
     }

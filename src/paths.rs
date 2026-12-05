@@ -33,6 +33,10 @@ impl Paths {
     pub fn templates(&self) -> PathBuf {
         self.root.join("providers").join("templates")
     }
+    /// Helper scripts some starters run (written by `relay install`).
+    pub fn scripts(&self) -> PathBuf {
+        self.root.join("scripts")
+    }
     pub fn db(&self) -> PathBuf {
         self.root.join("relay.db")
     }

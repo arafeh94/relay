@@ -1,0 +1,38 @@
+# Jeff: decision functions (classify / route / detect, each with a calibrated
+# confidence) served by api.jeffhub.ai. Not an agent: one decision per call.
+#   model  = the Jeff function id (`models` lists them)
+#   prompt = the function's input as plain text, or JSON
+#            {"input": ..., "context": {...}, "labels": ...}
+#            for functions that need context (most do; the error names the missing fields).
+# The default, jeff.safety.guard.attempt, takes plain text: is it a prompt-injection attempt?
+# `relay install` writes the bridge script to @SCRIPTS@; uv fetches jeff-sdk for it.
+name        = "jeff"
+description = "Jeff decision functions (classify/route/detect with confidence) via api.jeffhub.ai"
+run         = ["uv", "run", "--quiet", "--script", "@SCRIPTS@/jeff_bridge.py", "{args}"]
+prompt      = "stdin"
+timeout_s   = 120
+concurrency = 4
+version     = ["uv", "run", "--quiet", "--script", "@SCRIPTS@/jeff_bridge.py", "--version"]
+
+[model]
+args    = ["--function", "{model}"]
+default = "jeff.safety.guard.attempt"
+
+[models]
+run   = ["uv", "run", "--quiet", "--script", "@SCRIPTS@/jeff_bridge.py", "--list"]
+parse = "lines"
+
+[output]
+format     = "jsonl"
+done       = "type=result"
+text       = "type=result:result"
+error      = "is_error"
+error_text = "type=result:result"
+
+[auth]
+run        = ["uv", "run", "--quiet", "--script", "@SCRIPTS@/jeff_bridge.py", "--auth"]
+ok         = "exit0"
+login_hint = "get an API key at jeffhub.ai and set it as the JEFF_API_KEY user environment variable"
+
+[limits]
+patterns = ["RateLimited", "UsageLimitReached", "\\b429\\b"]
