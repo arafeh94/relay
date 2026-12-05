@@ -65,6 +65,8 @@ pub struct ModelsArgs {
     pub provider: Option<String>,
     /// Re-discover now instead of using the cached list.
     pub refresh: Option<bool>,
+    /// Without `provider`: list this kind of provider, generative (default) or decision.
+    pub kind: Option<crate::provider::ProviderKind>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -261,7 +263,7 @@ impl RelayServer {
         to_json(json!({"providers": list, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))
     }
 
-    #[tool(description = "Discovered models per provider, with a `free` flag and where each came from (static, command, url). Cached; refresh=true re-discovers.")]
+    #[tool(description = "Discovered models per provider, with the provider's kind (generative, or decision: each model is a decision function), a `free` flag and where each came from (static, command, url). Cached; refresh=true re-discovers. Without `provider`, lists one kind: generative unless `kind` says decision.")]
     async fn models(&self, Parameters(a): Parameters<ModelsArgs>) -> Result<String, String> {
         let cfg = self.app.config();
         let list: Vec<_> = match &a.provider {
@@ -269,9 +271,12 @@ impl RelayServer {
             None => cfg.providers.values().cloned().collect(),
         };
         let mut out = Vec::new();
-        for p in list {
+        // A named provider is listed whatever its kind; otherwise `kind` picks, generative by default,
+        // so model pickers don't offer decision functions as chat models.
+        let kind = a.kind.unwrap_or_default();
+        for p in list.into_iter().filter(|p| a.provider.is_some() || p.kind == kind) {
             let l = crate::models::list(&self.app.db, &p, a.refresh.unwrap_or(false)).await;
-            out.push(json!({"provider": p.name, "default": p.default_model(), "models": l.models, "fetched": l.fetched, "error": l.error}));
+            out.push(json!({"provider": p.name, "kind": p.kind, "default": p.default_model(), "models": l.models, "fetched": l.fetched, "error": l.error}));
         }
         to_json(out)
     }

@@ -293,6 +293,16 @@ async fn decision_providers_answer_ask_only() {
     let (_, v) = h.call("providers", json!({"kind": "decision"})).await;
     let names: Vec<_> = v["providers"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
     assert_eq!(names, vec![json!("fd")], "{v}");
+    // `models` lists generative providers unless asked for decision ones (or one by name).
+    let names = |v: &serde_json::Value| v.as_array().unwrap().iter().map(|p| p["provider"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (_, v) = h.call("models", json!({})).await;
+    assert_eq!(names(&v), vec!["ft"], "{v}");
+    assert_eq!(v[0]["kind"], "generative");
+    let (_, v) = h.call("models", json!({"kind": "decision"})).await;
+    assert_eq!(names(&v), vec!["fd"], "{v}");
+    assert_eq!(v[0]["kind"], "decision");
+    let (_, v) = h.call("models", json!({"provider": "fd"})).await;
+    assert_eq!(names(&v), vec!["fd"], "{v}");
 
     // `ask` works; tasks and schedules refuse it; a route skips it and falls through.
     let (ok, v) = h.call("ask", json!({"prompt": "is this spam", "provider": "fd"})).await;
