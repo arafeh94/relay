@@ -22,7 +22,7 @@ Relay never calls a model to write a provider. Finish only when
 3. **Draft the TOML** (reference below). Start from a shipped one when it fits:
    - Claude-Code-like stream-json CLIs → copy `claude.toml` (or `qwen.toml` when the prompt goes in as an argument)
    - Codex-like JSONL events (`codex exec --json`) → copy `codex.toml`
-   - Gemini-CLI-like stream-json with text deltas → copy `gemini.toml`
+   - Antigravity-like NDJSON with an answer event plus text deltas → copy `antigravity.toml`
    - OpenCode-like JSON events → copy `opencode.toml`
    - plain text output → copy `deepcode.toml`
    - Ollama server → copy `providers\templates\ollama.toml` (chat only),

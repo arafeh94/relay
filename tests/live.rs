@@ -38,7 +38,7 @@ fn ollama(template: &str, name: &str, model: &str) -> Option<(String, String)> {
 #[tokio::test] #[ignore] async fn live_ori() { live("ori", None).await }
 #[tokio::test] #[ignore] async fn live_deepcode() { live("deepcode", None).await }
 #[tokio::test] #[ignore] async fn live_codex() { live("codex", None).await }
-#[tokio::test] #[ignore] async fn live_gemini() { live("gemini", None).await }
+#[tokio::test] #[ignore] async fn live_antigravity() { live("antigravity", None).await }
 #[tokio::test] #[ignore] async fn live_qwen() { live("qwen", None).await }
 
 #[tokio::test] #[ignore] async fn live_ollama() {

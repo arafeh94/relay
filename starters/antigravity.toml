@@ -1,0 +1,62 @@
+# Google Antigravity CLI (headless `agy -p`). NDJSON events out: init, step_update, result.
+# Written from the Antigravity CLI docs (antigravity.google/docs/cli/headless); not yet run against the real CLI.
+# Sign-in lives in the OS keyring and settings in ~/.gemini/antigravity-cli, with no env var
+# to move them, so a second account can't be a profile (extends) the way Claude's can.
+name    = "antigravity"
+description = "Google Antigravity CLI (agy) with your Google sign-in"
+run     = ["agy", "--output-format", "stream-json", "{args}", "--prompt", "{prompt}"]
+prompt  = "arg"
+timeout_s   = 1800
+concurrency = 4
+version = ["agy", "--version"]
+
+# No default here: agy uses the model saved in its settings.
+[model]
+args = ["--model", "{model}"]
+
+# `agy models` prints one model per line: the slug, then its display name.
+[models]
+run    = ["agy", "models"]
+parse  = 'regex:^\s*([a-z0-9][a-z0-9._-]*)\s{2,}\S'
+refresh_h = 6
+
+# The final answer is result.response; agent_response steps stream it as deltas.
+[output]
+format     = "jsonl"
+text       = "event=result:result.response"
+stream     = "step_update.step_type=agent_response:step_update.text_delta"
+session    = "event=init:conversation_id"
+model      = "event=init:init.model"
+tokens_in  = "event=result:result.usage.input_tokens"
+tokens_out = "event=result:result.usage.output_tokens"
+context    = "event=result:result.usage.input_tokens"
+error      = ["event=result:result.error", "result.status=ERROR"]
+error_text = "event=result:result.error"
+tool       = "step_update.step_type=tool"
+done       = "event=result"
+
+# Headless agy soft-denies anything that would need approval, so there is no `ask`.
+# `auto` needs agy's terminal sandbox (Windows 11 24H2+); without it agy warns and
+# runs in its default mode, where headless edits are denied too.
+[permissions]
+max      = "auto"
+readonly = ["--mode=plan"]
+auto     = ["--mode=auto"]
+allow    = ["--dangerously-skip-permissions"]
+
+[resume]
+args = ["--conversation", "{session}"]
+
+[continue]
+args = ["--continue"]
+
+[attach]
+files = "inline"
+
+# The docs give no quota error text; these are the Google API's own words.
+[limits]
+patterns = ["RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED", "exhausted your", "quota (?:exceeded|exhausted|reached)","\\b429\\b", "rate.?limit"]
+reset    = "retry (?:after|in) ([^.\\n\"]+)"
+
+[extras]
+run = ["agy", "mcp", "list"]

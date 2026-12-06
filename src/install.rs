@@ -13,7 +13,7 @@ pub const STARTERS: &[(&str, &str)] = &[
     ("ori.toml", include_str!("../starters/ori.toml")),
     ("deepcode.toml", include_str!("../starters/deepcode.toml")),
     ("codex.toml", include_str!("../starters/codex.toml")),
-    ("gemini.toml", include_str!("../starters/gemini.toml")),
+    ("antigravity.toml", include_str!("../starters/antigravity.toml")),
     ("qwen.toml", include_str!("../starters/qwen.toml")),
 ];
 pub const TEMPLATES: &[(&str, &str)] = &[
@@ -95,7 +95,7 @@ pub const CLI_INSTALL: &[(&str, &str)] = &[
     ("ori", "see Ori's documentation"),
     ("deepcode", "see DeepCode's documentation"),
     ("codex", "npm install -g @openai/codex, then `codex login`"),
-    ("gemini", "npm install -g @google/gemini-cli, then run `gemini` once to sign in"),
+    ("agy", "PowerShell: irm https://antigravity.google/cli/install.ps1 | iex; macOS/Linux: curl -fsSL https://antigravity.google/cli/install.sh | bash; then run `agy` once to sign in"),
     ("qwen", "npm install -g @qwen-code/qwen-code, then run `qwen` and `/auth` to sign in"),
 ];
 

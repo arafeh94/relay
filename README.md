@@ -25,7 +25,7 @@ not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/sup
 | `ori` | Ori (`ori`): Claude Code on OpenRouter | see Ori's own documentation; needs an OpenRouter key |
 | `deepcode` | DeepCode CLI (`deepcode`) | see DeepCode's own documentation; model and key in `~/.deepcode/settings.json` |
 | `codex` | OpenAI Codex CLI (`codex`) | `npm install -g @openai/codex`, then `codex login` (ChatGPT sign-in or API key) |
-| `gemini` | Google Gemini CLI (`gemini`) | `npm install -g @google/gemini-cli`, then run `gemini` once to sign in (or set `GEMINI_API_KEY`). Written from its docs, not yet tested against the real CLI |
+| `antigravity` | Google Antigravity CLI (`agy`) | PowerShell: `irm https://antigravity.google/cli/install.ps1 \| iex`; macOS/Linux: `curl -fsSL https://antigravity.google/cli/install.sh \| bash`. Then run `agy` once to sign in with Google. Written from its docs, not yet tested against the real CLI |
 | `qwen` | Qwen Code (`qwen`) | `npm install -g @qwen-code/qwen-code` (Node 22+), then run `qwen` and `/auth` to sign in (subscription, ModelStudio plan or API key; the free tier has ended). Written from its docs, not yet tested against the real CLI |
 | `ollama`, `claude-ollama`, `opencode-ollama` | an Ollama server (local or tunnelled) | templates in `providers\templates\`: copy one and set its `endpoint` |
 
@@ -203,7 +203,7 @@ only, as before.
 ## Providers
 
 `%LOCALAPPDATA%\Relay\providers\*.toml`. Shipped: `claude`, `opencode`, `ori`,
-`deepcode`, `codex`, `gemini`, `qwen`, and templates (`providers\templates\`) for `ollama`,
+`deepcode`, `codex`, `antigravity`, `qwen`, and templates (`providers\templates\`) for `ollama`,
 `claude-ollama`, `opencode-ollama` that load once you copy them with an
 `endpoint`. Ask your agent to "add a Relay provider" (the `relay-provider`
 skill), or write the file by hand and run `relay test <name>`.

@@ -759,29 +759,35 @@ mod tests {
     }
 
     #[test]
-    fn gemini_events_parse() {
-        // Shapes from Gemini CLI 0.72.0 (packages/core/src/output/types.ts).
-        let o = parse_with("gemini", &[
-            r#"{"type":"init","timestamp":"t","session_id":"5f2c-uuid","model":"gemini-3.5-flash"}"#,
-            r#"{"type":"message","timestamp":"t","role":"user","content":"say hello"}"#,
-            r#"{"type":"tool_use","timestamp":"t","tool_name":"read_file","tool_id":"1","parameters":{}}"#,
-            r#"{"type":"tool_result","timestamp":"t","tool_id":"1","status":"error","error":{"type":"x","message":"nope"}}"#,
-            r#"{"type":"message","timestamp":"t","role":"assistant","content":"Hel","delta":true}"#,
-            r#"{"type":"message","timestamp":"t","role":"assistant","content":"lo there","delta":true}"#,
-            r#"{"type":"result","timestamp":"t","status":"success","stats":{"total_tokens":120,"input_tokens":100,"output_tokens":20,"cached":40,"input":60,"duration_ms":900,"tool_calls":1}}"#,
+    fn antigravity_events_parse() {
+        // Shapes from the Antigravity CLI headless docs (antigravity.google/docs/cli/headless).
+        let o = parse_with("antigravity", &[
+            r#"{"event":"init","conversation_id":"c3b66b04-uuid","init":{"cwd":"/p","tools":["run_command"],"permission_mode":"request-review","model":"gemini-4-neon-high"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c3b66b04-uuid","step_index":0,"state":"DONE","step_type":"user_input","text_delta":"say hello"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c3b66b04-uuid","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.07,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"},"output":"hi\r\n"}}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c3b66b04-uuid","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hel"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"c3b66b04-uuid","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"lo there","usage":{"input_tokens":5,"output_tokens":5}}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c3b66b04-uuid","status":"SUCCESS","response":"Hello there\n","duration_seconds":6.88,"num_turns":1,"usage":{"input_tokens":10418,"output_tokens":589,"thinking_tokens":551,"cache_read_tokens":8113,"total_tokens":11007}}}"#,
         ], true);
         assert!(o.ok(), "{:?}", o.failure);
-        assert_eq!(o.answer, "Hello there", "deltas joined, user echo left out");
-        assert_eq!((o.session.as_deref(), o.model.as_deref()), (Some("5f2c-uuid"), Some("gemini-3.5-flash")));
-        assert_eq!((o.tokens_in, o.tokens_out, o.tool_seen), (100, 20, true));
+        assert_eq!(o.answer, "Hello there");
+        assert_eq!((o.session.as_deref(), o.model.as_deref()), (Some("c3b66b04-uuid"), Some("gemini-4-neon-high")));
+        assert_eq!((o.tokens_in, o.tokens_out, o.tool_seen), (10418, 589, true), "per-step usage not counted twice");
 
-        let o = parse_with("gemini", &[
-            r#"{"type":"init","timestamp":"t","session_id":"s","model":"m"}"#,
-            r#"{"type":"result","timestamp":"t","status":"error","error":{"type":"QUOTA_EXCEEDED","message":"You have exhausted your daily quota on this model."},"stats":{}}"#,
+        let o = parse_with("antigravity", &[
+            r#"{"event":"init","conversation_id":"c2","init":{"cwd":"/p","tools":[],"permission_mode":"request-review"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"c2","status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED: You have exhausted your quota for this model.","duration_seconds":0,"num_turns":0,"usage":{}}}"#,
         ], false);
         let f = o.failure.unwrap();
         assert!(matches!(f.kind, FailKind::Limit { .. }), "{:?}", f.kind);
-        assert!(f.message.contains("exhausted your daily quota"), "{}", f.message);
+        assert!(f.message.contains("exhausted your quota"), "{}", f.message);
+
+        let o = parse_with("antigravity", &[
+            r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection \"x\"","duration_seconds":0,"num_turns":0,"usage":{}}}"#,
+        ], false);
+        let f = o.failure.unwrap();
+        assert!(matches!(f.kind, FailKind::Error), "{:?}", f.kind);
+        assert!(f.message.contains("invalid model selection"), "{}", f.message);
     }
 
     #[test]

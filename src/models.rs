@@ -167,4 +167,13 @@ mod tests {
         assert_eq!(parse_output(doc, "json:data[].id", None).unwrap(), vec!["x:free", "y"]);
         assert_eq!(parse_output("model: a\nmodel: b", "regex:^model: (\\S+)", None).unwrap(), vec!["a", "b"]);
     }
+
+    #[test]
+    fn parses_antigravity_models() {
+        let text = crate::install::STARTERS.iter().find(|(n, _)| *n == "antigravity.toml").unwrap().1;
+        let (p, _) = crate::provider::parse_provider(text, Some("antigravity")).unwrap();
+        let parse = p.models.unwrap().parse;
+        let out = "gemini-4-neon-xhigh   Gemini 4 Neon (XHigh)\r\ngemini-4-neon-high    Gemini 4 Neon (High)\r\ngemini-3.1-pro-high   Gemini 3.1 Pro (High)\r\n";
+        assert_eq!(parse_output(out, &parse, None).unwrap(), vec!["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-3.1-pro-high"]);
+    }
 }
