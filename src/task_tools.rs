@@ -386,7 +386,7 @@ impl RelayServer {
                 l.cancel.cancel();
             }
             if let Some(p) = self.app.ext.pending.lock().unwrap().remove(&id) {
-                let _ = p.tx.send(("deny".into(), "cancel".into()));
+                let _ = p.tx.send(("deny".into(), "cancel".into(), None));
             }
             done.push(id);
         }
@@ -427,7 +427,12 @@ impl RelayServer {
         let Some(p) = p else {
             return Err(format!("task {} has no pending question", a.task_id));
         };
-        let _ = p.tx.send((a.answer.trim().to_string(), by));
+        // Return only once the task has left needs_input (state back to running,
+        // decision logged), so a task_result/task_status right after sees it.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if p.tx.send((a.answer.trim().to_string(), by, Some(done_tx))).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
+        }
         to_json(json!({"task_id": a.task_id, "answered": a.answer}))
     }
 

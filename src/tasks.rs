@@ -275,9 +275,14 @@ impl Live {
     }
 }
 
+/// An answer to a pending question: (answer, answered_by, done). `done`, when
+/// given, is signalled once the task has left needs_input and the decision is
+/// logged, so `respond` can return only after that.
+pub type Answer = (String, String, Option<oneshot::Sender<()>>);
+
 pub struct Pending {
     pub question: Value,
-    pub tx: oneshot::Sender<(String, String)>, // (answer, answered_by)
+    pub tx: oneshot::Sender<Answer>,
 }
 
 #[derive(Default)]
@@ -971,14 +976,17 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
     let answer = tokio::select! {
         r = rx => r.ok(),
         _ = tokio::time::sleep(Duration::from_secs(timeout)) => None,
-        _ = cancel.cancelled() => Some(("deny".to_string(), "cancel".to_string())),
+        _ = cancel.cancelled() => Some(("deny".to_string(), "cancel".to_string(), None)),
     };
     app.ext.pending.lock().unwrap().remove(task);
     live.extend.send_modify(|d| *d += started.elapsed());
-    let (ans, by) = answer.unwrap_or_else(|| ("deny".into(), format!("timeout after {timeout}s")));
+    let (ans, by, done) = answer.unwrap_or_else(|| ("deny".into(), format!("timeout after {timeout}s"), None));
     let _ = app.db.decision_log(task, Some(tool), Some(&input_s), &ans, &by);
     if !live.cancel.is_cancelled() {
         app.set_state(task, "running");
+    }
+    if let Some(done) = done {
+        let _ = done.send(());
     }
     match ans.as_str() {
         "allow" => json!({"behavior": "allow", "updatedInput": input}),

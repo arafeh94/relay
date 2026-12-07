@@ -331,7 +331,7 @@ export function register(t: Tools, app: App): void {
       const p = app.ext.pending.get(id);
       if (p) {
         app.ext.pending.delete(id);
-        p.answer('deny', 'cancel');
+        void p.answer('deny', 'cancel');
       }
       done.push(id);
     }
@@ -361,7 +361,11 @@ export function register(t: Tools, app: App): void {
     const p = app.ext.pending.get(a.task_id);
     if (!p) throw new Error(`task ${a.task_id} has no pending question`);
     app.ext.pending.delete(a.task_id);
-    p.answer(a.answer.trim(), by);
+    // Return only once the task has left needs_input (state back to running,
+    // decision logged), so a task_result/task_status right after sees it.
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([p.answer(a.answer.trim(), by), new Promise<void>((r) => (timer = setTimeout(r, 10_000)))]);
+    clearTimeout(timer);
     return toJson({ task_id: a.task_id, answered: a.answer });
   });
 

@@ -155,6 +155,9 @@ async fn needs_input_allow_deny_timeout() {
     assert_eq!(st["pending_question"]["tool"], "Bash", "{st}");
     let (ok, v) = h.call("respond", json!({"task_id": id, "answer": "allow"})).await;
     assert!(ok, "{v}");
+    // respond returns only once the task has left needs_input
+    let (_, st) = h.call("task_status", json!({"task_id": id})).await;
+    assert_ne!(st["state"], "needs_input", "{st}");
     let (_, v) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
     assert!(v["answer"].as_str().unwrap().contains("permission: allow"), "{v}");
 

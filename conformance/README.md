@@ -83,3 +83,10 @@ Providers run `fake-cli.js` (a port of `src/bin/fake-cli.rs`) as
 
 - `skill_ships_and_documents_the_flow`: the skill text is only reachable through
   `relay install`, which this suite must never run.
+
+## Not in the Rust suite
+
+- `respond_returns_after_the_task_left_needs_input`: `respond` returns only once
+  the task has left needs_input (Relay 0.1.0 returned before, a race).
+- `version_names_the_runtime`: `relay --version` prints `relay X.Y.Z (rust)` or
+  `relay X.Y.Z (node)`.

@@ -197,7 +197,8 @@ export class Live {
 
 export interface Pending {
   question: any;
-  answer: (a: string, by: string) => void;
+  /** Hands the answer to the waiting hook; resolves once the task has left needs_input and the decision is logged. */
+  answer: (a: string, by: string) => Promise<void>;
 }
 
 interface Waiter {
@@ -912,8 +913,16 @@ export async function approve(app: App, task: string, tool: string, input: any):
   }
   let answerFn!: (a: [string, string] | null) => void;
   const answered = new Promise<[string, string] | null>((r) => (answerFn = r));
+  let handledFn!: () => void;
+  const handled = new Promise<void>((r) => (handledFn = r));
   const question = { tool, input, asked_at: now() };
-  ext(app).pending.set(task, { question, answer: (a, by) => answerFn([a, by]) });
+  ext(app).pending.set(task, {
+    question,
+    answer: (a, by) => {
+      answerFn([a, by]);
+      return handled;
+    },
+  });
   setState(app, task, 'needs_input');
   const preview = takeChars(`${tool}: ${inputS}`, 160);
   notice(app, task, 'needs_input', `wants to use ${preview}`, null);
@@ -932,6 +941,7 @@ export async function approve(app: App, task: string, tool: string, input: any):
   const [ans, by] = answer ?? ['deny', `timeout after ${timeout}s`];
   safe(() => decisionLog(app.db, task, tool, inputS, ans, by), undefined);
   if (!live.cancel.isCancelled) setState(app, task, 'running');
+  handledFn();
   switch (ans) {
     case 'allow':
       return { behavior: 'allow', updatedInput: input };

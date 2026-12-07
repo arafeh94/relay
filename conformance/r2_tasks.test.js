@@ -139,14 +139,12 @@ test('needs_input_allow_deny_timeout', async (t) => {
   assert.equal(st.pending_question.tool, 'Bash', j(st));
   let { ok, value: v } = await h.call('respond', { task_id: id, answer: 'allow' });
   assert.ok(ok, j(v));
-  await leftNeedsInput(h, id);
   ({ value: v } = await h.call('task_result', { task_id: id, wait_s: 30 }));
   assert.ok(String(v.answer).includes('permission: allow'), j(v));
 
   id = await start(h, { prompt: 'ASK_PERMISSION', cwd: cwd(), provider: 'fj' });
   await waitState(h, id, ['needs_input'], 20);
   await h.call('respond', { task_id: id, answer: 'use git status instead' });
-  await leftNeedsInput(h, id);
   ({ value: v } = await h.call('task_result', { task_id: id, wait_s: 30 }));
   assert.ok(String(v.answer).includes('permission: deny'), j(v));
 
@@ -164,31 +162,18 @@ test('needs_input_allow_deny_timeout', async (t) => {
   assert.ok(!ok);
 });
 
-/**
- * After `respond`, wait until the task is out of needs_input. Rust's `respond`
- * returns before the task is set back to running, and `task_result` returns at
- * once for a needs_input task, so an immediate task_result can see the old state
- * (see respond_returns_after_the_task_left_needs_input below).
- */
-async function leftNeedsInput(h, id) {
-  for (let i = 0; i < 50; i++) {
-    const { value: st } = await h.call('task_status', { task_id: id });
-    if (st.state !== 'needs_input') return;
-    await sleep(100);
-  }
-}
-
-// Not in the Rust suite: the race behind leftNeedsInput. Skipped while the Rust
-// build fails it intermittently (about 1 run in 8): `respond` hands the answer to
-// the waiting permission hook and returns; the hook sets the state back to
-// "running" a moment later, so task_result/task_status called right after
-// respond still see needs_input (with pending_question null).
-test.skip('respond_returns_after_the_task_left_needs_input', async (t) => {
+// Not in the Rust suite: `respond` returns only once the task has left
+// needs_input (state back to running, decision logged). Rust 0.1.0 handed the
+// answer to the waiting permission hook and returned at once, so a task_result
+// right after could still see needs_input with pending_question null.
+test('respond_returns_after_the_task_left_needs_input', async (t) => {
   const h = await harness(t);
   for (let i = 0; i < 5; i++) {
     const id = await start(h, { prompt: 'ASK_PERMISSION', cwd: cwd(), provider: 'fj' });
     await waitState(h, id, ['needs_input'], 20);
     await h.call('respond', { task_id: id, answer: 'allow' });
+    const { value: st } = await h.call('task_status', { task_id: id });
+    assert.notEqual(st.state, 'needs_input', j(st));
     const { value: v } = await h.call('task_result', { task_id: id, wait_s: 30 });
     assert.equal(v.state, 'done', j(v));
   }
