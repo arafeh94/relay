@@ -11,6 +11,7 @@ import { Paths } from './paths.js';
 import * as secrets from './secrets.js';
 import { register as registerSessions } from './sessions.js';
 import * as server from './server.js';
+import { VERSION } from './server.js';
 import { ensureServiceWith, healthy, port as portOf, runShim } from './shim.js';
 import { register as registerTasks } from './taskTools.js';
 import { onStart } from './tasks.js';
@@ -21,7 +22,7 @@ import { register as registerExtras } from './extras.js';
 import { newKey, sleep, toJson } from './util.js';
 import type { App } from './app.js';
 
-export const VERSION = '0.1.0';
+export { VERSION };
 
 const HELP = `Relay: any LLM agent CLI on this PC through one MCP server
 

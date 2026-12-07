@@ -1,6 +1,6 @@
 {
   "name": "@arafeh94/relay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Relay: one local MCP server for every LLM agent CLI on this PC (Node.js runtime)",
   "license": "MIT",
   "repository": {

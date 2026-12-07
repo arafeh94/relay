@@ -5,6 +5,7 @@
 // (SSE framing with `id: <n>/<request>` event ids and a priming event, the
 // same status codes and error texts), so clients see no difference.
 
+import fs from 'node:fs';
 import http, { IncomingMessage, ServerResponse } from 'node:http';
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
@@ -14,7 +15,8 @@ import { Caller, Tools } from './toolkit.js';
 import { F64, serialize } from './util.js';
 
 export const NAME = 'relay';
-export const VERSION = '0.1.0';
+/** This package's version: package.json sits next to dist in every layout (repo, release zip, installed copy). */
+export const VERSION: string = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const INSTRUCTIONS =
   "Relay runs LLM agent CLIs on this PC (Claude Code, OpenCode, Ollama models ...) through one interface. Use `providers`/`models` to see what's available, `ask` for one-shot questions, `run_task` for agent work (then task_status / task_result / task_log), and routes for fallback chains.";
 const PROTOCOLS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];

@@ -45,7 +45,7 @@ async function session(): Promise<string> {
 test('health, auth and unknown routes', async () => {
   let r = await fetch(`${h.base}/health`);
   assert.equal(r.status, 200);
-  assert.equal(await r.text(), '{"name":"relay","version":"0.1.0"}');
+  assert.equal(await r.text(), '{"name":"relay","version":"0.2.0"}');
   r = await fetch(`${h.base}/health`, { method: 'POST' });
   assert.equal(r.status, 405);
   assert.equal(await r.text(), '');
@@ -66,7 +66,7 @@ test('initialize, versions and sessions', async () => {
   assert.equal(r.ctype, 'text/event-stream');
   assert.match(r.text, /^data: \nid: 0\nretry: 3000\n\n/);
   const res = msg(r.text).result;
-  assert.deepEqual(res.serverInfo, { name: 'relay', version: '0.1.0' });
+  assert.deepEqual(res.serverInfo, { name: 'relay', version: '0.2.0' });
   assert.deepEqual(res.capabilities, { tools: {} });
   assert.equal(res.protocolVersion, '2025-06-18');
   assert.ok(res.instructions.startsWith('Relay runs LLM agent CLIs on this PC'));
