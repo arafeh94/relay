@@ -11,10 +11,12 @@ not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/sup
 | What | Why | Install |
 |---|---|---|
 | Windows 10/11 x64 | Relay runs as a per-user Windows service-like process | — |
-| Git | Clone this repository (private: needs GitHub read access, e.g. `gh auth login`) | `winget install Git.Git` |
-| Rust 1.85 or newer (edition 2024) | Build Relay | `winget install Rustlang.Rustup`, then `rustup default stable` |
-| MSVC C++ build tools | The Rust MSVC toolchain links with them | `winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` (skip if Visual Studio with C++ is installed) |
-| Node.js LTS | Most provider CLIs are npm packages | `winget install OpenJS.NodeJS.LTS` |
+| Node.js 22.5 or newer | The `node` runtime runs on it; most provider CLIs are npm packages | `winget install OpenJS.NodeJS.LTS` (`install.ps1` does it when the `node` runtime needs it) |
+
+Only to build from source: Git (`winget install Git.Git`), Rust 1.85 or newer (`winget install Rustlang.Rustup`, then
+`rustup default stable`) and the MSVC C++ build tools, which the Rust MSVC toolchain links with
+(`winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"`;
+skip if Visual Studio with C++ is installed).
 
 **Provider CLIs** (install only the ones you want; `relay install` turns on a provider only when its CLI is on PATH, and keeps the others in `providers\templates\` with the command to install them. Install a CLI later and run `relay install` again, or restart Relay, to turn it on):
 
@@ -31,77 +33,114 @@ not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/sup
 
 ## Install
 
-**Download:** take `relay-<version>-windows-x64.zip` from
-[Releases](https://github.com/arafeh94/relay/releases), unzip it anywhere and run `.\relay.exe install`. Nothing
-to build. Releases will be signed (see [Code signing policy](#code-signing-policy)); until they are, Windows Smart
-App Control blocks them just like a build, see below.
-
-**From source:**
+In PowerShell (no admin rights, nothing to build):
 
 ```powershell
-git clone https://github.com/arafeh94/relay.git
-cd relay
-cargo build --release
-.\target\release\relay.exe install        # --no-autostart, --no-claude to skip parts
+irm https://raw.githubusercontent.com/arafeh94/relay/main/install.ps1 | iex
 ```
 
-`install` creates `%LOCALAPPDATA%\Relay\` (config, starter providers,
-`relay.db`), copies `relay.exe`/`relayw.exe` to `%LOCALAPPDATA%\Relay\bin`,
-starts Relay at login (no window, restarted if it crashes), adds `relay` to
-Claude Code (user scope) with its own key, installs the `relay-provider`
-skill, and starts the service on `http://127.0.0.1:4791/mcp`. No admin rights needed.
+[`install.ps1`](install.ps1) picks a runtime (below), downloads it from the latest
+[release](https://github.com/arafeh94/relay/releases), checks its SHA-256 and runs its `relay install`. It prints
+which runtime it chose and why.
+
+**Two runtimes, one Relay.** Same tools, CLI, config, providers and data; the [conformance suite](conformance/)
+checks that they behave the same.
+
+| Runtime | What runs | Choose it when |
+|---|---|---|
+| `rust` | `relay.exe`, a native program | the default: the lightest |
+| `node` | Relay's JavaScript on Node.js 22.5+ (installed with winget if missing) | Windows Smart App Control is on: it blocks `relay.exe` until releases are signed, while Node.js is signed. About 50 MB of RAM |
+
+**Choosing.** By default (`auto`) it takes `node` when Smart App Control is on, else `rust`; asking for `rust` while
+Smart App Control is on stops with an explanation. To choose yourself:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/arafeh94/relay/main/install.ps1))) -Runtime node
+$env:RELAY_RUNTIME = 'node'; irm https://raw.githubusercontent.com/arafeh94/relay/main/install.ps1 | iex   # the same
+```
+
+Other options: `-Version v0.2.0` (a given release), `-NoAutostart`, `-NoClaude` (skip those parts of the install),
+`-From <folder>` (install an unpacked build instead of downloading).
+
+**Switching.** Run `install.ps1` again with the other runtime. It stops Relay, removes the other runtime's program
+files and login entry, and installs the new one; config, keys, providers and the database are kept. Secrets set with
+`relay secret set` are kept per runtime (`rust`: Windows Credential Manager; `node`: `%LOCALAPPDATA%\Relay\secrets.json`,
+readable only by you): store them again after switching (the installer lists the ones your providers use).
+
+**What `install` does:** creates `%LOCALAPPDATA%\Relay\` (config, starter providers, `relay.db`), copies the runtime
+into it (`bin\relay.exe` and `relayw.exe`, or `node\` for the `node` runtime), writes `bin\relay.cmd`, starts Relay
+at login (no window, restarted if it crashes), adds `relay` to Claude Code (user scope, in the default config and
+every `~/.claude-<name>` profile), installs the `relay-provider` skill, and starts the service on
+`http://127.0.0.1:4791/mcp`.
+
+**The command** is `%LOCALAPPDATA%\Relay\bin\relay.cmd` with either runtime: use it in scripts, docs and client
+configs.
 
 **Check it works:**
 
 ```powershell
-$relay = "$env:LOCALAPPDATA\Relay\bin\relay.exe"
-& $relay --version                 # prints "relay 0.1.0" (or newer)
+$relay = "$env:LOCALAPPDATA\Relay\bin\relay.cmd"
+& $relay --version                 # "relay 0.2.0 (rust)" or "relay 0.2.0 (node)" (or newer)
 & $relay key list                  # lists client keys (the service is reachable)
 & $relay test claude               # step-by-step check of one provider; repeat per provider you installed
 ```
 
 A provider that fails `relay test` can be fixed with the `relay-provider` skill ("fix the Relay provider for X") or by editing its TOML in `%LOCALAPPDATA%\Relay\providers\`.
 
-**Update:** download the newer release and run its `relay.exe install` (or, from source, pull, `cargo build --release`, then `relay.exe install`) again (it replaces the binaries and keeps your config, keys and database), or `relay restart --wait` if only config changed.
+**By hand:** take `relay-<version>-windows-x64.zip` (`rust`) or `relay-<version>-windows-node.zip` (`node`) and its
+`.sha256` from [Releases](https://github.com/arafeh94/relay/releases), unzip it anywhere and run `.\relay.exe install`
+or `node dist\relay.js install` (`--no-autostart`, `--no-claude` to skip parts).
 
-**Smart App Control:** if Windows says *"Part of this app has been blocked ... can't confirm who published
-...dll"* while building, Windows 11's Smart App Control is on: it blocks files nobody signed, and building Rust
-makes many. Turn it off in Windows Security > App & browser control > Smart App Control (on many Windows versions
-it can't be turned back on without resetting Windows), or wait for signed releases. A coding agent installing
-Relay should stop and tell the user instead of retrying.
+**From source:**
 
-**Uninstall:** `relay uninstall` (keeps `%LOCALAPPDATA%\Relay`), or `relay uninstall --purge` to delete it too.
+```powershell
+git clone https://github.com/arafeh94/relay.git
+cd relay
+cargo build --release                                            # rust
+.\install.ps1 -Runtime rust -From .\target\release
+cd node; npm ci; npm run build; cd ..                            # node
+.\install.ps1 -Runtime node -From .\node
+```
+
+**Update:** run `install.ps1` again (or, from source, pull, build and run it with `-From` again). It replaces the
+program, keeps your config, keys and database, and restarts Relay. `relay restart --wait` is enough if only config
+changed.
+
+**Smart App Control:** Windows 11's Smart App Control blocks programs nobody signed: `relay.exe` until releases are
+signed, and the many files a Rust build makes (*"Part of this app has been blocked ... can't confirm who published
+...dll"*). `install.ps1` sees it is on and installs the `node` runtime instead: Node.js is signed and Relay's
+JavaScript has no native code. There is no need to turn Smart App Control off (on many Windows versions it can't be
+turned back on without resetting Windows). In evaluation mode it doesn't block; if Windows turns it on later, run
+`install.ps1` again and it moves Relay to `node`. A coding agent installing Relay should stop and tell the user if
+Windows still blocks something, instead of retrying.
+
+**Uninstall:** `relay.cmd uninstall` (keeps `%LOCALAPPDATA%\Relay`), or `relay.cmd uninstall --purge` to delete it too.
 
 ## Installing with a coding agent
 
 If you are an AI coding agent (Claude Code or similar) asked to install Relay, follow this order and verify each step before the next:
 
-1. **Download the latest release** (no git, Rust or build tools needed), check it, unzip it and install:
+1. **Install** with the installer, passing no runtime (it picks the right one for this PC):
 
    ```powershell
-   $dir = Join-Path $env:TEMP "relay-install"; New-Item -ItemType Directory -Force $dir | Out-Null
-   $rel = Invoke-RestMethod https://api.github.com/repos/arafeh94/relay/releases/latest
-   foreach ($a in $rel.assets) { Invoke-WebRequest $a.browser_download_url -OutFile (Join-Path $dir $a.name) }
-   $zip = Get-ChildItem $dir -Filter *.zip | Select-Object -First 1
-   $want = ((Get-Content "$($zip.FullName).sha256") -split '\s+')[0]
-   if ((Get-FileHash $zip.FullName -Algorithm SHA256).Hash -ne $want) { throw "checksum mismatch: stop" }
-   Expand-Archive $zip.FullName (Join-Path $dir "relay") -Force
-   & (Join-Path $dir "relay\relay.exe") install
+   irm https://raw.githubusercontent.com/arafeh94/relay/main/install.ps1 | iex
    ```
 
-   `install` copies Relay into `%LOCALAPPDATA%\Relay\bin`, so the download folder can be deleted afterwards. If
-   Windows blocks `relay.exe` ("can't confirm who published"), that is Smart App Control: stop and tell the user (see
-   "Smart App Control" above); do not retry or try to get around it.
-2. **Only if the user asks for a build from source, or there is no release:** check `git --version` and
-   `cargo --version` (must be 1.85+), install anything missing with the `winget` commands above (the MSVC build
-   tools install is large: tell the user and ask first; a `link.exe` not found error means it is missing), then
-   `git clone https://github.com/arafeh94/relay.git`, `cargo build --release` in the clone and
-   `.\target\release\relay.exe install`. Do not continue on a build error; Smart App Control as in step 1.
-3. **Check it works:** run the three checks in "Check it works". The service must answer before you go on. Node.js
-   (`node --version`) is only needed for the provider CLIs that install through npm.
-4. **Providers:** ask the user which ones they want (or use the CLIs already on PATH: check `Get-Command claude, opencode, ori, deepcode`). Install missing CLIs with the table above, let the user sign in interactively (`claude`, `opencode auth login`), then `relay test <name>` each one. Use the `relay-provider` skill for new or broken providers; do not hand-edit secrets into TOML files (use `relay secret set`).
-5. **Client keys:** a project that calls Relay over HTTP needs its own key: `relay key add <project>`. The key is printed once: have the user run it in their own terminal, or put it straight into the app's own secret store. Never write keys to files in a repository or to logs.
-6. **Report** which providers passed `relay test` and which are offline, and why.
+   It downloads the latest release, checks its SHA-256, installs Node.js with winget if the `node` runtime needs
+   it, and ends with `Installed relay <version> (<runtime>).` and the command to use,
+   `%LOCALAPPDATA%\Relay\bin\relay.cmd`. If it stops, report its message. If Windows blocks a file anyway (*"can't
+   confirm who published"*, an App Control or Smart App Control notice), even with the `node` runtime: stop and tell
+   the user; do not retry, switch runtime or try to get around it.
+2. **Only if the user asks for a build from source:** check `git --version` and `cargo --version` (must be 1.85+)
+   for `rust`, or `node --version` (22.5+) for `node`; install anything missing with the `winget` commands above
+   (the MSVC build tools install is large: tell the user and ask first; a `link.exe` not found error means it is
+   missing), then clone and build as in "From source" and install with `install.ps1 -From`. Do not continue on a
+   build error; Smart App Control as in step 1.
+3. **Check it works:** run the three checks in "Check it works". The service must answer before you go on.
+4. **Providers:** ask the user which ones they want (or use the CLIs already on PATH: check `Get-Command claude, opencode, ori, deepcode`). Install missing CLIs with the table above, let the user sign in interactively (`claude`, `opencode auth login`), then `relay.cmd test <name>` each one. Use the `relay-provider` skill for new or broken providers; do not hand-edit secrets into TOML files (use `relay.cmd secret set`).
+5. **Client keys:** a project that calls Relay over HTTP needs its own key: `relay.cmd key add <project>`. The key is printed once: have the user run it in their own terminal, or put it straight into the app's own secret store. Never write keys to files in a repository or to logs.
+6. **Report** which runtime was installed, which providers passed `relay test` and which are offline, and why.
+
 ## Connect a project or client
 
 Relay only listens on this PC, and only while it runs (it starts at login;
@@ -109,7 +148,7 @@ Relay only listens on this PC, and only while it runs (it starts at login;
 
 | Way | How | Key |
 |---|---|---|
-| stdio | starts `%LOCALAPPDATA%\Relay\bin\relay.exe stdio` | none needed: it reads `stdio.key`. All stdio clients show as `stdio` (`whoami`) |
+| stdio | starts `%LOCALAPPDATA%\Relay\bin\relay.cmd stdio` | none needed: it reads `stdio.key`. All stdio clients show as `stdio` (`whoami`) |
 | HTTP | `http://127.0.0.1:4791/mcp` with `Authorization: Bearer <key>` | its own: `relay mcp-config --name <n>` (prints the config) or `relay key add <n>`; `relay key list`, `relay key remove <n>` |
 
 **Claude Code** already has Relay in every project (`install` adds it at user
@@ -124,7 +163,7 @@ coding agent can do this when asked to "register Relay in this project":
   "mcpServers": {
     "relay": {
       "type": "stdio",
-      "command": "${LOCALAPPDATA}\\Relay\\bin\\relay.exe",
+      "command": "${LOCALAPPDATA}\\Relay\\bin\\relay.cmd",
       "args": ["stdio"]
     }
   }
@@ -158,7 +197,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Without a key, start `relay.exe stdio` with the library's stdio client
+Without a key, start `relay.cmd stdio` with the library's stdio client
 instead. To hear when a task ends without polling, read `GET /events` (below).
 
 ## Streaming
@@ -242,10 +281,13 @@ Routes (`routes.toml`) are fallback chains: `provider[:model-glob]`.
 
 ## CLI
 
+`%LOCALAPPDATA%\Relay\bin\relay.cmd`, with either runtime:
+
 ```
 relay serve | stdio | install | uninstall [--purge] | restart [--wait|--force]
 relay key add|list|remove <name>      relay secret set <target>
 relay test <provider>                 relay mcp-config
+relay --version                       # names the runtime: "relay 0.2.0 (rust)"
 ```
 
 ## Tests
@@ -254,7 +296,19 @@ relay test <provider>                 relay mcp-config
 cargo test                              # fake-cli integration tests, no network
 cargo test -- --ignored live_           # one real prompt per provider
 $env:RELAY_LIVE_OLLAMA="http://127.0.0.1:11435"; cargo test -- --ignored live_ollama
+cd node; npm ci; npm test               # the Node runtime's tests
+cd conformance; npm ci; npm test        # black-box suite against target\debug\relay.exe
+$env:RELAY_CMD="node $PWD\..\node\dist\relay.js"; npm test   # ... and against the Node runtime
 ```
+
+CI ([`ci.yml`](.github/workflows/ci.yml)) runs all of them (but `live_`) on every push and pull request.
+
+## Development
+
+Relay has two runtimes: Rust in `src/` and TypeScript in `node/`. A change to behaviour goes into both, with a
+test in the [conformance suite](conformance/) that shows it, in the same commit; the suite must pass against
+both. Differences that are only about the platform (job objects vs `taskkill`, Credential Manager vs
+`secrets.json`, how autostart starts the service) are listed at the top of the Node files that hold them.
 
 ## Code signing policy
 
