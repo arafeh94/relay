@@ -30,5 +30,15 @@ if (!hasSqlite() && !process.execArgv.includes('--experimental-sqlite')) {
 
 const { main } = await import('./cli.js');
 const code = await main(process.argv.slice(2));
-// serve/stdio leave handles open on purpose until they are done; exit with the code.
-process.exit(code);
+if (process.argv[2] === 'stdio') {
+  // The client closed stdin. process.exit() now, with fetch connections to the
+  // service still closing, trips a libuv assertion on Windows ("Assertion
+  // failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c") and
+  // the shim dies with an error: let the event loop drain instead (a few
+  // hundred ms), with a forced exit as a backstop.
+  process.exitCode = code;
+  setTimeout(() => process.exit(code), 5000).unref();
+} else {
+  // serve and the others leave handles open on purpose until they are done; exit with the code.
+  process.exit(code);
+}

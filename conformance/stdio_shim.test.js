@@ -68,3 +68,29 @@ test('shim_reconnects_after_service_restart', async (t) => {
   assert.equal(r.error, undefined, `should reconnect, got ${JSON.stringify(r)}`);
   assert.ok(r.result.content[0].text.includes('stdio'), JSON.stringify(r));
 });
+
+// Not in the Rust suite: when the client closes stdin, `relay stdio` exits on its
+// own with code 0 and nothing on stderr (the Node runtime used to die there with
+// a libuv assertion, which MCP clients log as a server crash).
+test('shim_exits_cleanly_when_the_client_closes', async (t) => {
+  const h = await H.start([], '');
+  const shim = spawnRelay(h.home, ['stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(async () => {
+    await kill(shim);
+    await h.close();
+  });
+  let stderr = '';
+  shim.stderr.on('data', (d) => (stderr += d));
+  const replies = readline.createInterface({ input: shim.stdout });
+  const got = new Promise((resolve) => replies.on('line', (l) => l.includes('"id":2') && resolve(l)));
+  const send = (v) => shim.stdin.write(`${JSON.stringify(v)}\n`);
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
+  send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'whoami', arguments: {} } });
+  assert.ok((await got).includes('stdio'));
+  shim.stdin.end();
+  const done = await Promise.race([shim.exited, new Promise((r) => setTimeout(() => r(null), 10_000))]);
+  assert.ok(done, 'relay stdio still running 10 s after stdin closed');
+  assert.equal(done.code, 0, `exit code ${done.code}, stderr: ${stderr}`);
+  assert.equal(stderr.trim(), '');
+});

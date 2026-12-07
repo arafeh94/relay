@@ -90,3 +90,5 @@ Providers run `fake-cli.js` (a port of `src/bin/fake-cli.rs`) as
   the task has left needs_input (Relay 0.1.0 returned before, a race).
 - `version_names_the_runtime`: `relay --version` prints `relay X.Y.Z (rust)` or
   `relay X.Y.Z (node)`.
+- `shim_exits_cleanly_when_the_client_closes`: `relay stdio` exits with 0 and an
+  empty stderr once its client closes stdin.
