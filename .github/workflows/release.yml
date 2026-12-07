@@ -1,8 +1,13 @@
-# Builds Relay for Windows from a version tag (v0.1.0, ...) and publishes it as a GitHub release.
+# Builds Relay for Windows from a version tag (v0.2.0, ...) and publishes it as a GitHub release with two
+# packages, one per runtime (install.ps1 picks one):
+#   relay-<tag>-windows-x64.zip    the Rust runtime: relay.exe, relayw.exe (signed once SignPath is set up)
+#   relay-<tag>-windows-node.zip   the Node.js runtime: dist\, package.json, production node_modules
+# each with a .sha256 file (LF line ending: `sha256sum -c` reads it).
 #
-# Signing: once SignPath Foundation has accepted Relay (README, "Code signing policy"), the build is sent to
+# Signing: once SignPath Foundation has accepted Relay (README, "Code signing policy"), the Rust build is sent to
 # SignPath and waits there until an approver approves the request; the release then carries the signed files.
-# Until the SIGNPATH_API_TOKEN secret is set, releases are unsigned.
+# Until the SIGNPATH_API_TOKEN secret is set, releases are unsigned. The Node package holds no executables
+# (node.exe comes from the user's own signed Node.js install).
 #
 # Set up after acceptance, in the repo's Settings > Secrets and variables > Actions:
 #   secret   SIGNPATH_API_TOKEN          the CI user's API token from SignPath
@@ -17,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v0.1.0); made from main if it doesn't exist"
+        description: "Tag to release (e.g. v0.2.0); made from main if it doesn't exist"
         required: true
 
 permissions:
@@ -25,7 +30,61 @@ permissions:
   actions: read
 
 jobs:
+  node:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version matches the tag
+        shell: pwsh
+        run: |
+          $version = (Get-Content node/package.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne $env:TAG) { throw "node/package.json says $version, the tag is $env:TAG" }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test and build
+        working-directory: node
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Package
+        shell: pwsh
+        run: |
+          # A clean copy with only production dependencies, then the native-code check: the Node runtime
+          # is for PCs where Smart App Control blocks unsigned native code.
+          $pkg = "pkg"
+          New-Item -ItemType Directory $pkg | Out-Null
+          Copy-Item -Recurse node/dist "$pkg/dist"
+          Copy-Item node/package.json, node/package-lock.json, LICENSE $pkg/
+          Push-Location $pkg
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "npm ci --omit=dev failed" }
+          Pop-Location
+          node node/scripts/check-no-native.mjs $pkg
+          if ($LASTEXITCODE -ne 0) { throw "native code in the Node package" }
+          $v = node "$pkg/dist/relay.js" --version
+          if ($v -ne "relay $($env:TAG.TrimStart('v')) (node)") { throw "the package says '$v'" }
+          $zip = "relay-$env:TAG-windows-node.zip"
+          Compress-Archive -Path "$pkg/*" -DestinationPath $zip
+          [IO.File]::WriteAllText("$PWD/$zip.sha256", (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip`n") # LF: sha256sum -c reads it
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-node-package
+          path: |
+            relay-*-windows-node.zip
+            relay-*-windows-node.zip.sha256
+          if-no-files-found: error
+
   release:
+    needs: node
     runs-on: windows-latest
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
@@ -81,11 +140,30 @@ jobs:
           [IO.File]::WriteAllText("$PWD/$zip.sha256", (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip`n") # LF: sha256sum -c reads it
           "ZIP=$zip" >> $env:GITHUB_ENV
 
+      - name: Node package
+        uses: actions/download-artifact@v4
+        with:
+          name: relay-node-package
+          path: node-package
+
       - name: Publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $signed = if ($env:SIGN -eq 'true') { 'Signed by SignPath Foundation.' } else { 'Not signed yet: Windows Smart App Control may block it (see README).' }
-          $notes = "Unzip, then run ``relay.exe install``. $signed"
-          gh release create $env:TAG $env:ZIP "$env:ZIP.sha256" --title "Relay $env:TAG" --notes $notes --target $env:GITHUB_SHA
+          $nodeZip = "relay-$env:TAG-windows-node.zip"
+          Copy-Item "node-package/$nodeZip", "node-package/$nodeZip.sha256" .
+          $signed = if ($env:SIGN -eq 'true') { 'signed by SignPath Foundation' } else { 'not signed yet: Windows Smart App Control blocks it while it is on (take the Node.js runtime then)' }
+          $notes = @"
+          Install with PowerShell (picks the runtime for this PC and checks the download):
+
+              irm https://raw.githubusercontent.com/arafeh94/relay/main/install.ps1 | iex
+
+          Two packages of the same Relay, one per runtime; install.ps1 downloads one of them (``-Runtime rust`` or ``-Runtime node`` to choose, see the README):
+
+          - ``relay-$env:TAG-windows-x64.zip``: the Rust runtime (``relay.exe``, ``relayw.exe``), the lightest; $signed.
+          - ``relay-$env:TAG-windows-node.zip``: the Node.js runtime (needs Node.js 22.5 or newer); runs with Smart App Control on.
+
+          Each comes with a ``.sha256``. By hand: unzip, then ``relay.exe install`` (Rust) or ``node dist\relay.js install`` (Node).
+          "@
+          gh release create $env:TAG $env:ZIP "$env:ZIP.sha256" $nodeZip "$nodeZip.sha256" --title "Relay $env:TAG" --notes $notes --target $env:GITHUB_SHA

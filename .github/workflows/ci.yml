@@ -1,0 +1,62 @@
+# Tests on every push and pull request: the Rust tests, the Node runtime's tests, and the black-box
+# conformance suite (conformance/) against both runtimes, which must behave the same.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+
+  node:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: npm test
+        working-directory: node
+        run: |
+          npm ci
+          npm test
+
+  conformance:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [rust, node]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.runtime == 'rust'
+      - name: Build (rust)
+        if: matrix.runtime == 'rust'
+        run: cargo build --locked
+      - name: Build (node)
+        if: matrix.runtime == 'node'
+        working-directory: node
+        run: |
+          npm ci
+          npm run build
+      - name: Conformance suite
+        shell: pwsh
+        working-directory: conformance
+        run: |
+          npm ci
+          if ('${{ matrix.runtime }}' -eq 'node') { $env:RELAY_CMD = "node `"$((Resolve-Path ../node/dist/relay.js).Path)`"" }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw "conformance suite failed against ${{ matrix.runtime }}" }
