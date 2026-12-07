@@ -1,0 +1,36 @@
+{
+  "name": "@arafeh94/relay",
+  "version": "0.1.0",
+  "description": "Relay: one local MCP server for every LLM agent CLI on this PC (Node.js runtime)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arafeh94/relay.git",
+    "directory": "node"
+  },
+  "type": "module",
+  "bin": {
+    "relay": "dist/relay.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "pretest": "npm run build",
+    "test": "node scripts/check-no-native.mjs && node --experimental-strip-types --no-warnings=ExperimentalWarning --test --test-concurrency=1 \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ajv": "^8.20.0",
+    "croner": "^11.1.0",
+    "smol-toml": "^1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  }
+}
