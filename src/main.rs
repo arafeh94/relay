@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use relay::paths::Paths;
 
 #[derive(Parser)]
-#[command(name = "relay", version, about = "Relay: any LLM agent CLI on this PC through one MCP server")]
+#[command(name = "relay", version = concat!(env!("CARGO_PKG_VERSION"), " (rust)"), about = "Relay: any LLM agent CLI on this PC through one MCP server")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -114,7 +114,7 @@ async fn main() -> Result<()> {
                     return Err(e);
                 }
             };
-            tracing::info!("relay {} listening on {addr}", env!("CARGO_PKG_VERSION"));
+            tracing::info!("relay {} (rust) listening on {addr}", env!("CARGO_PKG_VERSION"));
             relay::tasks::on_start(&app).await;
             let a2 = app.clone();
             tokio::spawn(async move {
@@ -184,7 +184,7 @@ async fn main() -> Result<()> {
                 println!("{line}");
             }
             let exe = relay::install::install_bins(&paths)?;
-            println!("binaries: {}", exe.parent().unwrap().display());
+            println!("binaries: {} (command: {})", exe.parent().unwrap().display(), relay::install::relay_cmd_path(&paths).display());
             if !no_autostart {
                 println!("autostart: {}", relay::install::autostart_on(&exe)?);
             }
@@ -195,7 +195,7 @@ async fn main() -> Result<()> {
                     Err(e) => println!("Claude Code: skipped ({e:#})"),
                 }
                 match relay::install::install_skill() {
-                    Ok(f) => println!("skill: {}", f.display()),
+                    Ok(fs) => fs.iter().for_each(|f| println!("skill: {}", f.display())),
                     Err(e) => println!("skill: skipped ({e:#})"),
                 }
             }
@@ -206,7 +206,8 @@ async fn main() -> Result<()> {
         Cmd::Uninstall { purge } => {
             relay::install::autostart_off()?;
             relay::install::remove_from_claude();
-            println!("removed autostart and the Claude Code entry");
+            relay::install::remove_relay_cmd(&paths);
+            println!("removed autostart, bin\\relay.cmd and the Claude Code entry");
             if purge {
                 std::fs::remove_dir_all(&paths.root).with_context(|| format!("removing {}", paths.root.display()))?;
                 println!("deleted {}", paths.root.display());

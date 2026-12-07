@@ -192,7 +192,24 @@ pub fn install_bins(paths: &Paths) -> Result<PathBuf> {
             }
         }
     }
+    std::fs::write(relay_cmd_path(paths), RELAY_CMD).with_context(|| format!("writing {}", relay_cmd_path(paths).display()))?;
     Ok(target)
+}
+
+/// `<data>\bin\relay.cmd`: the one command callers use, whichever runtime is
+/// installed (the Node runtime writes its own, running node.exe + relay.js).
+pub const RELAY_CMD: &str = "@\"%~dp0relay.exe\" %*\r\n";
+
+pub fn relay_cmd_path(paths: &Paths) -> PathBuf {
+    paths.root.join("bin").join("relay.cmd")
+}
+
+/// Remove `bin\relay.cmd` if it is ours (uninstall).
+pub fn remove_relay_cmd(paths: &Paths) {
+    let p = relay_cmd_path(paths);
+    if std::fs::read_to_string(&p).is_ok_and(|t| t == RELAY_CMD) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 fn relayw_path(relay_exe: &Path) -> PathBuf {
@@ -245,36 +262,67 @@ pub fn claude_dir() -> PathBuf {
         .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".claude"))
 }
 
-pub fn install_skill() -> Result<PathBuf> {
-    let dir = claude_dir().join("skills").join("relay-provider");
-    std::fs::create_dir_all(&dir)?;
-    let f = dir.join("SKILL.md");
-    std::fs::write(&f, SKILL_MD)?;
-    Ok(f)
+/// Claude Code config dirs to register in: the default one (None) plus every
+/// profile (~/.claude-<x>), as the Node runtime does, so switching runtime
+/// replaces every entry the other one wrote.
+fn claude_config_dirs() -> Vec<Option<PathBuf>> {
+    let home = dirs::home_dir().unwrap_or_default();
+    std::iter::once(None).chain(claude_profiles(&home).into_iter().map(|p| Some(home.join(format!(".{p}"))))).collect()
 }
 
-/// Add Relay to Claude Code (user scope) with a fresh client key.
+fn claude_cmd(r: &crate::spawn::Resolved, dir: &Option<PathBuf>) -> std::process::Command {
+    let mut c = std::process::Command::new(&r.program);
+    c.args(&r.prefix);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(crate::spawn::CREATE_NO_WINDOW);
+    }
+    if let Some(d) = dir {
+        c.env("CLAUDE_CONFIG_DIR", d);
+    }
+    c
+}
+
+pub fn install_skill() -> Result<Vec<PathBuf>> {
+    let mut out = vec![];
+    for d in claude_config_dirs() {
+        let dir = d.unwrap_or_else(claude_dir).join("skills").join("relay-provider");
+        std::fs::create_dir_all(&dir)?;
+        let f = dir.join("SKILL.md");
+        std::fs::write(&f, SKILL_MD)?;
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// Add Relay to Claude Code (user scope, default config and every profile) with a fresh client key.
 pub fn add_to_claude(paths: &Paths, port: u16) -> Result<String> {
+    let program = crate::spawn::resolve("claude")?;
     let db = Db::open(&paths.db())?;
     let key = new_key();
     db.add_key("claude-code", &key, "client", None)?;
     let json = mcp_config_json(port, &key)["mcpServers"]["relay"].to_string();
-    let _ = std::process::Command::new("claude").args(["mcp", "remove", "relay", "-s", "user"]).output();
-    let out = std::process::Command::new(crate::spawn::resolve("claude")?.program)
-        .args(["mcp", "add-json", "relay", &json, "-s", "user"])
-        .output()
-        .context("running `claude mcp add-json`")?;
-    if !out.status.success() {
-        anyhow::bail!("claude mcp add-json failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let mut done = vec![];
+    for dir in claude_config_dirs() {
+        let _ = claude_cmd(&program, &dir).args(["mcp", "remove", "relay", "-s", "user"]).output();
+        let out = claude_cmd(&program, &dir).args(["mcp", "add-json", "relay", &json, "-s", "user"]).output().context("running `claude mcp add-json`")?;
+        if !out.status.success() {
+            anyhow::bail!("claude mcp add-json failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        done.push(dir.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "default".into()));
     }
-    Ok("added `relay` to Claude Code (user scope)".into())
+    Ok(format!("added `relay` to Claude Code (user scope: {})", done.join(", ")))
 }
 
 pub fn remove_from_claude() {
-    if let Ok(r) = crate::spawn::resolve("claude") {
-        let _ = std::process::Command::new(r.program).args(["mcp", "remove", "relay", "-s", "user"]).output();
+    let program = crate::spawn::resolve("claude").ok();
+    for dir in claude_config_dirs() {
+        if let Some(p) = &program {
+            let _ = claude_cmd(p, &dir).args(["mcp", "remove", "relay", "-s", "user"]).output();
+        }
+        let _ = std::fs::remove_dir_all(dir.unwrap_or_else(claude_dir).join("skills").join("relay-provider"));
     }
-    let _ = std::fs::remove_dir_all(claude_dir().join("skills").join("relay-provider"));
 }
 
 #[cfg(test)]
@@ -344,6 +392,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(paths.providers().join("claude.toml")).unwrap(), edited, "kept, not demoted");
         assert!(paths.providers().join("claude-work.toml").is_file());
         let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn relay_cmd_is_written_and_removed() {
+        let data = tmp("cmd");
+        let paths = Paths::at(&data);
+        install_bins(&paths).unwrap();
+        let cmd = relay_cmd_path(&paths);
+        assert_eq!(std::fs::read_to_string(&cmd).unwrap(), "@\"%~dp0relay.exe\" %*\r\n");
+        remove_relay_cmd(&paths);
+        assert!(!cmd.exists());
+        // One the Node runtime wrote is not ours to remove.
+        std::fs::write(&cmd, "@\"C:\\node.exe\" \"x\\relay.js\" %*\r\n").unwrap();
+        remove_relay_cmd(&paths);
+        assert!(cmd.exists());
         let _ = std::fs::remove_dir_all(&data);
     }
 

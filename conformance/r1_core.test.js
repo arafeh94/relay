@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { FAKE_RUN, H, addKey, connect, jsonProvider, textProvider, tmpdir, rmrf, freePort, spawnRelay, waitHealth, kill } from './harness.js';
+import { FAKE_RUN, H, addKey, connect, jsonProvider, textProvider, tmpdir, rmrf, freePort, runCli, spawnRelay, waitHealth, kill } from './harness.js';
 
 const ROUTES = `
 [route.main]
@@ -310,4 +310,16 @@ test('starter_files_parse', async (t) => {
   const routes = fs.readFileSync(path.join(home, 'routes.toml'), 'utf8');
   assert.match(routes, /\[route\.quick\]/);
   assert.ok(fs.existsSync(path.join(home, 'stdio.key')), 'serve writes the stdio key');
+});
+
+// Not in the Rust suite: `relay --version` (and -V) names the runtime, so
+// install.ps1 and callers can tell which one bin\relay.cmd runs.
+test('version_names_the_runtime', async (t) => {
+  const home = tmpdir('version');
+  t.after(() => rmrf(home));
+  for (const flag of ['--version', '-V']) {
+    const r = runCli(home, [flag]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout.trim(), /^relay \d+\.\d+\.\d+ \((rust|node)\)$/);
+  }
 });
