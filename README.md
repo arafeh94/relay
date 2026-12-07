@@ -6,6 +6,10 @@ interface: ask, run agent tasks that read and modify files, resume, steer,
 hand off between providers, schedule, and see usage. Providers are TOML files,
 not code. Design: [`docs/superpowers/specs/2026-11-30-relay-design.md`](docs/superpowers/specs/2026-11-30-relay-design.md).
 
+**Two runtimes, one Relay.** Relay runs as a **Rust** program (lightest) or on **Node.js** (runs where Windows
+Smart App Control blocks unsigned programs). Both behave the same, share the same data, keys and providers, and are
+checked by the same conformance suite; the installer picks one, and you can switch any time (see [Install](#install)).
+
 ## Requirements
 
 | What | Why | Install |
