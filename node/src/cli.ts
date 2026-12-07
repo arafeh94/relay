@@ -281,7 +281,8 @@ export async function main(argv: string[]): Promise<number> {
         const [f] = flags(rest, ['--purge']);
         install.autostartOff();
         install.removeFromClaude();
-        console.log('removed autostart and the Claude Code entry');
+        install.removeRelayCmd(paths);
+        console.log('removed autostart, bin\\relay.cmd and the Claude Code entry');
         if (f.has('--purge')) {
           try {
             fs.rmSync(paths.root, { recursive: true, force: true });

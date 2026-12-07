@@ -163,7 +163,7 @@ pub fn init_data_with(paths: &Paths, home: &Path, cli_found: &dyn Fn(&str) -> bo
     Ok(report)
 }
 
-/// Copy relay.exe (and relayw.exe next to it) into <data>in so autostart
+/// Copy relay.exe (and relayw.exe next to it) into <data>\bin so autostart
 /// doesn't point into a build folder. Returns the installed relay.exe.
 pub fn install_bins(paths: &Paths) -> Result<PathBuf> {
     let exe = std::env::current_exe()?;

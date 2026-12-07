@@ -289,6 +289,17 @@ export function installPackage(paths: Paths): string {
   return script;
 }
 
+/** Remove `<data>\bin\relay.cmd` if this runtime wrote it (uninstall). */
+export function removeRelayCmd(paths: Paths): void {
+  const f = path.join(paths.root, 'bin', 'relay.cmd');
+  try {
+    const mine = path.join(paths.nodeDir(), 'dist', 'relay.js').toLowerCase();
+    if (fs.readFileSync(f, 'utf8').toLowerCase().includes(mine)) fs.rmSync(f, { force: true });
+  } catch {
+    /* missing */
+  }
+}
+
 const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
 
 export function autostartCommand(script: string): string {
