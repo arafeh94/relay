@@ -1,0 +1,14 @@
+{
+  "name": "relay-conformance",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Black-box conformance tests for Relay: run against any build named by RELAY_CMD.",
+  "type": "module",
+  "engines": { "node": ">=22.5" },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 --test-timeout=300000"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.17.0"
+  }
+}
