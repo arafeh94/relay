@@ -10,7 +10,7 @@ import { contextWindow, parseMode } from './provider.js';
 import * as tasks from './tasks.js';
 import { ACTIVE, TaskRow, TurnRow } from './tasks.js';
 import { Caller, ToolCtx, Tools, parseModeOpt } from './toolkit.js';
-import { F64, now, parseTime, takeChars, toJson, toJsonOrdered, uuidSimple } from './util.js';
+import { compact as toJsonCompact, F64, now, parseTime, takeChars, toJson, toJsonOrdered, uuidSimple } from './util.js';
 
 export interface RunTaskArgs {
   prompt: string;
@@ -120,7 +120,6 @@ function compactValue(v: any): string {
   return toJsonCompact(v);
 }
 
-import { compact as toJsonCompact } from './util.js';
 
 /** Start another turn of an existing task in its session (pinned provider/model). Throws the reason. */
 export function startTurn(app: App, row: TaskRow, prompt0: string, kind: string): number {

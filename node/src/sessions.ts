@@ -19,8 +19,8 @@ import * as tasks from './tasks.js';
 import { ACTIVE, TaskRow } from './tasks.js';
 import { Vars } from './template.js';
 import { parseModeOpt, ToolCtx, Tools } from './toolkit.js';
-import { askInner, oneShot } from './tools.js';
-import { append, cmpStr, debugList, F64, homeDir, rfc3339Utc, takeChars, toJson, toJsonOrdered, uuidSimple } from './util.js';
+import { askInner } from './tools.js';
+import { append, debugList, homeDir, rfc3339Utc, takeChars, toJson, toJsonOrdered, uuidSimple } from './util.js';
 
 export interface SessionInfo {
   id: string;
@@ -700,6 +700,3 @@ async function btwShot(app: App, t: { provider: Provider; model: string | null }
   return out;
 }
 
-void oneShot;
-void cmpStr;
-void F64;

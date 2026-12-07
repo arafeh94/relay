@@ -45,7 +45,9 @@ export function startDetached(program: string, args: string[]): void {
     // Start-Process joins -ArgumentList with spaces: quote each argument for the command line.
     const argList = args.map((a) => q(/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(',');
     const script = `Start-Process -FilePath ${q(program)} -ArgumentList ${argList} -WindowStyle Hidden`;
-    const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'ignore', windowsHide: true, detached: true });
+    // Not `detached`: a PowerShell without a console (DETACHED_PROCESS) starts
+    // node.exe in a way that dies at once. PowerShell exits right after the start.
+    const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: 'ignore', windowsHide: true });
     c.on('error', () => {});
     c.unref();
     return;
