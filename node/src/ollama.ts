@@ -3,6 +3,7 @@
 
 import { describeConnError, httpStatus } from './models.js';
 import { emptyOutcome, failOutcome, Outcome, RunControl, RunRequest } from './run.js';
+import { netFetch } from './util.js';
 
 export async function runOllama(req: RunRequest, ctl: RunControl): Promise<Outcome> {
   const started = Date.now();
@@ -47,7 +48,7 @@ export async function runOllama(req: RunRequest, ctl: RunControl): Promise<Outco
   try {
     let resp: Response;
     try {
-      resp = await fetch(`${endpoint}/api/chat`, {
+      resp = await netFetch(`${endpoint}/api/chat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),

@@ -7,7 +7,7 @@ import * as fieldpath from './fieldpath.js';
 import { FieldSpec } from './fieldpath.js';
 import type { ModelsSec, Provider } from './provider.js';
 import { rustRegex } from './regex.js';
-import { now, parseTime } from './util.js';
+import { netFetch, now, parseTime } from './util.js';
 
 export function checkParseSpec(s: string): void {
   if (s === 'lines' || s.startsWith('json:')) return;
@@ -116,7 +116,7 @@ export async function discover(p: Provider): Promise<ModelRow[]> {
     const url = vars.subst(m.url);
     let resp: Response;
     try {
-      resp = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+      resp = await netFetch(url, { signal: AbortSignal.timeout(20_000) });
     } catch (e) {
       throw new Error(describeConnError(url, e));
     }

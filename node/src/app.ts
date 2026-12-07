@@ -14,7 +14,7 @@ import { defaultRelayToml, Loaded, Mode, Provider, RelayToml, RoutesToml } from 
 import { baseVars, Failure, FailKindName, Outcome, providerEnv } from './run.js';
 import * as secrets from './secrets.js';
 import { resolve as resolveCmd, runCapture } from './spawn.js';
-import { CancelToken, cmpStr, now, parseTime, rfc3339Utc, takeChars } from './util.js';
+import { CancelToken, cmpStr, netFetch, now, parseTime, rfc3339Utc, takeChars } from './util.js';
 
 export interface Config {
   relay: RelayToml;
@@ -179,7 +179,8 @@ export class App {
       if (url !== null) {
         const u = vars.subst(url);
         try {
-          await fetch(u, { signal: AbortSignal.timeout(timeoutMs) });
+          const r = await netFetch(u, { signal: AbortSignal.timeout(timeoutMs) });
+          void r.body?.cancel().catch(() => {});
         } catch (e) {
           return models.describeConnError(u, e);
         }

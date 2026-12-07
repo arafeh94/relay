@@ -333,3 +333,52 @@ export function ioErr(e: any): string {
       return e?.message ?? String(e);
   }
 }
+
+/**
+ * fetch() for provider endpoints, on node:http/https. The WHATWG fetch refuses
+ * a list of "bad ports" (e.g. 9, 6000, 10080) that a local model server may
+ * use; reqwest (the Rust runtime) has no such list.
+ */
+export async function netFetch(
+  url: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal } = {},
+): Promise<Response> {
+  const u = new URL(url);
+  const mod = u.protocol === 'https:' ? await import('node:https') : await import('node:http');
+  const { Readable } = await import('node:stream');
+  return new Promise<Response>((resolve, reject) => {
+    const signal = init.signal;
+    if (signal?.aborted) return reject(signal.reason);
+    const req = mod.request(u, { method: init.method ?? 'GET', headers: init.headers }, (res) => {
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (Array.isArray(v)) for (const x of v) headers.append(k, x);
+        else if (v !== undefined) headers.set(k, String(v));
+      }
+      const status = res.statusCode ?? 0;
+      const noBody = status === 204 || status === 304 || init.method === 'HEAD';
+      if (noBody) res.resume();
+      const body = noBody ? null : (Readable.toWeb(res) as any);
+      try {
+        resolve(new Response(body, { status: status < 200 || status > 599 ? 500 : status, statusText: res.statusMessage ?? '', headers }));
+      } catch (e) {
+        reject(e);
+      }
+    });
+    const onAbort = () => {
+      req.destroy(signal!.reason);
+      reject(signal!.reason);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('error', (e: any) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted) return reject(signal.reason);
+      const err: any = new Error('fetch failed', { cause: e });
+      err.code = e.code;
+      reject(err);
+    });
+    req.on('close', () => signal?.removeEventListener('abort', onAbort));
+    if (init.body !== undefined) req.write(init.body);
+    req.end();
+  });
+}

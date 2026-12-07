@@ -22,8 +22,10 @@ const LATEST = '2025-11-25';
 const SESSION_IDLE_MS = 24 * 3600 * 1000;
 const KEEP_ALIVE_MS = 15_000;
 
-function text(res: ServerResponse, status: number, body: string, type = 'text/plain; charset=utf-8'): void {
-  if (body) res.writeHead(status, { 'content-type': type, 'content-length': Buffer.byteLength(body) });
+/** A plain response; `type` null = no content-type (rmcp's transport errors send none). */
+function text(res: ServerResponse, status: number, body: string, type: string | null = 'text/plain; charset=utf-8'): void {
+  if (body && type === null) res.writeHead(status, { 'content-length': Buffer.byteLength(body) });
+  else if (body) res.writeHead(status, { 'content-type': type!, 'content-length': Buffer.byteLength(body) });
   else res.writeHead(status, { 'content-length': 0 });
   res.end(body);
 }
@@ -150,7 +152,7 @@ export class McpHttp {
   async handle(req: IncomingMessage, res: ServerResponse, caller: Caller): Promise<void> {
     const host = req.headers.host;
     if (typeof host !== 'string' || !this.allowedHosts.includes(hostOnly(host))) {
-      text(res, 403, 'Forbidden: Host header is not allowed');
+      text(res, 403, 'Forbidden: Host header is not allowed', null);
       return;
     }
     const method = req.method ?? 'GET';
@@ -159,16 +161,16 @@ export class McpHttp {
     const sidS = typeof sid === 'string' ? sid : undefined;
     if (method === 'GET') {
       if (!accept.includes('text/event-stream')) {
-        text(res, 406, 'Not Acceptable: Client must accept text/event-stream');
+        text(res, 406, 'Not Acceptable: Client must accept text/event-stream', null);
         return;
       }
       if (sidS === undefined) {
-        text(res, 400, 'Bad Request: Session ID is required');
+        text(res, 400, 'Bad Request: Session ID is required', null);
         return;
       }
       const s = this.sessions.get(sidS);
       if (!s) {
-        text(res, 404, 'Not Found: Session not found');
+        text(res, 404, 'Not Found: Session not found', null);
         return;
       }
       s.lastUsed = Date.now();
@@ -184,11 +186,11 @@ export class McpHttp {
     }
     if (method === 'DELETE') {
       if (sidS === undefined) {
-        text(res, 400, 'Bad Request: Session ID is required');
+        text(res, 400, 'Bad Request: Session ID is required', null);
         return;
       }
       if (!this.sessions.has(sidS)) {
-        text(res, 404, 'Not Found: Session not found');
+        text(res, 404, 'Not Found: Session not found', null);
         return;
       }
       this.drop(sidS);
@@ -196,16 +198,16 @@ export class McpHttp {
       return;
     }
     if (method !== 'POST') {
-      text(res, 405, 'Method Not Allowed');
+      text(res, 405, 'Method Not Allowed', null);
       return;
     }
     if (!(accept.includes('application/json') && accept.includes('text/event-stream'))) {
-      text(res, 406, 'Not Acceptable: Client must accept both application/json and text/event-stream');
+      text(res, 406, 'Not Acceptable: Client must accept both application/json and text/event-stream', null);
       return;
     }
     const ctype = String(req.headers['content-type'] ?? '');
     if (!ctype.startsWith('application/json')) {
-      text(res, 415, 'Unsupported Media Type: Content-Type must be application/json');
+      text(res, 415, 'Unsupported Media Type: Content-Type must be application/json', null);
       return;
     }
     const body = (await readBody(req)).toString('utf8');
@@ -235,12 +237,12 @@ export class McpHttp {
         st.end();
         return;
       }
-      text(res, 400, 'Bad Request: Session ID is required');
+      text(res, 400, 'Bad Request: Session ID is required', null);
       return;
     }
     const s = this.sessions.get(sidS);
     if (!s) {
-      text(res, 404, 'Not Found: Session not found');
+      text(res, 404, 'Not Found: Session not found', null);
       return;
     }
     s.lastUsed = Date.now();
