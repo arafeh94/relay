@@ -173,6 +173,9 @@ test('models: parses antigravity models', () => {
   const [p] = parseProvider(starter('antigravity'), 'antigravity');
   const out = 'gemini-4-neon-xhigh   Gemini 4 Neon (XHigh)\r\ngemini-4-neon-high    Gemini 4 Neon (High)\r\ngemini-3.1-pro-high   Gemini 3.1 Pro (High)\r\n';
   assert.deepEqual(parseOutput(out, p.models.parse, null), ['gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-3.1-pro-high']);
+  // agy 1.5 on Windows: a line before the list, then a tab between the slug and its name.
+  const tabbed = 'Fetching available models...\r\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\r\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\r\n';
+  assert.deepEqual(parseOutput(tabbed, p.models.parse, null), ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low']);
 });
 
 function prov(perm: any) {

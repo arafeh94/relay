@@ -1,5 +1,5 @@
 # Google Antigravity CLI (headless `agy -p`). NDJSON events out: init, step_update, result.
-# Written from the Antigravity CLI docs (antigravity.google/docs/cli/headless); not yet run against the real CLI.
+# Written from the Antigravity CLI docs (antigravity.google/docs/cli/headless); run against agy 1.5.26 on Windows.
 # Sign-in lives in the OS keyring and settings in ~/.gemini/antigravity-cli, with no env var
 # to move them, so a second account can't be a profile (extends) the way Claude's can.
 name    = "antigravity"
@@ -14,10 +14,11 @@ version = ["agy", "--version"]
 [model]
 args = ["--model", "{model}"]
 
-# `agy models` prints one model per line: the slug, then its display name.
+# `agy models` prints one model per line: the slug, then its display name, apart by a tab (agy 1.5 on
+# Windows) or by spaces; its "Fetching available models..." line first doesn't match.
 [models]
 run    = ["agy", "models"]
-parse  = 'regex:^\s*([a-z0-9][a-z0-9._-]*)\s{2,}\S'
+parse  = 'regex:^\s*([a-z0-9][a-z0-9._-]*)(?:\t|\s{2,})\S'
 refresh_h = 6
 
 # The final answer is result.response; agent_response steps stream it as deltas.
