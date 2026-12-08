@@ -25,6 +25,7 @@ async function harness(t) {
       ['ft', textProvider('ft')],
       ['limited', jsonProvider('limited', ['--force-limit'])],
       ['toolfail', jsonProvider('toolfail', ['--force-toolfail'])],
+      ['agylike', jsonProvider('agylike', ['--needs-event'])],
       ['missing', textProvider('missing').replace(FAKE_RUN, "'C:\\nope\\no-such-cli.exe'")],
     ],
     ROUTES,
@@ -52,6 +53,14 @@ test('ask_text_and_stream_json', async (t) => {
   assert.equal(v.tokens_out, 34);
   // stdin is closed on the `done` event, so the CLI exits right away
   assert.ok(Date.now() - t0 < 10_000);
+});
+
+test('stdin_jsonl_message_carries_event_for_agy', async (t) => {
+  // Antigravity's agy reads a stdin message by its "event" field (Claude Code by "type"): both are sent.
+  const h = await harness(t);
+  const { ok, value: v } = await h.call('ask', { prompt: 'hi agy', provider: 'agylike' });
+  assert.ok(ok, j(v));
+  assert.equal(v.answer, 'echo: hi agy');
 });
 
 test('route_falls_back_and_benches', async (t) => {

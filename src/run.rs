@@ -290,7 +290,8 @@ impl OutState {
 pub fn user_message(text: &str, extra: &[Value]) -> String {
     let mut content = vec![json!({"type": "text", "text": text})];
     content.extend(extra.iter().cloned());
-    let msg = json!({"type": "user", "message": {"role": "user", "content": content}});
+    // "type" is what Claude Code reads, "event" what Antigravity's agy reads; each ignores the other's field.
+    let msg = json!({"event": "user", "type": "user", "message": {"role": "user", "content": content}});
     format!("{msg}\n")
 }
 
@@ -756,6 +757,26 @@ mod tests {
         ], false);
         let f = o.failure.unwrap();
         assert!(f.message.contains("is not supported"), "{}", f.message);
+    }
+
+    #[test]
+    fn a_stdin_message_is_read_by_claude_and_by_agy() {
+        // Claude Code reads "type", Antigravity's agy reads "event" (checked against both CLIs).
+        let line = user_message("hi", &[]);
+        assert!(line.ends_with('\n'));
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["event"], "user");
+        assert_eq!(v["message"]["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn antigravity_takes_its_prompt_on_stdin() {
+        let text = crate::install::STARTERS.iter().find(|(n, _)| *n == "antigravity.toml").unwrap().1;
+        let (p, _) = crate::provider::parse_provider(text, Some("antigravity")).unwrap();
+        assert_eq!(p.prompt, PromptMode::StdinJsonl);
+        assert!(p.run.iter().any(|a| a == "--input-format"));
+        assert!(!p.run.iter().any(|a| a.contains("{prompt}")));
     }
 
     #[test]

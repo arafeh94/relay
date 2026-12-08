@@ -4,8 +4,10 @@
 # to move them, so a second account can't be a profile (extends) the way Claude's can.
 name    = "antigravity"
 description = "Google Antigravity CLI (agy) with your Google sign-in"
-run     = ["agy", "--output-format", "stream-json", "{args}", "--prompt", "{prompt}"]
-prompt  = "arg"
+# The prompt goes on stdin as one stream-json line: no length limit (an argument stops near 32,000 characters on
+# Windows). agy runs headless only with -p and a value; the empty one leaves the prompt to stdin.
+run     = ["agy", "--input-format", "stream-json", "--output-format", "stream-json", "{args}", "-p", ""]
+prompt  = "stdin-jsonl"
 timeout_s   = 1800
 concurrency = 4
 version = ["agy", "--version"]

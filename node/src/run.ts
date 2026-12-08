@@ -275,7 +275,8 @@ class OutState {
 export function userMessage(text: string, extra: any[]): string {
   const content = [{ type: 'text', text }, ...extra];
   // serde_json without preserve_order: keys sorted.
-  const msg = { message: { content, role: 'user' }, type: 'user' };
+  // "type" is what Claude Code reads, "event" what Antigravity's agy reads; each ignores the other's field.
+  const msg = { event: 'user', message: { content, role: 'user' }, type: 'user' };
   return `${JSON.stringify(msg, (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? sortObj(v) : v))}\n`;
 }
 

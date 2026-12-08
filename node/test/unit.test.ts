@@ -15,7 +15,7 @@ import { parseOutput } from '../dist/models.js';
 import { Paths } from '../dist/paths.js';
 import { resolve as permResolve } from '../dist/perms.js';
 import { defaultModel, defaultProvider, isBuiltinRunner, loadDir, modeRank, parseProvider, parseProviderIn } from '../dist/provider.js';
-import { baseVars, buildArgv, isOk, Parser } from '../dist/run.js';
+import { baseVars, buildArgv, isOk, Parser, userMessage } from '../dist/run.js';
 import { claudeDirFor, claudeProjects } from '../dist/sessions.js';
 import { resolve as spawnResolve } from '../dist/spawn.js';
 import { BATCH, Batcher } from '../dist/stream.js';
@@ -176,6 +176,23 @@ test('models: parses antigravity models', () => {
   // agy 1.5 on Windows: a line before the list, then a tab between the slug and its name.
   const tabbed = 'Fetching available models...\r\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\r\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\r\n';
   assert.deepEqual(parseOutput(tabbed, p.models.parse, null), ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low']);
+});
+
+test('run: a stdin message is read by claude and by agy', () => {
+  // Claude Code reads "type", Antigravity's agy reads "event" (checked against both CLIs).
+  const line = userMessage('hi', []);
+  assert.ok(line.endsWith('\n'));
+  const v = JSON.parse(line);
+  assert.equal(v.type, 'user');
+  assert.equal(v.event, 'user');
+  assert.equal(v.message.content[0].text, 'hi');
+});
+
+test('run: antigravity takes its prompt on stdin', () => {
+  const [p] = parseProvider(starter('antigravity'), 'antigravity');
+  assert.equal(p.prompt, 'stdin-jsonl');
+  assert.ok(p.run.includes('--input-format'));
+  assert.ok(!p.run.some((a: string) => a.includes('{prompt}')));
 });
 
 function prov(perm: any) {

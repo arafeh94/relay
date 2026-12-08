@@ -5,6 +5,7 @@
 //   --format text|jsonl     output style (jsonl = Claude-like stream-json)
 //   --stdin                 read the prompt from stdin (plain text)
 //   --stdin-jsonl           read stream-json user messages from stdin; exit on EOF
+//   --needs-event           with --stdin-jsonl: refuse a message without "event":"user" (as Antigravity's agy does)
 //   --model M, --resume S, --mode X   echoed back
 //   auth [out]              print {"loggedIn": ...}
 //   models                  print a model list
@@ -223,6 +224,10 @@ async function main() {
       v = JSON.parse(first);
     } catch {
       v = null;
+    }
+    if (flag('--needs-event') && v?.event !== 'user') {
+      process.stderr.write('Error: stream input message is missing the "event" field\n');
+      process.exit(2);
     }
     const content = v?.message?.content;
     const images = Array.isArray(content) ? content.filter((b) => b?.type === 'image').length : 0;
