@@ -726,6 +726,22 @@ export const TOOL_DEFS: ToolDef[] = [
     }
   },
   {
+    "name": "task_delete",
+    "description": "Delete a task for good, with its continuations: turns, logs, permission decisions and worktree (its changes are dropped). Refused while any of them runs.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "name": "task_discard",
     "description": "Remove an isolated task's worktree and branch (its changes are dropped).",
     "inputSchema": {

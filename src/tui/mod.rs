@@ -30,6 +30,8 @@ pub enum Item {
     Answer(String),
     Note(String),
     Error(String),
+    /// A rule across the chat with a word in it ("context cleared").
+    Divider(String),
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +139,8 @@ pub struct Provider {
     pub ready: bool,
     pub state: String,
     pub sessions: bool,
+    /// Takes slash commands (/clear, /compact ...) in a session.
+    pub slash: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,6 +211,8 @@ pub struct Cmd {
 }
 
 pub const COMMANDS: &[Cmd] = &[
+    Cmd { name: "/clear", about: "Clear this session's context (where the provider can; else a fresh session here)" },
+    Cmd { name: "/compact", about: "Sent to the session's CLI: compact the conversation" },
     Cmd { name: "/new", about: "New session (folder, provider, model) or resume one" },
     Cmd { name: "/provider", about: "Switch provider or model" },
     Cmd { name: "/git", about: "Branches, changes, log and worktrees of this folder" },
@@ -241,6 +247,7 @@ pub enum Ev {
     TaskTail(String, Vec<String>),
     Info(String),
     Error(String),
+    Deleted { uid: u64, res: Result<(), String> },
 }
 
 /// Ctrl+B cycles the sidebar through these.
@@ -341,6 +348,8 @@ pub struct App {
     other_selected: Option<u64>,
     /// The remembered list, shown once the tasks are in.
     pub pending_list: Option<List>,
+    /// ctrl+d was pressed on this session: a second one deletes it.
+    pub confirm_delete: Option<u64>,
     pub providers: Vec<Provider>,
     pub routes: Vec<String>,
     pub models: HashMap<String, Vec<String>>,
@@ -502,6 +511,7 @@ pub fn parse_providers(v: &Value) -> (Vec<Provider>, Vec<String>) {
                 ready: reachable && !signed_out,
                 state: state.into(),
                 sessions: p["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "sessions")),
+                slash: p["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "slash")),
             }
         })
         .collect();
@@ -571,6 +581,7 @@ impl App {
             state_file: None,
             other_selected: None,
             pending_list: None,
+            confirm_delete: None,
             providers: vec![],
             routes: vec![],
             models: HashMap::new(),
@@ -1165,6 +1176,15 @@ impl App {
             }
             Ev::Info(m) => self.info(m),
             Ev::Error(e) => self.error(e),
+            Ev::Deleted { uid, res } => match res {
+                Ok(()) => {
+                    let title = self.sessions.iter().find(|s| s.uid == uid).map(|s| s.title.clone()).unwrap_or_default();
+                    self.remove_session(uid);
+                    self.save_state();
+                    self.info(format!("deleted \"{}\"", crate::client::one_line(&title, 40)));
+                }
+                Err(e) => self.error(format!("couldn't delete: {e}")),
+            },
         }
     }
 
@@ -1403,7 +1423,122 @@ impl App {
             "/quit" | "/exit" => self.quit = true,
             "/run" if !rest.is_empty() => self.run_beside(rest),
             "/run" => self.info("/run <prompt>: starts another session in this folder"),
+            "/clear" => self.clear(),
+            // anything else goes to the session's CLI, where it takes slash commands
+            _ if self.slash_ok() => self.pass_slash(line.trim().to_string(), None),
+            "/compact" => {
+                let (p, _) = self.shown_provider(self.session());
+                self.error(format!("{p} doesn't take slash commands"));
+            }
             _ => self.error(format!("unknown command {cmd} (/help lists them)")),
+        }
+    }
+
+    /// The selected session can take a slash command now: it has a task and its provider takes them.
+    fn slash_ok(&self) -> bool {
+        let s = self.session();
+        let (p, _) = self.shown_provider(s);
+        s.task_id.is_some() && self.providers.iter().any(|x| x.name == p && x.slash)
+    }
+
+    /// Send a slash command to the session's CLI, as a turn of its own.
+    fn pass_slash(&mut self, command: String, divider: Option<&str>) {
+        if self.session().active() {
+            return self.error("wait for this turn to end (or esc esc to stop it)");
+        }
+        let (c, tx) = (self.client.clone(), self.tx.clone());
+        let s = self.session_mut();
+        let Some(task) = s.task_id.clone() else { return };
+        s.items.push(Item::User(command.clone()));
+        if let Some(d) = divider {
+            s.items.push(Item::Divider(d.to_string()));
+        }
+        s.scroll = 0;
+        s.turn_started = Some(Instant::now());
+        s.last_tool = None;
+        s.footer = None;
+        s.state = "queued".into();
+        s.polling = true;
+        s.touch();
+        let uid = s.uid;
+        spawn(async move {
+            let res = async {
+                let (_, log_next) = read_to_end(&c, &task, "text").await?;
+                let (_, ev_next) = read_to_end(&c, &task, "events").await?;
+                c.call("slash", json!({"task_id": task, "command": command})).await?;
+                anyhow::Ok((log_next, ev_next))
+            }
+            .await
+            .map_err(err_text);
+            let _ = tx.send(Ev::Continued { uid, res });
+        });
+    }
+
+    /// /clear: the CLI clears its context where it can; elsewhere a fresh
+    /// session in the same folder, with the same provider and model.
+    fn clear(&mut self) {
+        let s = self.session();
+        if s.task_id.is_none() {
+            return self.info("nothing to clear: this session hasn't started");
+        }
+        if s.active() {
+            return self.error("wait for this turn to end (or esc esc to stop it)");
+        }
+        if self.slash_ok() {
+            return self.pass_slash("/clear".into(), Some("context cleared"));
+        }
+        let (p, m) = self.shown_provider(s);
+        let (cwd, mode) = (s.cwd.clone(), s.mode.clone());
+        let uid = self.new_draft(cwd);
+        if let Some(d) = self.by_uid(uid) {
+            d.provider = Some(p.clone());
+            d.model = Some(m).filter(|m| !m.is_empty());
+            d.mode = mode;
+        }
+        self.select(uid);
+        self.info(format!("{p} can't clear a session's context: this is a fresh session in the same folder"));
+    }
+
+    /// ctrl+d: ask, then delete the session in Relay (for every app).
+    fn ask_delete(&mut self) {
+        let s = self.session();
+        let uid = s.uid;
+        if self.confirm_delete == Some(uid) {
+            let Some(task) = s.task_id.clone() else { return };
+            self.confirm_delete = None;
+            let (c, tx) = (self.client.clone(), self.tx.clone());
+            spawn(async move {
+                let res = c.call("task_delete", json!({"task_id": task})).await.map(|_| ()).map_err(err_text);
+                let _ = tx.send(Ev::Deleted { uid, res });
+            });
+            return;
+        }
+        if s.active() {
+            return self.error("stop it first (esc esc), then ctrl+d");
+        }
+        if s.task_id.is_none() {
+            // a draft: nothing in Relay to delete
+            return self.remove_session(uid);
+        }
+        self.confirm_delete = Some(uid);
+    }
+
+    /// Take a session off the screen and select a neighbour in the same list.
+    fn remove_session(&mut self, uid: u64) {
+        let shown = self.shown();
+        let at = shown.iter().position(|&i| self.sessions[i].uid == uid);
+        let next = at.and_then(|k| shown.get(k + 1).or(k.checked_sub(1).and_then(|j| shown.get(j)))).map(|&i| self.sessions[i].uid);
+        if let Some(t) = self.sessions.iter().find(|s| s.uid == uid).and_then(|s| s.task_id.clone()) {
+            self.mine.remove(&t);
+        }
+        self.sessions.retain(|s| s.uid != uid);
+        if self.sessions.is_empty() || (next.is_none() && self.list == List::Sessions) {
+            let d = self.new_draft(self.launch_cwd.clone());
+            return self.select(d);
+        }
+        match next {
+            Some(n) => self.select(n),
+            None => self.set_list(List::Sessions),
         }
     }
 
@@ -1435,6 +1570,13 @@ impl App {
                 _ => self.sel = None,
             }
         }
+        // a pending delete: ctrl+d again deletes, esc keeps it, any other key drops the question
+        if self.confirm_delete.is_some() && !(ctrl && k.code == KeyCode::Char('d')) {
+            self.confirm_delete = None;
+            if k.code == KeyCode::Esc {
+                return;
+            }
+        }
         // global
         match (k.code, ctrl, alt) {
             (KeyCode::Char('c'), true, _) => {
@@ -1457,6 +1599,7 @@ impl App {
                 self.save_state();
                 return;
             }
+            (KeyCode::Char('d'), true, _) => return self.ask_delete(),
             (KeyCode::Char('t'), true, _) => {
                 return self.set_list(if self.list == List::Sessions { List::Headless } else { List::Sessions });
             }

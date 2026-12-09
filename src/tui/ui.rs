@@ -288,8 +288,19 @@ fn main_area(f: &mut Frame, app: &mut App, r: Rect) {
     let menu = app.menu();
     let input_lines = input_lines(app, r.width.saturating_sub(4) as usize);
     let input_h = input_lines.len().clamp(1, 6) as u16 + 2;
-    let menu_h = menu.len() as u16;
-    let [head, body, prompt, menu_r, foot] = Layout::vertical([Constraint::Length(3), Constraint::Min(3), Constraint::Length(input_h), Constraint::Length(menu_h), Constraint::Length(1)]).areas(r);
+    // the menu ends with a hint when other /commands go to the session's CLI
+    let hint = !menu.is_empty();
+    let menu_h = menu.len() as u16 + hint as u16;
+    let confirm_h = if app.confirm_delete == Some(s.uid) { 3 } else { 0 };
+    let [head, body, confirm, prompt, menu_r, foot] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(confirm_h),
+        Constraint::Length(input_h),
+        Constraint::Length(menu_h),
+        Constraint::Length(1),
+    ])
+    .areas(r);
 
     // header
     let title = if s.state == "draft" && s.resume.is_none() { "New session".to_string() } else { s.title.clone() };
@@ -308,6 +319,24 @@ fn main_area(f: &mut Frame, app: &mut App, r: Rect) {
         Overlay::None if s.state == "draft" && s.items.is_empty() && s.resume.is_none() => welcome(f, app, body),
         Overlay::None => chat(f, app, body),
         _ => overlay(f, app, body),
+    }
+
+    // ctrl+d asked: delete it for good?
+    if confirm_h > 0 {
+        let block = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(fg(ERR));
+        let inner = block.inner(confirm);
+        f.render_widget(block, confirm);
+        let keys_w = 30u16;
+        let title = trunc(&s.title, (inner.width as usize).saturating_sub(keys_w as usize + 44).max(8));
+        let l = Line::from(vec![
+            Span::styled(" Delete ", bold(ERR)),
+            Span::styled(format!("\"{title}\""), bold(TEXT)),
+            Span::styled("? ", bold(ERR)),
+            Span::styled("Erased for every app, for good.", fg(MUTED)),
+        ]);
+        f.render_widget(Paragraph::new(l), inner);
+        let kr = Rect { x: inner.x + inner.width.saturating_sub(keys_w), width: keys_w.min(inner.width), ..inner };
+        f.render_widget(Paragraph::new(keys(&[("ctrl+d", "delete"), ("esc", "keep it")])), kr);
     }
 
     // prompt
@@ -332,6 +361,13 @@ fn main_area(f: &mut Frame, app: &mut App, r: Rect) {
         }
         let l = Line::from(vec![Span::raw(" "), Span::styled(pad(c.name, 12), if sel { bold(ACCENT) } else { fg(TEXT) }), Span::styled(c.about, if sel { fg(TEXT) } else { fg(MUTED) })]);
         f.render_widget(Paragraph::new(l), row);
+    }
+    if hint {
+        let (p, _) = app.shown_provider(&s);
+        let takes = app.providers.iter().any(|x| x.name == p && x.slash);
+        let text = if takes { format!(" any other /command goes to the session's CLI ({p} here)") } else { format!(" {p} doesn't take slash commands: /clear starts a fresh session here") };
+        let row = Rect { y: menu_r.y + menu.len() as u16, height: 1, ..menu_r };
+        f.render_widget(Paragraph::new(Span::styled(text, fg(DIM))), row);
     }
 
     // footer
@@ -483,6 +519,10 @@ fn chat_lines(app: &App, s: &Session, w: usize) -> Vec<Line<'static>> {
             Item::Tool { name, arg } => out.push(Line::from(vec![Span::styled("● ", fg(ACCENT)), Span::styled(name.clone(), bold(TEXT)), Span::styled(format!(" {}", trunc(arg, w.saturating_sub(name.len() + 3))), fg(MUTED))])),
             Item::Answer(t) => out.extend(md::answer(t, w, Span::styled("● ", fg(TEXT)))),
             Item::Note(t) => out.push(Line::from(Span::styled(format!("  {t}"), fg(DIM)))),
+            Item::Divider(t) => {
+                let side = w.saturating_sub(width(t) + 2) / 2;
+                out.push(Line::from(vec![Span::styled("─".repeat(side), fg(BORDER)), Span::styled(format!(" {t} "), fg(DIM)), Span::styled("─".repeat(side), fg(BORDER))]));
+            }
             Item::Error(t) => out.extend(md::wrap(&[(t.clone(), fg(ERR))], w, &[Span::styled("✗ ", fg(ERR))], &[Span::raw("  ")])),
         }
     }
@@ -592,6 +632,7 @@ fn help(f: &mut Frame, r: Rect) {
         ("ctrl+g", "git"),
         ("ctrl+b", "sidebar: extended, small, hidden"),
         ("ctrl+t", "your sessions or headless ones"),
+        ("ctrl+d", "delete the session in Relay (asks first)"),
         ("esc esc", "stop the running turn"),
         ("shift+enter", "new line"),
         ("pgup pgdn, wheel", "scroll"),

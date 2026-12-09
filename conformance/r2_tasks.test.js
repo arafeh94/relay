@@ -401,3 +401,29 @@ test('lowered_mode_is_reported_while_running', async (t) => {
   const { value: log } = await h.call('task_log', { task_id: id });
   assert.ok(log.text.includes('mode allow was requested; fj runs with auto (its max is auto)'), j(log));
 });
+
+test('task_delete_erases_a_task', async (t) => {
+  const h = await harness(t);
+  // a running task is refused
+  const busy = await start(h, { prompt: 'SLEEP:30', cwd: cwd(), provider: 'fj' });
+  await waitState(h, busy, ['running'], 15);
+  let { ok, value: v } = await h.call('task_delete', { task_id: busy });
+  assert.ok(!ok && j(v).includes('cancel it first'), j(v));
+  await h.call('cancel', { task_id: busy });
+
+  // a finished one goes, with its turns, its folder and its listing
+  const id = await start(h, { prompt: 'hello', cwd: cwd(), provider: 'fj' });
+  await h.call('task_result', { task_id: id, wait_s: 30 });
+  const dir = path.join(h.home, 'tasks', id);
+  assert.ok(fs.existsSync(dir), 'the task has a folder');
+  ({ ok, value: v } = await h.call('task_delete', { task_id: id }));
+  assert.ok(ok, j(v));
+  assert.deepEqual(v.deleted, [id]);
+  assert.ok(!fs.existsSync(dir), 'its folder is gone');
+  ({ ok } = await h.call('task_status', { task_id: id }));
+  assert.ok(!ok, 'unknown afterwards');
+  const { value: list } = await h.call('tasks', {});
+  assert.ok(!list.some((x) => x.task_id === id), j(list));
+  ({ ok } = await h.call('task_delete', { task_id: id }));
+  assert.ok(!ok, 'deleting twice fails');
+});

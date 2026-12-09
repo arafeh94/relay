@@ -130,3 +130,86 @@ async fn sessions_stream_continue_and_switch() {
     assert!(s.contains("from elsewhere") && s.contains("by test"), "{s}");
     assert!(!s.contains("hello world"), "own sessions stay in the other list: {s}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_slash_commands_and_delete() {
+    // fs takes slash commands, fj doesn't
+    let h = H::start(&[("fj", json_provider("fj", &[], "")), ("fs", json_provider("fs", &[], "[slash]\nmode = \"prompt\"\n"))], "").await;
+    let client = Arc::new(relay::client::Client::connect_to(&h.base, &h.key).await.unwrap());
+    let cwd = tmpdir("tui-clear").display().to_string();
+    let mut d = Driver::new(client, &cwd);
+    assert!(d.pump_until(10, |a| a.providers.len() == 2).await, "providers load");
+    let done = |a: &relay::tui::App| a.session().state == "done";
+
+    // a session on fs: /clear goes to its CLI, with a divider
+    d.app.session_mut().provider = Some("fs".into());
+    d.typed("hello");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.pump_until(30, done).await);
+    let first = d.app.selected;
+    d.typed("/clear");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.pump_until(30, |a| done(a) && a.session().items.iter().any(|i| matches!(i, relay::tui::Item::Answer(t) if t.contains("/clear")))).await, "the CLI got /clear");
+    assert_eq!(d.app.selected, first, "same session");
+    let s = d.render(140, 34);
+    assert!(s.contains("context cleared"), "{s}");
+    // an unknown /command goes to the CLI too
+    d.typed("/compact");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.pump_until(30, |a| done(a) && a.session().items.iter().any(|i| matches!(i, relay::tui::Item::Answer(t) if t.contains("/compact")))).await, "the CLI got /compact");
+
+    // on fj (no slash commands), /clear opens a fresh session in the same folder
+    d.key(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    d.key(KeyCode::Enter, NONE);
+    d.app.session_mut().provider = Some("fj".into());
+    d.typed("hi");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.pump_until(30, done).await);
+    let fj = d.app.selected;
+    d.typed("/clear");
+    d.key(KeyCode::Enter, NONE);
+    assert_ne!(d.app.selected, fj, "a fresh session");
+    assert_eq!(d.app.session().state, "draft");
+    assert_eq!(d.app.session().provider.as_deref(), Some("fj"));
+    assert_eq!(d.app.session().cwd, cwd);
+    d.typed("/compact");
+    d.key(KeyCode::Enter, NONE);
+    let s = d.render(140, 34);
+    assert!(s.contains("unknown command /compact") || s.contains("doesn't take slash commands"), "{s}");
+
+    // ctrl+d on a draft just drops it
+    let draft = d.app.selected;
+    d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(!d.app.sessions.iter().any(|s| s.uid == draft), "draft gone");
+
+    // a session asks first; esc keeps it
+    d.click(Hit::Session(fj));
+    assert!(d.pump_until(10, |a| a.session().loaded).await);
+    d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    let s = d.render(140, 34);
+    assert!(s.contains("Erased for every app, for good.") && s.contains("ctrl+d delete"), "{s}");
+    d.key(KeyCode::Esc, NONE);
+    assert!(d.app.confirm_delete.is_none());
+    assert!(d.app.sessions.iter().any(|s| s.uid == fj));
+    // ctrl+d twice deletes it in Relay
+    let task = d.app.session().task_id.clone().unwrap();
+    d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(d.pump_until(10, |a| !a.sessions.iter().any(|s| s.uid == fj)).await, "removed from the screen");
+    let (ok, _) = h.call("task_status", serde_json::json!({"task_id": task})).await;
+    assert!(!ok, "gone from Relay");
+    let s = d.render(140, 34);
+    assert!(s.contains("deleted \"hi\""), "{s}");
+
+    // a running session is refused
+    d.click(Hit::Session(first));
+    d.typed("SLEEP:20");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.pump_until(10, |a| a.session().state == "running").await);
+    d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(d.app.confirm_delete.is_none());
+    let s = d.render(140, 34);
+    assert!(s.contains("stop it first"), "{s}");
+    let t = d.app.session().task_id.clone().unwrap();
+    h.call("cancel", serde_json::json!({"task_id": t})).await;
+}

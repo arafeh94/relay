@@ -173,6 +173,14 @@ impl Db {
     pub fn task_get(&self, id: &str) -> anyhow::Result<Option<TaskRow>> {
         self.with(|c| c.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"), params![id], task_from).optional())
     }
+    /// Erase a task's rows: the task, its turns and its permission decisions.
+    pub fn task_delete(&self, id: &str) -> anyhow::Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM decisions WHERE task_id = ?1", params![id])?;
+            c.execute("DELETE FROM turns WHERE task_id = ?1", params![id])?;
+            c.execute("DELETE FROM tasks WHERE id = ?1", params![id]).map(|_| ())
+        })
+    }
     pub fn task_set(&self, id: &str, col: &str, val: Option<&str>) -> anyhow::Result<()> {
         self.with(|c| {
             c.execute(&format!("UPDATE tasks SET {col} = ?1, updated = ?2 WHERE id = ?3"), params![val, crate::db::now(), id])

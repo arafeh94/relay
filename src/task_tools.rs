@@ -486,6 +486,33 @@ impl RelayServer {
         to_json(json!({"task_id": row.id, "discarded": true}))
     }
 
+    #[tool(description = "Delete a task for good, with its continuations: turns, logs, permission decisions and worktree (its changes are dropped). Refused while any of them runs.")]
+    async fn task_delete(&self, Parameters(a): Parameters<TaskId>) -> Result<String, String> {
+        let row = get_row(&self.app, &a.task_id)?;
+        // the task and every continuation below it
+        let mut all = vec![row];
+        let mut i = 0;
+        while i < all.len() {
+            let kids = self.app.db.task_children(&all[i].id).unwrap_or_default();
+            all.extend(kids);
+            i += 1;
+        }
+        if let Some(r) = all.iter().find(|r| ACTIVE.contains(&r.state.as_str())) {
+            return Err(format!("task {} is {}; cancel it first", r.id, r.state));
+        }
+        let mut deleted = Vec::new();
+        for r in all.iter().rev() {
+            if let (Some(wt), Some(branch), Some(repo)) = (r.worktree.clone(), r.branch.clone(), r.repo.clone()) {
+                let _ = tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch)).await;
+            }
+            self.app.db.task_delete(&r.id).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_dir_all(self.app.paths.task_dir(&r.id));
+            deleted.push(r.id.clone());
+        }
+        deleted.reverse();
+        to_json(json!({"deleted": deleted}))
+    }
+
     #[tool(description = "Every permission decision of a task (audit): tool, input, answer, who answered.")]
     async fn task_decisions(&self, Parameters(a): Parameters<TaskId>) -> Result<String, String> {
         to_json(self.app.db.decisions(&a.task_id).map_err(|e| e.to_string())?)

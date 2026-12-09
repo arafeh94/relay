@@ -398,6 +398,29 @@ export function register(t: Tools, app: App): void {
     return toJson({ task_id: row.id, discarded: true });
   });
 
+  t.add('task_delete', async (a: { task_id: string }) => {
+    const row = getRow(app, a.task_id);
+    // the task and every continuation below it
+    const all = [row];
+    for (let i = 0; i < all.length; i++) all.push(...safe(() => tasks.taskChildren(app.db, all[i].id), []));
+    const busy = all.find((r) => ACTIVE.includes(r.state));
+    if (busy) throw new Error(`task ${busy.id} is ${busy.state}; cancel it first`);
+    const deleted: string[] = [];
+    for (const r of [...all].reverse()) {
+      if (r.worktree !== null && r.branch !== null && r.repo !== null) {
+        try {
+          await changes.worktreeDiscard(r.repo, r.worktree, r.branch);
+        } catch {
+          // the worktree may be gone already
+        }
+      }
+      tasks.taskDelete(app.db, r.id);
+      fs.rmSync(app.paths.taskDir(r.id), { recursive: true, force: true });
+      deleted.push(r.id);
+    }
+    return toJson({ deleted: deleted.reverse() });
+  });
+
   t.add('task_decisions', async (a: { task_id: string }) => toJson(tasks.decisions(app.db, a.task_id)));
 }
 

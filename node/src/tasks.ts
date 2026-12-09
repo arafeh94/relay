@@ -143,6 +143,12 @@ export function taskList(db: Db, state: string | null, limit: number): TaskRow[]
       : `SELECT ${TASK_COLS} FROM tasks WHERE ?1 IS NULL ORDER BY created DESC LIMIT ?2`;
   return db.all<any>(sql, state, limit).map(taskFrom);
 }
+/** Erase a task's rows: the task, its turns and its permission decisions. */
+export function taskDelete(db: Db, id: string): void {
+  db.run('DELETE FROM decisions WHERE task_id = ?1', id);
+  db.run('DELETE FROM turns WHERE task_id = ?1', id);
+  db.run('DELETE FROM tasks WHERE id = ?1', id);
+}
 export function taskChildren(db: Db, id: string): TaskRow[] {
   return db.all<any>(`SELECT ${TASK_COLS} FROM tasks WHERE parent = ?1 ORDER BY created`, id).map(taskFrom);
 }
