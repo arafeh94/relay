@@ -120,6 +120,13 @@ async fn sessions_stream_continue_and_switch() {
     let (_, v) = h.call("run_task", serde_json::json!({"prompt": "from elsewhere", "provider": "fj", "cwd": cwd})).await;
     let other = v["task_id"].as_str().unwrap().to_string();
     assert!(d.pump_until(10, |a| a.sessions.iter().any(|s| s.task_id.as_deref() == Some(other.as_str()))).await, "picked up by the refresh");
+    // ...as headless: not in this terminal's list, under [headless]
     let s = d.render(140, 34);
-    assert!(s.contains("from elsewhere"), "{s}");
+    assert!(!s.contains("from elsewhere") && s.contains("[headless]"), "{s}");
+    d.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    assert_eq!(d.app.list, relay::tui::List::Headless);
+    assert!(d.pump_until(10, |a| a.session().caller.is_some()).await, "who started it");
+    let s = d.render(140, 34);
+    assert!(s.contains("from elsewhere") && s.contains("by test"), "{s}");
+    assert!(!s.contains("hello world"), "own sessions stay in the other list: {s}");
 }

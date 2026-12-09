@@ -226,7 +226,7 @@ export function register(t: Tools, app: App): void {
     const last = ts[ts.length - 1];
     return toJson({
       task_id: row.id, state: row.state, provider: row.provider, model: row.model, mode: row.mode, mode_requested: row.mode_req,
-      cwd: row.cwd, branch: row.branch, session: row.session, parent: row.parent, children,
+      cwd: row.cwd, branch: row.branch, session: row.session, parent: row.parent, children, caller: row.caller,
       elapsed_s: elapsed, turns: ts.length, turn_state: last ? last.state : null,
       queue_position: position, context: contextMeter(app, row, ts),
       pending_question: pending, error: row.error,

@@ -276,7 +276,7 @@ impl RelayServer {
         let last = turns.last();
         to_json(json!({
             "task_id": row.id, "state": row.state, "provider": row.provider, "model": row.model, "mode": row.mode, "mode_requested": row.mode_req,
-            "cwd": row.cwd, "branch": row.branch, "session": row.session, "parent": row.parent, "children": children,
+            "cwd": row.cwd, "branch": row.branch, "session": row.session, "parent": row.parent, "children": children, "caller": row.caller,
             "elapsed_s": elapsed, "turns": turns.len(), "turn_state": last.map(|t| &t.state),
             "queue_position": position, "context": context_meter(&self.app, &row, &turns),
             "pending_question": pending, "error": row.error,

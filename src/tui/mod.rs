@@ -54,6 +54,8 @@ pub struct Session {
     pub queued: Vec<String>,
     pub question: Option<String>,
     pub turn_started: Option<Instant>,
+    /// Who started it (the key name), for headless sessions.
+    pub caller: Option<String>,
     /// Place in the provider's line while queued (1 = next).
     pub queue_pos: Option<u64>,
     pub last_tool: Option<String>,
@@ -85,6 +87,7 @@ impl Session {
             queued: vec![],
             question: None,
             turn_started: None,
+            caller: None,
             queue_pos: None,
             last_tool: None,
             tool_ids: HashSet::new(),
@@ -240,6 +243,82 @@ pub enum Ev {
     Error(String),
 }
 
+/// Ctrl+B cycles the sidebar through these.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarSize {
+    #[default]
+    Extended,
+    Small,
+    Hidden,
+}
+
+impl SidebarSize {
+    pub fn next(self) -> SidebarSize {
+        match self {
+            SidebarSize::Extended => SidebarSize::Small,
+            SidebarSize::Small => SidebarSize::Hidden,
+            SidebarSize::Hidden => SidebarSize::Extended,
+        }
+    }
+}
+
+/// Which sessions the sidebar lists: the ones started from this terminal, or
+/// the ones other apps started through Relay.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum List {
+    #[default]
+    Sessions,
+    Headless,
+}
+
+/// What the terminal remembers between runs (terminal.json in Relay's folder).
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Remembered {
+    #[serde(default)]
+    pub sidebar: SidebarSize,
+    #[serde(default)]
+    pub list: List,
+    /// Tasks started from a relay terminal (the rest are headless).
+    #[serde(default)]
+    pub tasks: Vec<String>,
+}
+
+impl Remembered {
+    pub fn load(file: &std::path::Path) -> Remembered {
+        std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Save, keeping task ids another terminal added meanwhile.
+    pub fn save(&self, file: &std::path::Path) {
+        let mut tasks = Remembered::load(file).tasks;
+        for t in &self.tasks {
+            if !tasks.contains(t) {
+                tasks.push(t.clone());
+            }
+        }
+        let skip = tasks.len().saturating_sub(2000);
+        let out = Remembered { sidebar: self.sidebar, list: self.list, tasks: tasks.split_off(skip) };
+        if let Ok(t) = serde_json::to_string_pretty(&out) {
+            let _ = std::fs::write(file, t);
+        }
+    }
+}
+
+/// The file the terminal keeps its choices and own tasks in.
+pub fn state_file(paths: &Paths) -> std::path::PathBuf {
+    paths.root.join("terminal.json")
+}
+
+/// Note a task the relay terminal (screen or commands) started.
+pub fn remember_task(paths: &Paths, task: &str) {
+    let file = state_file(paths);
+    let mut r = Remembered::load(&file);
+    r.tasks = vec![task.to_string()];
+    r.save(&file);
+}
+
 pub struct App {
     pub client: Arc<Client>,
     pub tx: UnboundedSender<Ev>,
@@ -252,7 +331,16 @@ pub struct App {
     hist_pos: Option<usize>,
     pub menu_sel: usize,
     pub overlay: Overlay,
-    pub sidebar: bool,
+    pub sidebar: SidebarSize,
+    pub list: List,
+    /// Tasks started from a relay terminal.
+    pub mine: HashSet<String>,
+    /// Where the sidebar choices and own tasks are kept (none in tests).
+    pub state_file: Option<std::path::PathBuf>,
+    /// The selection in the other list, to come back to.
+    other_selected: Option<u64>,
+    /// The remembered list, shown once the tasks are in.
+    pub pending_list: Option<List>,
     pub providers: Vec<Provider>,
     pub routes: Vec<String>,
     pub models: HashMap<String, Vec<String>>,
@@ -286,6 +374,8 @@ pub enum Hit {
     NewSession,
     /// The "↓ N more" badge: back to the end of the chat.
     End,
+    /// Show this list in the sidebar.
+    List(List),
 }
 
 // ---------- background jobs ----------
@@ -475,7 +565,12 @@ impl App {
             hist_pos: None,
             menu_sel: 0,
             overlay: Overlay::None,
-            sidebar: true,
+            sidebar: SidebarSize::Extended,
+            list: List::Sessions,
+            mine: HashSet::new(),
+            state_file: None,
+            other_selected: None,
+            pending_list: None,
             providers: vec![],
             routes: vec![],
             models: HashMap::new(),
@@ -549,6 +644,12 @@ impl App {
 
     fn select(&mut self, uid: u64) {
         self.selected = uid;
+        // the sidebar shows the list the session belongs to
+        let list = if self.is_mine(self.session()) { List::Sessions } else { List::Headless };
+        if list != self.list {
+            self.list = list;
+            self.save_state();
+        }
         self.overlay = Overlay::None;
         self.dirty = true;
         self.ensure_loaded();
@@ -556,14 +657,52 @@ impl App {
     }
 
     fn move_selection(&mut self, delta: i64) {
-        let i = self.sessions.iter().position(|s| s.uid == self.selected).unwrap_or(0) as i64;
-        let n = self.sessions.len() as i64;
+        let shown = self.shown();
+        let n = shown.len() as i64;
         if n == 0 {
             return;
         }
+        let i = shown.iter().position(|&k| self.sessions[k].uid == self.selected).map(|i| i as i64).unwrap_or(if delta > 0 { -1 } else { 0 });
         let j = (i + delta).rem_euclid(n) as usize;
-        let uid = self.sessions[j].uid;
+        let uid = self.sessions[shown[j]].uid;
         self.select(uid);
+    }
+
+    /// Started from a relay terminal (drafts too), as opposed to headless.
+    pub fn is_mine(&self, s: &Session) -> bool {
+        s.task_id.as_ref().is_none_or(|t| self.mine.contains(t))
+    }
+
+    /// Indexes of the sessions in the sidebar's list.
+    pub fn shown(&self) -> Vec<usize> {
+        let want = self.list == List::Sessions;
+        (0..self.sessions.len()).filter(|&i| self.is_mine(&self.sessions[i]) == want).collect()
+    }
+
+    pub fn set_list(&mut self, list: List) {
+        if self.list == list {
+            return;
+        }
+        let back = self.other_selected.replace(self.selected);
+        self.list = list;
+        let shown = self.shown();
+        let pick = back.filter(|u| shown.iter().any(|&k| self.sessions[k].uid == *u)).or_else(|| shown.first().map(|&k| self.sessions[k].uid));
+        match pick {
+            Some(uid) => self.select(uid),
+            None if list == List::Sessions => {
+                let uid = self.new_draft(self.launch_cwd.clone());
+                self.select(uid);
+            }
+            None => self.info("no headless sessions: other apps haven't started any through Relay"),
+        }
+        self.save_state();
+        self.dirty = true;
+    }
+
+    fn save_state(&self) {
+        if let Some(f) = &self.state_file {
+            Remembered { sidebar: self.sidebar, list: self.list, tasks: self.mine.iter().cloned().collect() }.save(f);
+        }
     }
 
     // ---------- loading ----------
@@ -799,6 +938,9 @@ impl App {
                 }
                 // newest first, drafts on top
                 self.sessions.sort_by(|a, b| (b.state == "draft").cmp(&(a.state == "draft")).then(b.created.cmp(&a.created)));
+                if let Some(l) = self.pending_list.take() {
+                    self.set_list(l);
+                }
             }
             Ev::TaskRows(rows) => {
                 if let Overlay::Tasks(t) = &mut self.overlay {
@@ -817,6 +959,9 @@ impl App {
                         if s.cwd.is_empty() {
                             s.cwd = cwd.clone();
                             s.touch();
+                        }
+                        if s.caller.is_none() {
+                            s.caller = r["caller"].as_str().map(String::from);
                         }
                     }
                     if !self.git.contains_key(&cwd) {
@@ -854,6 +999,12 @@ impl App {
                 // the tasks refresh may have listed this task already
                 if let Some(id) = res.as_ref().ok().and_then(|v| v["task_id"].as_str()) {
                     self.sessions.retain(|s| s.uid == uid || s.task_id.as_deref() != Some(id));
+                }
+                if let Some(id) = res.as_ref().ok().and_then(|v| v["task_id"].as_str()) {
+                    self.mine.insert(id.to_string());
+                    if let Some(f) = &self.state_file {
+                        Remembered { sidebar: self.sidebar, list: self.list, tasks: vec![id.to_string()] }.save(f);
+                    }
                 }
                 let Some(s) = self.by_uid(uid) else { return };
                 match res {
@@ -1302,8 +1453,12 @@ impl App {
             }
             (KeyCode::Char('n'), true, _) => return self.open_new(false),
             (KeyCode::Char('b'), true, _) => {
-                self.sidebar = !self.sidebar;
+                self.sidebar = self.sidebar.next();
+                self.save_state();
                 return;
+            }
+            (KeyCode::Char('t'), true, _) => {
+                return self.set_list(if self.list == List::Sessions { List::Headless } else { List::Sessions });
             }
             (KeyCode::Char('g'), true, _) => return self.open_git(false),
             (KeyCode::Up, _, true) => return self.move_selection(-1),
@@ -1736,6 +1891,7 @@ impl App {
                     Some(Hit::Session(uid)) => self.select(uid),
                     Some(Hit::NewSession) => self.open_new(false),
                     Some(Hit::End) => self.session_mut().scroll = 0,
+                    Some(Hit::List(l)) => self.set_list(l),
                     None => {}
                 }
             }
@@ -1879,6 +2035,12 @@ pub async fn run(paths: &Paths) -> Result<()> {
     let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
     let (tx, mut rx) = unbounded_channel();
     let mut app = App::new(client.clone(), tx.clone(), cwd.clone());
+    let file = state_file(paths);
+    let remembered = Remembered::load(&file);
+    app.sidebar = remembered.sidebar;
+    app.mine = remembered.tasks.into_iter().collect();
+    app.pending_list = Some(remembered.list);
+    app.state_file = Some(file);
     {
         let (c, tx) = (client.clone(), tx.clone());
         spawn(async move {
@@ -2019,8 +2181,13 @@ mod tests {
         for i in 0..25u64 {
             let mut o = mk(10 + i, &format!("You are building a widget for Crew {i}"), "C:\\Users\\A\\Downloads", "done");
             o.created = (chrono::Utc::now() - chrono::Duration::hours(20 + i as i64 * 10)).to_rfc3339();
+            // the even ones were started here, the odd ones by Crew (headless)
+            if i % 2 == 1 {
+                o.caller = Some("crew".into());
+            }
             app.sessions.push(o);
         }
+        app.mine = app.sessions.iter().filter(|s| s.caller.is_none()).filter_map(|s| s.task_id.clone()).collect();
         app
     }
 
@@ -2062,6 +2229,40 @@ mod tests {
         let row = s.lines().position(|l| l.starts_with("▌✓ You are building"));
         assert!(row.is_some_and(|y| y < 31), "selected row visible: {s}");
         assert!(s.lines().any(|l| l.starts_with("▌  Downloads")), "its folder line: {s}");
+        assert!(!s.contains("Crew 1 "), "headless ones are not in this list: {s}");
+        // in a git folder every session shows its branch, not just the selected one
+        app.selected = 2;
+        let s = shot("git lines", &mut app);
+        assert!(s.lines().any(|l| l.starts_with("   crew  ⎇ main")), "{s}");
+
+        // the headless list
+        app.list = List::Headless;
+        app.selected = 11;
+        let s = shot("headless", &mut app);
+        assert!(s.contains("Headless") && s.contains("[sessions]") && s.contains("by crew"), "{s}");
+        assert!(s.contains("headless · started by crew through Relay"), "{s}");
+        assert!(!s.contains("Restart refuses"), "{s}");
+
+        // small: chips with initials, S/H on top
+        app.sidebar = SidebarSize::Small;
+        let s = shot("small headless", &mut app);
+        assert!(s.lines().next().unwrap().starts_with(" S H") && s.contains(" YA "), "{s}");
+        app.list = List::Sessions;
+        app.selected = 2;
+        let s = shot("small", &mut app);
+        assert!(s.contains(" RR ●") && s.contains(" +  "), "{s}");
+        // a click on H shows the headless list, on S the sessions again
+        let h = app.hits.iter().find(|(_, h)| *h == Hit::List(List::Headless)).unwrap().0;
+        app.on_mouse(crossterm::event::MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: h.x, row: h.y, modifiers: KeyModifiers::NONE });
+        assert_eq!(app.list, List::Headless);
+        assert!(!app.is_mine(app.session()), "a headless session is selected");
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!((app.list, app.selected), (List::Sessions, 2), "ctrl+t goes back to where it was");
+        // ctrl+b cycles extended -> small -> hidden -> extended
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.sidebar, SidebarSize::Hidden);
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.sidebar, SidebarSize::Extended);
         app.selected = 2;
         app.input = "/".into();
         let s = shot("commands", &mut app);
@@ -2125,7 +2326,7 @@ mod tests {
         }
         app.selected = 2;
         app.overlay = Overlay::None;
-        app.sidebar = false;
+        app.sidebar = SidebarSize::Hidden;
         let s = shot("no sidebar", &mut app);
         assert!(!s.contains("Sessions  "), "{s}");
         if let Ok(p) = std::env::var("RELAY_TUI_SNAPSHOT") {

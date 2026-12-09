@@ -54,6 +54,7 @@ test('run_result_log_and_list', async (t) => {
   const { value: st } = await h.call('task_status', { task_id: id });
   assert.equal(st.context.used, 7 + 1000 + 10, j(st));
   assert.equal(st.context.window, null);
+  assert.equal(st.caller, 'test', 'who started it: the key name');
   const { value: list } = await h.call('tasks', {});
   assert.ok(list.some((x) => x.task_id === id));
 });

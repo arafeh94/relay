@@ -36,6 +36,9 @@ impl ClientHandler for Handler {
 pub struct Client {
     svc: RunningService<RoleClient, Handler>,
     handler: Handler,
+    /// This user's Relay folder, when connected through it: tasks started
+    /// from the terminal are noted there (the rest show as headless).
+    pub home: Option<Paths>,
 }
 
 impl Client {
@@ -46,14 +49,23 @@ impl Client {
         let exe = paths.root.join("bin").join("relay.exe");
         let exe = if exe.exists() { exe } else { std::env::current_exe()? };
         crate::shim::ensure_service_with(&base, &exe).await?;
-        Self::connect_to(&base, key.trim()).await
+        let mut c = Self::connect_to(&base, key.trim()).await?;
+        c.home = Some(paths.clone());
+        Ok(c)
+    }
+
+    /// Note a task this terminal started.
+    pub fn mine(&self, task: &str) {
+        if let Some(p) = &self.home {
+            crate::tui::remember_task(p, task);
+        }
     }
 
     pub async fn connect_to(base: &str, key: &str) -> Result<Client> {
         let handler = Handler::default();
         let t = StreamableHttpClientTransport::from_config(StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(key.to_string()));
         let svc = handler.clone().serve(t).await.with_context(|| format!("can't connect to Relay at {base}"))?;
-        Ok(Client { svc, handler })
+        Ok(Client { svc, handler, home: None })
     }
 
     /// Call a tool. A tool error comes back as Err with the tool's message.
@@ -427,6 +439,7 @@ pub async fn ask(c: &Client, prompt: String, target: Target, cwd: Option<String>
 pub async fn run(c: &Client, prompt: String, target: Target, cwd: String, isolate: bool, follow: bool, as_json: bool) -> Result<()> {
     let args = target.into_json(json!({"prompt": prompt, "cwd": cwd, "isolate": if isolate { json!(true) } else { Value::Null }}));
     let v = c.call("run_task", args).await?;
+    c.mine(s(&v["task_id"]));
     if as_json && !follow {
         return print_json(&v);
     }
@@ -503,6 +516,7 @@ pub async fn cont(c: &Client, id: &str, prompt: String, as_json: bool) -> Result
 /// terminal too); it becomes a task, followed like `relay run -f`.
 pub async fn resume(c: &Client, provider: &str, session: &str, prompt: String, cwd: Option<String>, mode: Option<String>, as_json: bool) -> Result<()> {
     let v = c.call("resume_session", json!({"provider": provider, "session": session, "prompt": prompt, "cwd": cwd, "mode": mode})).await?;
+    c.mine(s(&v["task_id"]));
     if as_json {
         return print_json(&v);
     }
