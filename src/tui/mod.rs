@@ -1183,6 +1183,7 @@ impl App {
                     self.save_state();
                     self.info(format!("deleted \"{}\"", crate::client::one_line(&title, 40)));
                 }
+                Err(e) if e.contains("tool not found") => self.error("this Relay service can't delete sessions yet: it can once the new version is installed"),
                 Err(e) => self.error(format!("couldn't delete: {e}")),
             },
         }
@@ -1517,8 +1518,12 @@ impl App {
             return self.error("stop it first (esc esc), then ctrl+d");
         }
         if s.task_id.is_none() {
-            // a draft: nothing in Relay to delete
-            return self.remove_session(uid);
+            // a draft: nothing in Relay to delete; an empty one has nothing at all
+            if s.items.is_empty() && self.shown().len() <= 1 {
+                return self.info("nothing to delete: this session hasn't started (pick one in the sidebar)");
+            }
+            self.remove_session(uid);
+            return self.info("dropped the unsent session");
         }
         self.confirm_delete = Some(uid);
     }
