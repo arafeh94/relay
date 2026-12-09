@@ -28,4 +28,5 @@ pub mod tasks;
 pub mod template;
 pub mod testprov;
 pub mod tools;
+pub mod tui;
 pub mod userpath;

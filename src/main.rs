@@ -3,13 +3,18 @@ use clap::{Parser, Subcommand};
 use relay::paths::Paths;
 
 #[derive(Parser)]
-#[command(name = "relay", version = concat!(env!("CARGO_PKG_VERSION"), " (rust)"), about = "Relay: any LLM agent CLI on this PC through one MCP server")]
+#[command(
+    name = "relay",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (rust)"),
+    about = "Relay: any LLM agent CLI on this PC through one MCP server",
+    long_about = "Relay: any LLM agent CLI on this PC through one MCP server.\n\nRun `relay` alone for the chat screen: sessions in a sidebar, each in its own folder with its git state."
+)]
 struct Cli {
     /// Print the tool's JSON instead of text (client commands)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 /// Who answers: a provider (and model), or a route; and the permission mode.
@@ -224,14 +229,21 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = Paths::from_env();
     let json = cli.json;
-    if is_client(&cli.cmd) {
-        if let Err(e) = client_cmd(cli.cmd, &paths, json).await {
+    let Some(cmd) = cli.cmd else {
+        if let Err(e) = relay::tui::run(&paths).await {
+            eprintln!("relay: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    };
+    if is_client(&cmd) {
+        if let Err(e) = client_cmd(cmd, &paths, json).await {
             eprintln!("relay: {e:#}");
             std::process::exit(1);
         }
         return Ok(());
     }
-    match cli.cmd {
+    match cmd {
         Cmd::Serve => {
             relay::install::init_data(&paths)?;
             init_logging(&paths);

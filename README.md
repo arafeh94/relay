@@ -294,6 +294,14 @@ relay test <provider>                 relay mcp-config
 relay --version                       # names the runtime: "relay 0.2.0 (rust)"
 ```
 
+**The chat screen (Rust runtime).** Type `relay` alone in a folder: a chat like Claude Code's, on any provider.
+Every conversation is a Relay task (a real provider session) in its own folder, listed in a sidebar: click one
+(or `alt+↑/↓`) to switch. Each shows its folder's git branch, ahead/behind and changed files; `/git` (`ctrl+g`)
+opens branches, changes with diffs, log and worktrees. `ctrl+n` starts a session in another folder (or in a new git
+worktree), or resumes one started in a terminal. `/provider` picks provider and model, `/tasks` lists every task,
+`/help` the rest. Answers stream in, tool steps show one line each, permission questions are answered in place,
+`esc esc` stops a turn, and leaving (`ctrl+c` twice) keeps sessions running in Relay.
+
 **From the terminal (Rust runtime).** `relay install` puts `%LOCALAPPDATA%\Relay\bin` on your user PATH, so in a
 new terminal `relay` works from any folder. These commands talk to the running service (starting it if needed)
 with the install's own key; add `--json` to any of them for the tool's raw JSON.
