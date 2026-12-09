@@ -180,7 +180,7 @@ test('handoff_transcript_sessions', async (t) => {
   assert.ok(!ok, 'not supported by plain');
 
   // adopt a session as a task
-  ({ ok, value: v } = await h.call('resume_session', { provider: 'hist', session: 's-111', prompt: 'ARGS', cwd: dir }));
+  ({ ok, value: v } = await h.call('resume_session', { provider: 'hist', session: 's-111', prompt: 'ARGS', cwd: dir, notify: false }));
   assert.ok(ok, j(v));
   const rr = await result(h, v.task_id);
   assert.ok(rr.answer.includes('s-111'), j(rr));

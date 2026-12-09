@@ -66,11 +66,13 @@ fn git_spans(app: &App, cwd: &str, strong: bool) -> Vec<Span<'static>> {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
+    app.panels.clear();
     let area = f.area();
     let side = if app.sidebar && area.width >= 90 { SIDEBAR } else { 0 };
     let [sb, gap, main] = Layout::horizontal([Constraint::Length(side), Constraint::Length(if side > 0 { 2 } else { 1 }), Constraint::Min(20)]).areas(area);
     if side > 0 {
         sidebar(f, app, Rect { height: sb.height.saturating_sub(0), ..sb });
+        app.panels.push(sb);
         let x = gap.x;
         for y in gap.y..gap.y + gap.height {
             f.buffer_mut().set_string(x, y, "│", fg(BORDER));
@@ -78,6 +80,38 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     let main = Rect { width: main.width.saturating_sub(1), ..main };
     main_area(f, app, main);
+    app.panels.push(main);
+    selection(f, app);
+}
+
+/// Resolve a word/line pick, copy when asked, then paint the selection.
+fn selection(f: &mut Frame, app: &mut App) {
+    let Some(mut sel) = app.sel else { return };
+    sel.resolve(f.buffer_mut());
+    if sel.copy {
+        sel.copy = false;
+        let text = sel.text(f.buffer_mut());
+        if text.trim().is_empty() {
+            app.sel = None;
+            return;
+        }
+        let ok = match &mut app.copied {
+            Some(v) => {
+                v.push(text.clone());
+                true
+            }
+            None => super::select::copy(&text),
+        };
+        if ok {
+            let n = text.chars().count();
+            app.info(&format!("copied {n} character{}", if n == 1 { "" } else { "s" }));
+        } else {
+            app.error("couldn't copy to the clipboard");
+        }
+        app.dirty = true;
+    }
+    sel.highlight(f.buffer_mut());
+    app.sel = Some(sel);
 }
 
 // ---------- sidebar ----------
@@ -344,7 +378,14 @@ fn chat_lines(app: &App, s: &Session, w: usize) -> Vec<Line<'static>> {
         out.push(Line::from(""));
         let secs = s.turn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         let star = ["✻", "✶", "✳", "✢"][(app.spin / 3) % 4];
-        let what = if s.state == "queued" { "Waiting for a free slot".to_string() } else { s.last_tool.clone().map(|t| trunc(&t, w.saturating_sub(30))).unwrap_or_else(|| "Working".into()) };
+        let prov = s.provider.clone().or_else(|| app.default_provider.clone()).unwrap_or_else(|| "the provider".into());
+        let what = if s.state == "queued" {
+            match s.queue_pos {
+                Some(1) => format!("Next in line for {prov}"),
+                Some(n) if n > 1 => format!("#{n} in line for {prov}"),
+                _ => format!("Starting {prov}"),
+            }
+        } else { s.last_tool.clone().map(|t| trunc(&t, w.saturating_sub(30))).unwrap_or_else(|| "Working".into()) };
         out.push(Line::from(vec![Span::styled(format!("{star} "), fg(WARN)), Span::styled(format!("{what}…"), fg(TEXT)), Span::styled(format!("  ({} · esc esc to stop)", crate::client::duration(secs as i64)), fg(DIM))]));
     } else if let Some(fo) = &s.footer {
         out.push(Line::from(Span::styled(format!("  {fo}"), fg(DIM))));
@@ -369,7 +410,10 @@ fn chat(f: &mut Frame, app: &mut App, r: Rect) {
     f.render_widget(Paragraph::new(lines[start..end].to_vec()), r);
     if scroll > 0 {
         let note = format!(" ↓ {scroll} more ");
-        f.buffer_mut().set_string(r.x + r.width.saturating_sub(width(&note) as u16), r.y + r.height.saturating_sub(1), note, fg(DIM).bg(SURFACE));
+        let nw = width(&note) as u16;
+        let nr = Rect { x: r.x + r.width.saturating_sub(nw), y: r.y + r.height.saturating_sub(1), width: nw.min(r.width), height: 1.min(r.height) };
+        f.buffer_mut().set_string(nr.x, nr.y, note, fg(ACCENT).bg(SURFACE));
+        app.hits.push((nr, Hit::End));
     }
 }
 
@@ -434,10 +478,12 @@ fn help(f: &mut Frame, r: Rect) {
         ("esc esc", "stop the running turn"),
         ("shift+enter", "new line"),
         ("pgup pgdn, wheel", "scroll"),
+        ("drag", "select text, copied when you let go"),
+        ("double, triple click", "copy a word, a line"),
         ("↑ (empty prompt)", "earlier messages"),
         ("ctrl+c ctrl+c", "quit (sessions keep running)"),
     ] {
-        lines.push(Line::from(vec![Span::styled(pad(k, 18), fg(TEXT)), Span::styled(what, fg(MUTED))]));
+        lines.push(Line::from(vec![Span::styled(pad(k, 22), fg(TEXT)), Span::styled(what, fg(MUTED))]));
     }
     lines.push(Line::from(""));
     lines.push(keys(&[("any key", "close")]));

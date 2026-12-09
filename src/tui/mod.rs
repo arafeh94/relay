@@ -4,6 +4,7 @@
 
 pub mod git;
 pub mod md;
+pub mod select;
 pub mod theme;
 mod ui;
 
@@ -53,6 +54,8 @@ pub struct Session {
     pub queued: Vec<String>,
     pub question: Option<String>,
     pub turn_started: Option<Instant>,
+    /// Place in the provider's line while queued (1 = next).
+    pub queue_pos: Option<u64>,
     pub last_tool: Option<String>,
     pub tool_ids: HashSet<String>,
     pub footer: Option<String>,
@@ -82,6 +85,7 @@ impl Session {
             queued: vec![],
             question: None,
             turn_started: None,
+            queue_pos: None,
             last_tool: None,
             tool_ids: HashSet::new(),
             footer: None,
@@ -220,6 +224,7 @@ pub enum Ev {
     Live { task: String, text: String },
     Tools { task: String, steps: Vec<md::ToolStep> },
     State { task: String, state: String },
+    Queue { task: String, pos: Option<u64> },
     Question { task: String, q: String },
     Done { task: String, result: Value },
     Git(String, Option<git::Summary>),
@@ -261,6 +266,12 @@ pub struct App {
     pub version: &'static str,
     // click targets from the last frame
     pub hits: Vec<(Rect, Hit)>,
+    /// Panels a selection can live in (sidebar, main), from the last frame.
+    pub panels: Vec<Rect>,
+    pub sel: Option<select::Selection>,
+    /// Tests: copies land here instead of on the clipboard.
+    pub copied: Option<Vec<String>>,
+    last_click: Option<(Instant, u16, u16, u8)>,
     pub chat_area: Rect,
     last_tasks: Instant,
     last_git: Instant,
@@ -273,6 +284,8 @@ pub struct App {
 pub enum Hit {
     Session(u64),
     NewSession,
+    /// The "↓ N more" badge: back to the end of the chat.
+    End,
 }
 
 // ---------- background jobs ----------
@@ -351,6 +364,11 @@ fn poll(c: Arc<Client>, tx: UnboundedSender<Ev>, task: String, cwd: String, mut 
                 continue;
             }
             let state = v["state"].as_str().unwrap_or("").to_string();
+            if state == "queued" {
+                if let Ok(s) = c.call("task_status", json!({"task_id": task})).await {
+                    let _ = tx.send(Ev::Queue { task: task.clone(), pos: s["queue_position"].as_u64() });
+                }
+            }
             if state != last_state {
                 let _ = tx.send(Ev::State { task: task.clone(), state: state.clone() });
                 if state == "needs_input" {
@@ -470,6 +488,10 @@ impl App {
             launch_cwd: cwd,
             version: env!("CARGO_PKG_VERSION"),
             hits: vec![],
+            panels: vec![],
+            sel: None,
+            copied: None,
+            last_click: None,
             chat_area: Rect::default(),
             last_tasks: Instant::now() - Duration::from_secs(60),
             last_git: Instant::now() - Duration::from_secs(60),
@@ -483,7 +505,7 @@ impl App {
         self.sessions.iter().find(|s| s.uid == self.selected).unwrap_or(&self.sessions[0])
     }
 
-    fn session_mut(&mut self) -> &mut Session {
+    pub fn session_mut(&mut self) -> &mut Session {
         let i = self.sessions.iter().position(|s| s.uid == self.selected).unwrap_or(0);
         &mut self.sessions[i]
     }
@@ -662,10 +684,10 @@ impl App {
                 }
                 s.polling = true;
                 let args = match &s.resume {
-                    Some((p, sid)) => ("resume_session", json!({"provider": p, "session": sid, "prompt": text, "cwd": s.cwd, "mode": s.mode})),
+                    Some((p, sid)) => ("resume_session", json!({"provider": p, "session": sid, "prompt": text, "cwd": s.cwd, "mode": s.mode, "notify": false})),
                     None => (
                         "run_task",
-                        json!({"prompt": text, "cwd": s.cwd, "provider": s.provider, "model": s.model, "mode": s.mode, "isolate": if s.isolate { Some(true) } else { None }}),
+                        json!({"prompt": text, "cwd": s.cwd, "provider": s.provider, "model": s.model, "mode": s.mode, "isolate": if s.isolate { Some(true) } else { None }, "notify": false}),
                     ),
                 };
                 spawn(async move {
@@ -884,6 +906,11 @@ impl App {
                         s.items.push(Item::Tool { name: st.name, arg: st.arg });
                     }
                     s.touch();
+                }
+            }
+            Ev::Queue { task, pos } => {
+                if let Some(s) = self.by_task(&task) {
+                    s.queue_pos = pos;
                 }
             }
             Ev::State { task, state } => {
@@ -1243,6 +1270,20 @@ impl App {
         self.dirty = true;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
+        // a selection: ctrl+c copies it again, esc clears it, any other key clears it and goes on
+        if let Some(sel) = &mut self.sel {
+            match (k.code, ctrl) {
+                (KeyCode::Char('c'), true) => {
+                    sel.copy = true;
+                    return;
+                }
+                (KeyCode::Esc, _) => {
+                    self.sel = None;
+                    return;
+                }
+                _ => self.sel = None,
+            }
+        }
         // global
         match (k.code, ctrl, alt) {
             (KeyCode::Char('c'), true, _) => {
@@ -1674,18 +1715,55 @@ impl App {
     fn on_mouse(&mut self, m: crossterm::event::MouseEvent) {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let hit = self.hits.iter().find(|(r, _)| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height).map(|(_, h)| *h);
+                self.dirty = true;
+                let (x, y) = (m.column, m.row);
+                // double and triple clicks pick a word or a line
+                let count = match self.last_click {
+                    Some((t, px, py, n)) if t.elapsed() < Duration::from_millis(450) && px == x && py == y => n % 3 + 1,
+                    _ => 1,
+                };
+                self.last_click = Some((Instant::now(), x, y, count));
+                let panel = self.panels.iter().copied().find(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
+                if count > 1 {
+                    if let Some(r) = panel {
+                        self.sel = Some(select::Selection::start(r, x, y, if count == 2 { select::Kind::Word } else { select::Kind::Line }));
+                    }
+                    return;
+                }
+                self.sel = panel.map(|r| select::Selection::start(r, x, y, select::Kind::Chars));
+                let hit = self.hits.iter().find(|(r, _)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).map(|(_, h)| *h);
                 match hit {
                     Some(Hit::Session(uid)) => self.select(uid),
                     Some(Hit::NewSession) => self.open_new(false),
+                    Some(Hit::End) => self.session_mut().scroll = 0,
                     None => {}
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(s) = self.sel.as_mut().filter(|s| s.dragging) {
+                    s.drag_to(m.column, m.row);
+                    self.dirty = true;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(s) = self.sel.as_mut().filter(|s| s.dragging) {
+                    s.drag_to(m.column, m.row);
+                    s.dragging = false;
+                    if s.moved {
+                        s.copy = true;
+                    } else {
+                        self.sel = None;
+                    }
+                    self.dirty = true;
+                }
+            }
             MouseEventKind::ScrollUp if matches!(self.overlay, Overlay::None) => {
+                self.sel = None;
                 self.session_mut().scroll += 3;
                 self.dirty = true;
             }
             MouseEventKind::ScrollDown if matches!(self.overlay, Overlay::None) => {
+                self.sel = None;
                 let s = self.session_mut();
                 s.scroll = s.scroll.saturating_sub(3);
                 self.dirty = true;
@@ -1728,6 +1806,7 @@ pub mod testing {
             });
             app.refresh_tasks();
             app.refresh_git_now(cwd);
+            app.copied = Some(vec![]);
             Driver { app, rx }
         }
 
@@ -1772,6 +1851,15 @@ pub mod testing {
             out
         }
 
+        pub fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+            self.app.on_mouse(crossterm::event::MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+        }
+
+        /// Where `text` is on the last rendered screen (column, row).
+        pub fn find(screen: &str, text: &str) -> Option<(u16, u16)> {
+            screen.lines().enumerate().find_map(|(y, l)| l.find(text).map(|i| (unicode_width::UnicodeWidthStr::width(&l[..i]) as u16, y as u16)))
+        }
+
         pub fn click(&mut self, hit: Hit) {
             if let Some((r, _)) = self.app.hits.iter().find(|(_, h)| *h == hit).cloned() {
                 self.app.on_mouse(crossterm::event::MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE });
@@ -1809,8 +1897,9 @@ pub async fn run(paths: &Paths) -> Result<()> {
     let res: Result<()> = async {
         loop {
             if app.dirty {
-                terminal.draw(|f| ui::draw(f, &mut app))?;
+                // cleared first: drawing can ask for another frame (a copy's message)
                 app.dirty = false;
+                terminal.draw(|f| ui::draw(f, &mut app))?;
             }
             tokio::select! {
                 e = events.next() => match e {

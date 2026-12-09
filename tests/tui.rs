@@ -41,6 +41,40 @@ async fn sessions_stream_continue_and_switch() {
     assert!(s.contains("> hello world"), "{s}");
     assert!(s.contains("⎇ main") && s.contains("~1"), "git state of the folder: {s}");
 
+    // drag over the answer: highlighted, copied on release
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (x, y) = Driver::find(&s, "echo: hello world").unwrap();
+    d.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    d.mouse(MouseEventKind::Drag(MouseButton::Left), x + 10, y);
+    d.mouse(MouseEventKind::Up(MouseButton::Left), x + 10, y);
+    d.render(140, 34);
+    let s = d.render(140, 34);
+    assert_eq!(d.app.copied.as_ref().unwrap().last().map(String::as_str), Some("echo: hello"), "{s}");
+    assert!(s.contains("copied 11 characters"), "{s}");
+    // double-click a word, triple-click a line
+    let (x, y) = Driver::find(&s, "echo: hello world").unwrap();
+    for _ in 0..2 {
+        d.mouse(MouseEventKind::Down(MouseButton::Left), x + 13, y);
+        d.mouse(MouseEventKind::Up(MouseButton::Left), x + 13, y);
+    }
+    d.render(140, 34);
+    assert_eq!(d.app.copied.as_ref().unwrap().last().map(String::as_str), Some("world"));
+    d.mouse(MouseEventKind::Down(MouseButton::Left), x + 13, y);
+    d.render(140, 34);
+    assert_eq!(d.app.copied.as_ref().unwrap().last().map(String::as_str), Some("● echo: hello world"), "{:?}", d.app.copied);
+    d.key(KeyCode::Esc, NONE);
+    assert!(d.app.sel.is_none());
+    // a plain click selects nothing
+    d.mouse(MouseEventKind::Down(MouseButton::Left), x, y + 2);
+    d.mouse(MouseEventKind::Up(MouseButton::Left), x, y + 2);
+    assert!(d.app.sel.is_none());
+
+    // scrolled up: the "↓ N more" badge brings the end back
+    d.app.session_mut().scroll = 2;
+    d.render(140, 12);
+    d.click(Hit::End);
+    assert_eq!(d.app.session().scroll, 0);
+
     // the next message continues the same session
     d.typed("ARGS");
     d.key(KeyCode::Enter, NONE);

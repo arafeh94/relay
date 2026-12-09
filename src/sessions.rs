@@ -442,6 +442,8 @@ pub struct ResumeArgs {
     /// Folder to run in (default: the session's own folder).
     pub cwd: Option<String>,
     pub mode: Option<String>,
+    /// false = no Windows toast for this task.
+    pub notify: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -514,7 +516,7 @@ impl RelayServer {
                 .and_then(|s| s.cwd)
                 .ok_or("give `cwd`: the session's folder isn't known")?,
         };
-        let args = RunTaskArgs { prompt: a.prompt, cwd, provider: Some(a.provider), mode: a.mode, ..Default::default() };
+        let args = RunTaskArgs { prompt: a.prompt, cwd, provider: Some(a.provider), mode: a.mode, notify: a.notify, ..Default::default() };
         to_json(start_task(&self.app, NewTask { args, caller: caller(&parts), resume_session: Some(a.session), adopted: true, parent_override: None }).await?)
     }
 

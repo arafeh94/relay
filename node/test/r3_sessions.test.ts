@@ -165,7 +165,7 @@ test('handoff, transcript, sessions', async () => {
   [ok] = await h.call('sessions', { provider: 'plain' });
   assert.ok(!ok, 'not supported by plain');
 
-  [ok, v] = await h.call('resume_session', { provider: 'hist', session: 's-111', prompt: 'ARGS', cwd: dir });
+  [ok, v] = await h.call('resume_session', { provider: 'hist', session: 's-111', prompt: 'ARGS', cwd: dir, notify: false });
   assert.ok(ok, J(v));
   const rr = await result(h, v.task_id);
   assert.ok(rr.answer.includes('s-111'), J(rr));

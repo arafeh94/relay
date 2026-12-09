@@ -368,6 +368,13 @@ export const TOOL_DEFS: ToolDef[] = [
             "null"
           ]
         },
+        "notify": {
+          "description": "false = no Windows toast for this task.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "prompt": {
           "type": "string"
         },

@@ -498,7 +498,7 @@ export function register(t: Tools, app: App): void {
     return toJsonOrdered(await listSessions(p, a.cwd ?? null, a.limit ?? 20));
   });
 
-  t.add('resume_session', async (a: { provider: string; session: string; prompt: string; cwd?: string | null; mode?: string | null }, ctx: ToolCtx) => {
+  t.add('resume_session', async (a: { provider: string; session: string; prompt: string; cwd?: string | null; mode?: string | null; notify?: boolean | null }, ctx: ToolCtx) => {
     const p = cfgProvider(app.config(), a.provider);
     if (p.resume === null) throw new Error(`${p.name} has no [resume] section`);
     let cwd = a.cwd ?? null;
@@ -510,7 +510,7 @@ export function register(t: Tools, app: App): void {
       }
       if (cwd === null) throw new Error("give `cwd`: the session's folder isn't known");
     }
-    const args = { prompt: a.prompt, cwd, provider: a.provider, mode: a.mode ?? null };
+    const args = { prompt: a.prompt, cwd, provider: a.provider, mode: a.mode ?? null, notify: a.notify ?? null };
     return toJson(await startTask(app, { args, caller: ctx.caller, resume_session: a.session, adopted: true, parent_override: null }));
   });
 
