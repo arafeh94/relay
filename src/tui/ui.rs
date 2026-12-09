@@ -9,7 +9,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-const SIDEBAR: u16 = 34;
+const SIDEBAR: u16 = 26;
 
 fn trunc(s: &str, w: usize) -> String {
     if width(s) <= w {
@@ -68,7 +68,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
     app.panels.clear();
     let area = f.area();
-    let side = if app.sidebar && area.width >= 90 { SIDEBAR } else { 0 };
+    let side = if app.sidebar && area.width >= 80 { SIDEBAR } else { 0 };
     let [sb, gap, main] = Layout::horizontal([Constraint::Length(side), Constraint::Length(if side > 0 { 2 } else { 1 }), Constraint::Min(20)]).areas(area);
     if side > 0 {
         sidebar(f, app, Rect { height: sb.height.saturating_sub(0), ..sb });
@@ -120,55 +120,78 @@ fn sidebar(f: &mut Frame, app: &mut App, r: Rect) {
     let w = r.width as usize;
     let n = app.sessions.len();
     f.render_widget(Paragraph::new(Line::from(vec![Span::styled("Sessions", bold(TEXT)), Span::styled(format!("  {n}"), fg(DIM))])), Rect { height: 1, ..r });
-    let new_r = Rect { x: r.x + r.width.saturating_sub(6), y: r.y, width: 5, height: 1 };
+    let new_r = Rect { x: r.x + r.width.saturating_sub(6), y: r.y, width: 5.min(r.width), height: 1 };
     f.render_widget(Paragraph::new(Span::styled("+ new", fg(ACCENT))), new_r);
     app.hits.push((new_r, Hit::NewSession));
 
-    let waiting: Vec<(u64, String)> = app.sessions.iter().filter(|s| s.state == "needs_input").map(|s| (s.uid, s.title.clone())).collect();
-    let foot_h = 3 + if waiting.is_empty() { 0 } else { 1 + waiting.len().min(3) as u16 + 1 };
-    let list = Rect { x: r.x, y: r.y + 2, width: r.width, height: r.height.saturating_sub(2 + foot_h) };
-    let per = 3u16;
-    let fits = (list.height / per).max(1) as usize;
-    let sel_i = app.sessions.iter().position(|s| s.uid == app.selected).unwrap_or(0);
-    let first = sel_i.saturating_sub(fits.saturating_sub(1));
-    for (k, s) in app.sessions.iter().skip(first).take(fits).enumerate() {
-        let y = list.y + k as u16 * per;
-        let item = Rect { x: r.x, y, width: r.width.saturating_sub(1), height: 2 };
-        let selected = s.uid == app.selected;
-        if selected {
-            band(f, item);
-            f.buffer_mut().set_string(r.x, y, "▌", fg(ACCENT).bg(SURFACE));
-            f.buffer_mut().set_string(r.x, y + 1, "▌", fg(ACCENT).bg(SURFACE));
-        }
-        let (icon, col) = state_icon(&s.state);
-        let age = if s.state == "draft" { String::new() } else { age_of(&s.created) };
-        let title_w = w.saturating_sub(4 + width(&age) + 1);
-        let tstyle = if selected { bold(TEXT) } else { fg(TEXT) };
-        let mut l1 = vec![Span::raw(" "), Span::styled(format!("{icon} "), fg(col)), Span::styled(pad(&s.title, title_w), tstyle)];
-        l1.push(Span::styled(format!(" {age}"), fg(DIM)));
-        f.render_widget(Paragraph::new(Line::from(l1)), Rect { height: 1, ..item });
-        let mut l2 = vec![Span::raw("   "), Span::styled(trunc(&folder_name(&s.cwd), 14), fg(MUTED)), Span::raw("  ")];
-        l2.extend(git_spans(app, &s.cwd, selected));
-        f.render_widget(Paragraph::new(Line::from(l2)), Rect { y: y + 1, height: 1, ..item });
-        app.hits.push((item, Hit::Session(s.uid)));
+    // rows: one line a session (two for the selected one), "Older" before the first one past 12 hours
+    enum Row {
+        Older,
+        Session(usize),
     }
-    let mut y = r.y + r.height.saturating_sub(foot_h);
-    if !waiting.is_empty() {
-        f.buffer_mut().set_string(r.x, y, "Waiting on you", fg(DIM));
-        y += 1;
-        for (uid, t) in waiting.iter().take(3) {
-            let rr = Rect { x: r.x, y, width: r.width, height: 1 };
-            f.render_widget(Paragraph::new(Line::from(vec![Span::styled("? ", fg(ACCENT)), Span::styled(trunc(t, w.saturating_sub(3)), fg(MUTED))])), rr);
-            app.hits.push((rr, Hit::Session(*uid)));
-            y += 1;
+    let old = |c: &str| chrono::DateTime::parse_from_rfc3339(c).is_ok_and(|d| chrono::Utc::now() - d.with_timezone(&chrono::Utc) > chrono::Duration::hours(12));
+    let mut rows = Vec::new();
+    let mut older = false;
+    for (i, s) in app.sessions.iter().enumerate() {
+        if !older && s.state != "draft" && old(&s.created) {
+            older = true;
+            if i > 0 {
+                rows.push(Row::Older);
+            }
         }
+        rows.push(Row::Session(i));
+    }
+    let height = |row: &Row| match row {
+        Row::Session(i) if app.sessions[*i].uid == app.selected => 2u16,
+        _ => 1,
+    };
+    let list = Rect { x: r.x, y: r.y + 2, width: r.width, height: r.height.saturating_sub(2 + 3) };
+    // scroll so the selected session shows
+    let sel_row = rows.iter().position(|row| matches!(row, Row::Session(i) if app.sessions[*i].uid == app.selected)).unwrap_or(0);
+    let mut first = 0;
+    while first < sel_row && rows[first..=sel_row].iter().map(height).sum::<u16>() > list.height {
+        first += 1;
+    }
+    let mut y = list.y;
+    for row in &rows[first..] {
+        let h = height(row);
+        if y + h > list.y + list.height {
+            break;
+        }
+        match row {
+            Row::Older => f.buffer_mut().set_string(r.x, y, "Older", fg(DIM)),
+            Row::Session(i) => {
+                let s = &app.sessions[*i];
+                let item = Rect { x: r.x, y, width: r.width.saturating_sub(1), height: h };
+                let selected = h == 2;
+                if selected {
+                    band(f, item);
+                }
+                let (icon, col) = state_icon(&s.state);
+                let age = if s.state == "draft" { String::new() } else { age_of(&s.created) };
+                let title_w = w.saturating_sub(3 + 1 + width(&age) + 1);
+                let tstyle = if selected { bold(TEXT) } else { fg(TEXT) };
+                let l1 = vec![Span::raw(" "), Span::styled(format!("{icon} "), fg(col)), Span::styled(pad(&s.title, title_w), tstyle), Span::styled(format!(" {age}"), fg(DIM))];
+                f.render_widget(Paragraph::new(Line::from(l1)), Rect { height: 1, ..item });
+                if selected {
+                    let mut l2 = vec![Span::raw("   "), Span::styled(trunc(&folder_name(&s.cwd), 10), fg(MUTED)), Span::raw("  ")];
+                    if let Some(Some(_)) = app.git.get(&s.cwd) {
+                        l2.extend(git_spans(app, &s.cwd, true));
+                    }
+                    f.render_widget(Paragraph::new(Line::from(l2)), Rect { y: y + 1, height: 1, ..item });
+                    // the accent bar goes over the text's first column
+                    for dy in 0..h {
+                        f.buffer_mut().set_string(r.x, y + dy, "▌", fg(ACCENT).bg(SURFACE));
+                    }
+                }
+                app.hits.push((item, Hit::Session(s.uid)));
+            }
+        }
+        y += h;
     }
     let y = r.y + r.height.saturating_sub(2);
-    f.render_widget(Paragraph::new(Line::from(vec![Span::styled("click", fg(TEXT)), Span::styled(" or ", fg(DIM)), Span::styled("alt+↑↓", fg(TEXT)), Span::styled(" switch", fg(DIM))])), Rect { y, height: 1, ..r });
-    f.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled("ctrl+b", fg(TEXT)), Span::styled(" hide  ", fg(DIM)), Span::styled("ctrl+n", fg(TEXT)), Span::styled(" new", fg(DIM))])),
-        Rect { y: y + 1, height: 1, ..r },
-    );
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled("click", fg(TEXT)), Span::styled(" · ", fg(DIM)), Span::styled("alt+↑↓", fg(TEXT)), Span::styled(" switch", fg(DIM))])), Rect { y, height: 1, ..r });
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled("ctrl+b", fg(TEXT)), Span::styled(" hide", fg(DIM))])), Rect { y: y + 1, height: 1.min(r.height), ..r });
 }
 
 // ---------- main column ----------

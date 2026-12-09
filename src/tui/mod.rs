@@ -2016,6 +2016,11 @@ mod tests {
         c.question = Some("Allow Bash: npm test?".into());
         let d = mk(5, "Blackboard export", "C:\\Users\\A\\Downloads", "failed");
         app.sessions.extend([a, b, c, d]);
+        for i in 0..25u64 {
+            let mut o = mk(10 + i, &format!("You are building a widget for Crew {i}"), "C:\\Users\\A\\Downloads", "done");
+            o.created = (chrono::Utc::now() - chrono::Duration::hours(20 + i as i64 * 10)).to_rfc3339();
+            app.sessions.push(o);
+        }
         app
     }
 
@@ -2049,7 +2054,15 @@ mod tests {
         app.selected = 2;
         let s = shot("chat", &mut app);
         assert!(s.contains("● Read src\\service.rs") && s.contains("Edit src\\main.rs…") && s.contains("relay-cli ↑3 ~4"), "{s}");
-        assert!(s.contains("Waiting on you"), "{s}");
+        assert!(s.contains("Older") && s.contains("Restart refuses w… 14m"), "compact rows: {s}");
+        assert!(!s.contains("no git"), "{s}");
+        // a selected old session scrolls into view
+        app.selected = 30;
+        let s = shot("scrolled", &mut app);
+        let row = s.lines().position(|l| l.starts_with("▌✓ You are building"));
+        assert!(row.is_some_and(|y| y < 31), "selected row visible: {s}");
+        assert!(s.lines().any(|l| l.starts_with("▌  Downloads")), "its folder line: {s}");
+        app.selected = 2;
         app.input = "/".into();
         let s = shot("commands", &mut app);
         assert!(s.contains("/provider") && s.contains("/git"), "{s}");
