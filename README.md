@@ -294,6 +294,22 @@ relay test <provider>                 relay mcp-config
 relay --version                       # names the runtime: "relay 0.2.0 (rust)"
 ```
 
+**From the terminal (Rust runtime).** `relay install` puts `%LOCALAPPDATA%\Relay\bin` on your user PATH, so in a
+new terminal `relay` works from any folder. These commands talk to the running service (starting it if needed)
+with the install's own key; add `--json` to any of them for the tool's raw JSON.
+
+```
+relay providers                       relay models [provider] [--refresh]
+relay ask "question" [-p provider] [-m model] [-r route] [--here | --cwd dir]   # answer streams in
+relay run "task" [-p ..] [--cwd dir] [--isolate] [-f]                          # background task (this folder)
+relay tasks [--state running]         relay status|result|log|cancel <task>    # result --wait 600, log -f
+relay continue <task> "next message"  # one more turn in the task's session; the reply streams in
+relay sessions [-p claude] [--here]   # past sessions, including ones started in a terminal
+relay resume <session> "message" [-p claude]   relay transcript <task> | <session> -p claude
+```
+
+A prompt can come from stdin too: `git diff | relay ask -p claude "review this"`.
+
 ## Tests
 
 ```

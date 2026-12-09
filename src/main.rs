@@ -5,12 +5,137 @@ use relay::paths::Paths;
 #[derive(Parser)]
 #[command(name = "relay", version = concat!(env!("CARGO_PKG_VERSION"), " (rust)"), about = "Relay: any LLM agent CLI on this PC through one MCP server")]
 struct Cli {
+    /// Print the tool's JSON instead of text (client commands)
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
+/// Who answers: a provider (and model), or a route; and the permission mode.
+#[derive(clap::Args)]
+struct TargetArgs {
+    /// Provider (default: relay.toml's default route)
+    #[arg(short, long)]
+    provider: Option<String>,
+    /// Model for the provider
+    #[arg(short, long)]
+    model: Option<String>,
+    /// Named fallback chain from routes.toml
+    #[arg(short, long, conflicts_with = "provider")]
+    route: Option<String>,
+    /// readonly | ask | auto | allow
+    #[arg(long)]
+    mode: Option<String>,
+}
+
+impl TargetArgs {
+    fn target(self) -> relay::client::Target {
+        relay::client::Target { provider: self.provider, model: self.model, route: self.route, mode: self.mode }
+    }
+}
+
+fn here() -> String {
+    std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into())
+}
+
 #[derive(Subcommand)]
 enum Cmd {
+    /// List providers: state, default model, routes
+    Providers,
+    /// Models of every provider, or of one
+    Models {
+        provider: Option<String>,
+        /// Discover again instead of using the cached list
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// One-shot question; the answer streams in (prompt from stdin if omitted)
+    Ask {
+        prompt: Vec<String>,
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Folder the agent works in (default: an empty scratch folder; --here for this one)
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Work in the current folder
+        #[arg(long, conflicts_with = "cwd")]
+        here: bool,
+    },
+    /// Start an agent task in the background (in this folder unless --cwd)
+    Run {
+        prompt: Vec<String>,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Run in a new git worktree on branch relay/<id>
+        #[arg(long)]
+        isolate: bool,
+        /// Show its output until it ends, then the answer
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Recent tasks, newest first
+    Tasks {
+        /// queued | running | needs_input | done | failed | cancelled
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+    },
+    /// State of a task
+    Status { task: String },
+    /// Answer of a task
+    Result {
+        task: String,
+        /// Wait up to this many seconds for it to finish
+        #[arg(long)]
+        wait: Option<u64>,
+    },
+    /// Output of a task
+    Log {
+        task: String,
+        /// Keep printing until the task ends
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Cancel a task (and its child tasks)
+    Cancel { task: String },
+    /// Send one more message in a task's session; the reply streams in
+    Continue { task: String, prompt: Vec<String> },
+    /// Past sessions of a provider, including ones started in a terminal
+    Sessions {
+        #[arg(short, long, default_value = "claude")]
+        provider: String,
+        /// Only sessions started in the current folder
+        #[arg(long)]
+        here: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Continue an existing session (from `relay sessions`) with a new message
+    Resume {
+        session: String,
+        prompt: Vec<String>,
+        #[arg(short, long, default_value = "claude")]
+        provider: String,
+        /// Folder to run in (default: the session's own)
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// The conversation of a task, or of a session with --provider
+    Transcript {
+        /// Task id, or session id with --provider
+        id: String,
+        #[arg(short, long)]
+        provider: Option<String>,
+        /// text | md | json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// Run the service (what autostart runs)
     Serve,
     /// stdio MCP shim for clients that only spawn stdio servers
@@ -98,6 +223,14 @@ fn init_logging(paths: &Paths) {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = Paths::from_env();
+    let json = cli.json;
+    if is_client(&cli.cmd) {
+        if let Err(e) = client_cmd(cli.cmd, &paths, json).await {
+            eprintln!("relay: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     match cli.cmd {
         Cmd::Serve => {
             relay::install::init_data(&paths)?;
@@ -185,6 +318,10 @@ async fn main() -> Result<()> {
             }
             let exe = relay::install::install_bins(&paths)?;
             println!("binaries: {} (command: {})", exe.parent().unwrap().display(), relay::install::relay_cmd_path(&paths).display());
+            match relay::userpath::add(exe.parent().unwrap()) {
+                Ok(m) => println!("{m}"),
+                Err(e) => println!("PATH: skipped ({e:#})"),
+            }
             if !no_autostart {
                 println!("autostart: {}", relay::install::autostart_on(&exe)?);
             }
@@ -207,7 +344,8 @@ async fn main() -> Result<()> {
             relay::install::autostart_off()?;
             relay::install::remove_from_claude();
             relay::install::remove_relay_cmd(&paths);
-            println!("removed autostart, bin\\relay.cmd and the Claude Code entry");
+            let on_path = relay::userpath::remove(&paths.root.join("bin")).unwrap_or(false);
+            println!("removed autostart, bin\\relay.cmd{} and the Claude Code entry", if on_path { ", the PATH entry" } else { "" });
             if purge {
                 std::fs::remove_dir_all(&paths.root).with_context(|| format!("removing {}", paths.root.display()))?;
                 println!("deleted {}", paths.root.display());
@@ -266,6 +404,73 @@ async fn main() -> Result<()> {
             eprintln!("\nstdio clients can instead run: \"{}\" stdio", exe.display());
             eprintln!("Claude Code: claude mcp add-json relay '<the \"relay\" object above>' -s user");
         }
+        _ => unreachable!("client commands are handled above"),
     }
     Ok(())
+}
+
+fn is_client(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Providers
+            | Cmd::Models { .. }
+            | Cmd::Ask { .. }
+            | Cmd::Run { .. }
+            | Cmd::Tasks { .. }
+            | Cmd::Status { .. }
+            | Cmd::Result { .. }
+            | Cmd::Log { .. }
+            | Cmd::Cancel { .. }
+            | Cmd::Continue { .. }
+            | Cmd::Sessions { .. }
+            | Cmd::Resume { .. }
+            | Cmd::Transcript { .. }
+    )
+}
+
+/// The commands that talk to the running service.
+async fn client_cmd(cmd: Cmd, paths: &Paths, json: bool) -> Result<()> {
+    use relay::client::{self as cl, prompt_from};
+    use serde_json::json as j;
+    let c = cl::Client::connect(paths).await?;
+    match cmd {
+        Cmd::Providers => cl::print(&c.call("providers", j!({})).await?, json, cl::fmt_providers),
+        Cmd::Models { provider, refresh } => {
+            cl::print(&c.call("models", j!({"provider": provider, "refresh": if refresh { Some(true) } else { None }})).await?, json, cl::fmt_models)
+        }
+        Cmd::Ask { prompt, target, cwd, here: h } => {
+            let cwd = if h { Some(here()) } else { cwd };
+            cl::ask(&c, prompt_from(prompt)?, target.target(), cwd, json).await
+        }
+        Cmd::Run { prompt, target, cwd, isolate, follow } => {
+            cl::run(&c, prompt_from(prompt)?, target.target(), cwd.unwrap_or_else(here), isolate, follow, json).await
+        }
+        Cmd::Tasks { state, limit } => cl::print(&c.call("tasks", j!({"state": state, "limit": limit})).await?, json, cl::fmt_tasks),
+        Cmd::Status { task } => cl::print(&c.call("task_status", j!({"task_id": task})).await?, json, cl::fmt_status),
+        Cmd::Result { task, wait } => cl::result(&c, &task, wait, json).await,
+        Cmd::Log { task, follow } => cl::log(&c, &task, follow).await,
+        Cmd::Cancel { task } => {
+            let v = c.call("cancel", j!({"task_id": task})).await?;
+            if json {
+                cl::print(&v, true, |_| String::new())
+            } else {
+                println!("cancelled {task}");
+                Ok(())
+            }
+        }
+        Cmd::Continue { task, prompt } => cl::cont(&c, &task, prompt_from(prompt)?, json).await,
+        Cmd::Sessions { provider, here: h, limit } => {
+            let cwd = if h { Some(here()) } else { None };
+            cl::print(&c.call("sessions", j!({"provider": provider, "cwd": cwd, "limit": limit})).await?, json, cl::fmt_sessions)
+        }
+        Cmd::Resume { session, prompt, provider, cwd, mode } => cl::resume(&c, &provider, &session, prompt_from(prompt)?, cwd, mode, json).await,
+        Cmd::Transcript { id, provider, format } => {
+            let fmt = if json { "json".to_string() } else { format };
+            match provider {
+                Some(p) => cl::transcript(&c, None, Some(&p), Some(&id), &fmt).await,
+                None => cl::transcript(&c, Some(&id), None, None, &fmt).await,
+            }
+        }
+        _ => unreachable!(),
+    }
 }

@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod changes;
+pub mod client;
 pub mod db;
 pub mod events;
 pub mod extras;
@@ -27,3 +28,4 @@ pub mod tasks;
 pub mod template;
 pub mod testprov;
 pub mod tools;
+pub mod userpath;
