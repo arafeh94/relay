@@ -334,6 +334,92 @@ impl OutState {
     }
 }
 
+/// What the agent is doing, one line per tool call it starts, for a client
+/// to show while it works ("Reading src/app.rs", "Running cargo test"):
+/// Claude Code's tool_use blocks and Codex's commands. The structured answer
+/// (StructuredOutput) and the to-do list are not steps.
+pub fn steps(ev: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    match ev.get("type").and_then(Value::as_str) {
+        Some("assistant") => {
+            let content = ev.pointer("/message/content").and_then(Value::as_array);
+            for b in content.into_iter().flatten() {
+                if b.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                    if let Some(s) = step_line(name, b.get("input").unwrap_or(&Value::Null)) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        Some("item.started") => {
+            let item = ev.get("item").unwrap_or(&Value::Null);
+            match item.get("type").and_then(Value::as_str) {
+                Some("command_execution") => {
+                    if let Some(c) = item.get("command").and_then(Value::as_str) {
+                        out.push(format!("Running {}", short(c, 90)));
+                    }
+                }
+                Some("file_change") => out.push("Editing files".into()),
+                Some("mcp_tool_call") => {
+                    let tool = item.get("tool").and_then(Value::as_str).unwrap_or("a tool");
+                    out.push(format!("Using {tool}"));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// One tool call as a short line: a verb, then what it acts on.
+pub fn step_line(name: &str, input: &Value) -> Option<String> {
+    let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
+    let path = |k: &str| s(k).map(short_path);
+    let line = match name {
+        "StructuredOutput" | "TodoWrite" | "ExitPlanMode" => return None,
+        "Read" | "NotebookRead" => format!("Reading {}", path("file_path").or_else(|| path("notebook_path"))?),
+        "Edit" | "MultiEdit" | "NotebookEdit" => format!("Editing {}", path("file_path").or_else(|| path("notebook_path"))?),
+        "Write" => format!("Writing {}", path("file_path")?),
+        "Bash" | "PowerShell" => format!("Running {}", short(s("command")?, 90)),
+        "Grep" => format!("Searching for {}", short(s("pattern")?, 60)),
+        "Glob" => format!("Finding {}", short(s("pattern")?, 60)),
+        "LS" => format!("Listing {}", path("path")?),
+        "WebFetch" => format!("Fetching {}", short(s("url")?, 80)),
+        "WebSearch" => format!("Searching the web for {}", short(s("query")?, 60)),
+        "Skill" => format!("Using the {} skill", s("skill").or_else(|| s("command"))?),
+        "Task" | "Agent" => match s("description") {
+            Some(d) => format!("Starting an agent: {}", short(d, 60)),
+            None => "Starting an agent".into(),
+        },
+        n if n.starts_with("mcp__") => {
+            let mut parts = n.splitn(3, "__").skip(1);
+            let (server, tool) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            format!("Using {server}: {}", tool.replace('_', " "))
+        }
+        "" => return None,
+        n => format!("Using {n}"),
+    };
+    Some(line)
+}
+
+/// A path's last three parts: enough to know the file, short enough for a line.
+fn short_path(p: &str) -> String {
+    let parts: Vec<&str> = p.split(['/', '\\']).filter(|x| !x.is_empty()).collect();
+    if parts.len() <= 3 { parts.join("/") } else { format!("…/{}", parts[parts.len() - 3..].join("/")) }
+}
+
+/// The first line of `t`, at most `max` characters.
+fn short(t: &str, max: usize) -> String {
+    let line = t.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max && !t.trim().contains('\n') {
+        line.to_string()
+    } else {
+        format!("{}…", line.chars().take(max).collect::<String>().trim_end())
+    }
+}
+
 pub fn user_message(text: &str, extra: &[Value]) -> String {
     let mut content = vec![json!({"type": "text", "text": text})];
     content.extend(extra.iter().cloned());
@@ -449,6 +535,9 @@ impl Parser {
                         }
                         for piece in pieces {
                             emit("text", &piece);
+                        }
+                        for step in steps(&ev) {
+                            emit("step", &step);
                         }
                         return done;
                     }
@@ -781,6 +870,20 @@ mod tests {
             live.extend(pieces);
         }
         live
+    }
+
+    #[test]
+    fn tool_calls_become_steps() {
+        let ev: Value = serde_json::from_str(r#"{"type":"assistant","message":{"content":[
+            {"type":"text","text":"Let me look."},
+            {"type":"tool_use","id":"a","name":"Bash","input":{"command":"git diff dev...HEAD --stat","description":"x"}},
+            {"type":"tool_use","id":"b","name":"Read","input":{"file_path":"C:\\Users\\a\\repo\\src\\routes\\bank.ts"}},
+            {"type":"tool_use","id":"c","name":"StructuredOutput","input":{}},
+            {"type":"tool_use","id":"d","name":"mcp__crew__jira_get_issue","input":{}}]}}"#).unwrap();
+        assert_eq!(steps(&ev), vec!["Running git diff dev...HEAD --stat", "Reading …/src/routes/bank.ts", "Using crew: jira get issue"]);
+        let codex: Value = serde_json::from_str(r#"{"type":"item.started","item":{"id":"i","type":"command_execution","command":"cargo test\nmore"}}"#).unwrap();
+        assert_eq!(steps(&codex), vec!["Running cargo test…"]);
+        assert!(steps(&serde_json::from_str::<Value>(r#"{"type":"user","message":{"content":[]}}"#).unwrap()).is_empty());
     }
 
     const LEAD_IN: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me check."}}}"#;

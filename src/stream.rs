@@ -83,6 +83,10 @@ impl Counter {
     pub fn new(b: Batcher) -> Arc<Self> {
         Arc::new(Counter { pos: Mutex::new(0), b })
     }
+    /// Bytes of text pushed so far.
+    pub fn pos(&self) -> u64 {
+        *self.pos.lock().unwrap()
+    }
     pub fn push(&self, text: &str) {
         let mut pos = self.pos.lock().unwrap();
         self.b.push(*pos, text);

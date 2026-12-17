@@ -296,11 +296,15 @@ impl RelayServer {
         // stream=true: the answer's text as it arrives, as progress
         // notifications (message = new text, progress = bytes so far). Asked
         // for explicitly: some clients (rmcp) put a progress token on every call.
+        // What the agent does meanwhile comes the same way, one notification a
+        // step, its message marked with a leading U+001E ("\u{1e}Reading
+        // src/app.rs") at the text's position so far.
         let token = if a.stream == Some(true) { ctx.meta.get_progress_token() } else { None };
         let (res, structured) = match token {
             None => self.ask_inner(a).await?,
             Some(token) => {
                 let peer = ctx.peer.clone();
+                let (step_peer, step_token) = (peer.clone(), token.clone());
                 let (b, done) = crate::stream::batcher(move |c: crate::stream::Chunk| {
                     let (peer, token) = (peer.clone(), token.clone());
                     async move {
@@ -311,6 +315,14 @@ impl RelayServer {
                 let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
                     if stream == "text" {
                         count.push(text);
+                    } else if stream == "step" {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            let (peer, token, at) = (step_peer.clone(), step_token.clone(), count.pos());
+                            let msg = format!("\u{1e}{text}");
+                            rt.spawn(async move {
+                                let _ = peer.notify_progress(ProgressNotificationParam::new(token, at as f64).with_message(msg)).await;
+                            });
+                        }
                     }
                 });
                 let r = self.ask_with(a, Some(log)).await;
