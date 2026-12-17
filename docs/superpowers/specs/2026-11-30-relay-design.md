@@ -78,7 +78,7 @@ prompt  = "stdin-jsonl"         # arg | stdin | file ({prompt_file}) | stdin-jso
                                 # stdin stays open (steer, images) and Relay closes it when
                                 # the [output] `done` event arrives, so the process exits
 cwd     = "{cwd}"
-timeout_s   = 1800
+timeout_s   = 1800             # stops a run quiet this long; 4x it in all, however busy
 concurrency = 4                 # per-provider queue; 1 = one at a time
 path_map  = { "C:\\" = "/mnt/c/" }   # optional prefix rewrite for every path placeholder
 relay_url = "http://172.x.x.1:4791"   # optional: address the CLI uses to call back into Relay

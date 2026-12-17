@@ -558,7 +558,8 @@ impl Parser {
         false
     }
 
-    /// Build the outcome once the process is gone.
+    /// Build the outcome once the process is gone. A timeout here is the quiet one ([`time_left`]); the caller
+    /// rewrites the message when the hard cap stopped it ([`capped`]).
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
         mut self,
@@ -611,7 +612,7 @@ impl Parser {
         }
         if let Some(kind) = end {
             let msg = match kind {
-                FailKind::Timeout => format!("timed out after {}s", timeout.as_secs()),
+                FailKind::Timeout => format!("no output for {}s", timeout.as_secs()),
                 FailKind::Error => "the agent host stopped unexpectedly".to_string(),
                 _ => "cancelled".to_string(),
             };
@@ -653,6 +654,27 @@ impl Parser {
 
 /// Run one provider call to completion. Tasks (with `host_dir`) run under a
 /// detached agent host so they survive a Relay restart; one-shot calls run directly.
+/// A run may last this many times its timeout in all, however busy the agent is.
+pub const HARD_CAP: u32 = 4;
+
+/// How long a run may still go: `timeout` past the agent's last output (a working agent isn't cut off, a stuck one
+/// is), and never past [`HARD_CAP`] × `timeout` in all; `extra` is time spent waiting on a person. `Err(true)`: the
+/// hard cap is reached, `Err(false)`: the agent was quiet for `timeout`.
+pub fn time_left(since_start: Duration, since_output: Duration, timeout: Duration, extra: Duration) -> Result<Duration, bool> {
+    let left = |limit: Duration, used: Duration| limit.checked_sub(used).filter(|d| !d.is_zero());
+    let Some(all) = left(timeout * HARD_CAP + extra, since_start) else { return Err(true) };
+    let Some(quiet) = left(timeout + extra, since_output) else { return Err(false) };
+    Ok(all.min(quiet))
+}
+
+/// The outcome's message when the hard cap stopped a run that was still writing.
+pub fn capped(mut out: Outcome, timeout: Duration) -> Outcome {
+    if let Some(f) = out.failure.as_mut().filter(|f| matches!(f.kind, FailKind::Timeout)) {
+        f.message = format!("ran over {}s in all", (timeout * HARD_CAP).as_secs());
+    }
+    out
+}
+
 pub async fn run(req: RunRequest, ctl: RunControl) -> Outcome {
     if req.provider.is_builtin_runner() {
         return crate::ollama::run(req, ctl).await;
@@ -751,6 +773,8 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     let run_start = tokio::time::Instant::now();
+    let mut last_out = run_start;
+    let mut hard_cap = false;
     let deadline = tokio::time::sleep(req.timeout);
     tokio::pin!(deadline);
     let mut end: Option<FailKind> = None;
@@ -762,6 +786,7 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
                 }
+                last_out = tokio::time::Instant::now();
                 let text = String::from_utf8_lossy(&line).into_owned();
                 if parser.feed(&text, ctl.log.as_ref(), ctl.on_session.as_ref()) {
                     if let Some(tx) = close_tx.take() { let _ = tx.send(()); }
@@ -769,13 +794,18 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
             }
             _ = &mut deadline => {
                 let extra = ctl.extend.as_ref().map(|r| *r.borrow()).unwrap_or_default();
-                let until = run_start + req.timeout + extra;
-                if tokio::time::Instant::now() < until {
-                    deadline.as_mut().reset(until);
-                    continue;
+                let now = tokio::time::Instant::now();
+                match time_left(now - run_start, now - last_out, req.timeout, extra) {
+                    Ok(left) => {
+                        deadline.as_mut().reset(now + left);
+                        continue;
+                    }
+                    Err(cap) => {
+                        hard_cap = cap;
+                        end = Some(FailKind::Timeout);
+                        break;
+                    }
                 }
-                end = Some(FailKind::Timeout);
-                break;
             }
             _ = ctl.cancel.cancelled() => { end = Some(FailKind::Cancelled); break; }
         }
@@ -801,7 +831,7 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
         t.abort();
     }
     let stderr_text = tokio::time::timeout(Duration::from_secs(5), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
-    parser.finish(
+    let out = parser.finish(
         &p,
         &launch.vars,
         req.timeout,
@@ -811,7 +841,8 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
         &stderr_text,
         started.elapsed().as_millis() as u64,
         started_wall,
-    )
+    );
+    if hard_cap { capped(out, req.timeout) } else { out }
 }
 
 /// Stem of the newest file matching `pattern` (case-insensitive, `~` = home)
@@ -870,6 +901,22 @@ mod tests {
             live.extend(pieces);
         }
         live
+    }
+
+    #[test]
+    fn a_working_agent_runs_on_a_quiet_one_stops_and_the_cap_ends_both() {
+        let t = Duration::from_secs(1800);
+        let s = Duration::from_secs;
+        // 50 minutes in, output a minute ago: 29 minutes more.
+        assert_eq!(time_left(s(3000), s(60), t, Duration::ZERO), Ok(s(1740)));
+        // Quiet for the whole timeout: stopped, not by the cap.
+        assert_eq!(time_left(s(1800), s(1800), t, Duration::ZERO), Err(false));
+        // Busy, but four timeouts in all: the cap.
+        assert_eq!(time_left(s(7200), s(5), t, Duration::ZERO), Err(true));
+        // Near the cap, the cap is what's left.
+        assert_eq!(time_left(s(7000), s(5), t, Duration::ZERO), Ok(s(200)));
+        // Time waiting on a person doesn't count.
+        assert_eq!(time_left(s(1900), s(1900), t, s(300)), Ok(s(200)));
     }
 
     #[test]
