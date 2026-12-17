@@ -205,6 +205,12 @@ struct OutState {
     tool_seen: bool,
     text_last: bool,
     structured_spec: Option<FieldSpec>,
+    /// A schema'd ask: the content block of Claude Code's StructuredOutput call, whose input is the answer.
+    structured_block: Option<i64>,
+    /// A schema'd ask's prose before its answer, held back: streamed if it is the JSON answer itself (a provider
+    /// that writes it as text), dropped if a StructuredOutput call follows (a lead-in sentence).
+    held: String,
+    holding: bool,
     structured: Option<Value>,
 }
 
@@ -236,14 +242,55 @@ impl OutState {
             text_last: o.text_last,
             structured_spec: None,
             structured: None,
+            structured_block: None,
+            held: String::new(),
+            holding: false,
         }
+    }
+
+    /// What a schema'd ask streams live: the answer's JSON as it is written (Claude Code writes it as the input of
+    /// its StructuredOutput tool, which the provider's text stream never carries), not the prose around it.
+    fn structured_pieces(&mut self, ev: &Value, prose: Vec<String>) -> Vec<String> {
+        let e = ev.get("event").unwrap_or(&Value::Null);
+        let index = e.get("index").and_then(Value::as_i64);
+        match e.get("type").and_then(Value::as_str) {
+            Some("content_block_start") => {
+                let b = &e["content_block"];
+                if b.get("type").and_then(Value::as_str) == Some("tool_use") && b.get("name").and_then(Value::as_str) == Some("StructuredOutput") {
+                    self.structured_block = index;
+                    self.held.clear();
+                }
+            }
+            Some("content_block_delta") if index.is_some() && index == self.structured_block => {
+                return e["delta"].get("partial_json").and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default();
+            }
+            _ => {}
+        }
+        if self.structured_block.is_some() || prose.is_empty() {
+            return vec![];
+        }
+        if !self.holding {
+            return prose;
+        }
+        for p in &prose {
+            self.held.push_str(p);
+        }
+        let start = self.held.trim_start();
+        if start.starts_with('{') || start.starts_with("```") {
+            self.holding = false;
+            return vec![std::mem::take(&mut self.held)];
+        }
+        vec![]
     }
 
     /// Process one JSON event; returns (live text pieces, done?).
     fn on_event(&mut self, ev: &Value) -> (Vec<String>, bool) {
-        let pieces = fieldpath::strings(&self.stream, ev);
+        let mut pieces = fieldpath::strings(&self.stream, ev);
         for s in &pieces {
             self.streamed.push_str(s);
+        }
+        if self.structured_spec.is_some() {
+            pieces = self.structured_pieces(ev, pieces);
         }
         self.answer.extend(fieldpath::strings(&self.text, ev));
         if let Some(s) = fieldpath::strings(&self.session, ev).into_iter().next() {
@@ -367,6 +414,7 @@ impl Parser {
     pub fn new(p: &Provider, structured_spec: Option<&str>) -> Parser {
         let mut st = OutState::new(p);
         st.structured_spec = structured_spec.map(FieldSpec::parse);
+        st.holding = st.structured_spec.is_some();
         Parser { st, format: p.output.format.clone(), raw_all: String::new(), raw_tail: String::new(), any_output: false }
     }
 
@@ -720,6 +768,40 @@ mod tests {
         v.set("session", "s1").set("prompt", "hi");
         let a = build_argv(&req, &v).unwrap();
         assert_eq!(a, vec!["ori", "claude", "--model", "m:free", "--", "-p", "--resume", "s1", "hi"]);
+    }
+
+    /// What a starter's parser streams live for these events (a schema'd ask when `schema` is set).
+    fn live_with(starter: &str, schema: bool, lines: &[&str]) -> String {
+        let text = crate::install::STARTERS.iter().find(|(n, _)| *n == format!("{starter}.toml")).unwrap().1;
+        let (p, _) = crate::provider::parse_provider(text, Some(starter)).unwrap();
+        let mut parser = Parser::new(&p, if schema { Some("structured_output") } else { None });
+        let mut live = String::new();
+        for l in lines {
+            let (pieces, _) = parser.st.on_event(&serde_json::from_str::<Value>(l).unwrap());
+            live.extend(pieces);
+        }
+        live
+    }
+
+    const LEAD_IN: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me check."}}}"#;
+    const TOOL: &str = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"StructuredOutput","input":{}}}}"#;
+    const JSON1: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"answer\":\"Ye"}}}"#;
+    const JSON2: &str = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"s\"}"}}}"#;
+
+    #[test]
+    fn schema_asks_stream_the_structured_answer_not_the_lead_in() {
+        assert_eq!(live_with("claude", true, &[LEAD_IN, TOOL, JSON1, JSON2]), "{\"answer\":\"Yes\"}");
+    }
+
+    #[test]
+    fn schema_asks_answered_in_text_still_stream() {
+        let piece = |s: &str| format!(r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{}}}}}}}"#, serde_json::to_string(s).unwrap());
+        assert_eq!(live_with("claude", true, &[&piece("{\"answer\":"), &piece("\"Yes\"}")]), "{\"answer\":\"Yes\"}");
+    }
+
+    #[test]
+    fn asks_without_a_schema_stream_text_as_before() {
+        assert_eq!(live_with("claude", false, &[LEAD_IN, TOOL, JSON1]), "Let me check.");
     }
 
     /// Feed a starter's output lines through the real parser.
