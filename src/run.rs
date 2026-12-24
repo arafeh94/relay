@@ -356,10 +356,11 @@ impl OutState {
     }
 }
 
-/// What the agent is doing, one line per tool call it starts, for a client
+/// What the agent is doing, one step per tool call it starts, for a client
 /// to show while it works ("Reading src/app.rs", "Running cargo test"):
 /// Claude Code's tool_use blocks and Codex's commands. The structured answer
-/// (StructuredOutput) and the to-do list are not steps.
+/// (StructuredOutput) and the to-do list are not steps. A command comes whole,
+/// with all its lines: the client cuts it to fit.
 pub fn steps(ev: &Value) -> Vec<String> {
     let mut out = Vec::new();
     match ev.get("type").and_then(Value::as_str) {
@@ -379,7 +380,7 @@ pub fn steps(ev: &Value) -> Vec<String> {
             match item.get("type").and_then(Value::as_str) {
                 Some("command_execution") => {
                     if let Some(c) = item.get("command").and_then(Value::as_str) {
-                        out.push(format!("Running {}", short(c, 90)));
+                        out.push(format!("Running {}", whole(c)));
                     }
                 }
                 Some("file_change") => out.push("Editing files".into()),
@@ -395,7 +396,7 @@ pub fn steps(ev: &Value) -> Vec<String> {
     out
 }
 
-/// One tool call as a short line: a verb, then what it acts on.
+/// One tool call in short: a verb, then what it acts on.
 pub fn step_line(name: &str, input: &Value) -> Option<String> {
     let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
     let path = |k: &str| s(k).map(short_path);
@@ -404,7 +405,7 @@ pub fn step_line(name: &str, input: &Value) -> Option<String> {
         "Read" | "NotebookRead" => format!("Reading {}", path("file_path").or_else(|| path("notebook_path"))?),
         "Edit" | "MultiEdit" | "NotebookEdit" => format!("Editing {}", path("file_path").or_else(|| path("notebook_path"))?),
         "Write" => format!("Writing {}", path("file_path")?),
-        "Bash" | "PowerShell" => format!("Running {}", short(s("command")?, 90)),
+        "Bash" | "PowerShell" => format!("Running {}", whole(s("command")?)),
         "Grep" => format!("Searching for {}", short(s("pattern")?, 60)),
         "Glob" => format!("Finding {}", short(s("pattern")?, 60)),
         "LS" => format!("Listing {}", path("path")?),
@@ -430,6 +431,15 @@ pub fn step_line(name: &str, input: &Value) -> Option<String> {
 fn short_path(p: &str) -> String {
     let parts: Vec<&str> = p.split(['/', '\\']).filter(|x| !x.is_empty()).collect();
     if parts.len() <= 3 { parts.join("/") } else { format!("…/{}", parts[parts.len() - 3..].join("/")) }
+}
+
+/// A command with all its lines, up to 4,000 characters (a script written inline can be huge).
+fn whole(t: &str) -> String {
+    let t = t.trim();
+    match t.char_indices().nth(4000) {
+        Some((at, _)) => format!("{}…", t[..at].trim_end()),
+        None => t.to_string(),
+    }
 }
 
 /// The first line of `t`, at most `max` characters.
@@ -953,7 +963,8 @@ mod tests {
             {"type":"tool_use","id":"d","name":"mcp__crew__jira_get_issue","input":{}}]}}"#).unwrap();
         assert_eq!(steps(&ev), vec!["Running git diff dev...HEAD --stat", "Reading …/src/routes/bank.ts", "Using crew: jira get issue"]);
         let codex: Value = serde_json::from_str(r#"{"type":"item.started","item":{"id":"i","type":"command_execution","command":"cargo test\nmore"}}"#).unwrap();
-        assert_eq!(steps(&codex), vec!["Running cargo test…"]);
+        assert_eq!(steps(&codex), vec!["Running cargo test\nmore"]);
+        assert_eq!(whole(&"é".repeat(5000)).chars().count(), 4001);
         assert!(steps(&serde_json::from_str::<Value>(r#"{"type":"user","message":{"content":[]}}"#).unwrap()).is_empty());
     }
 
