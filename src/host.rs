@@ -378,6 +378,8 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
     let mut stderr_acc = String::new();
     let mut end: Option<FailKind> = None;
     let mut cancel_at: Option<Instant> = None;
+    let mut last_out = Instant::now(); // reattached: the limit counts again from here
+    let mut hard_cap = false;
     let mut last_alive_check = Instant::now();
     let log: Option<LogSink> = ctl.log.clone();
     let mut steer = ctl.steer.take();
@@ -387,6 +389,7 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
         // stdout
         let bytes = read_from(&dir.join("stdout.log"), &mut out_off);
         if !bytes.is_empty() {
+            last_out = Instant::now();
             pending.extend_from_slice(&bytes);
             while let Some(i) = pending.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = pending.drain(..=i).collect();
@@ -441,7 +444,8 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
             let extra = ctl.extend.as_ref().map(|r| *r.borrow()).unwrap_or_default();
             if ctl.cancel.is_cancelled() {
                 end = Some(FailKind::Cancelled);
-            } else if started.elapsed() > timeout + extra {
+            } else if let Err(cap) = crate::run::time_left(started.elapsed(), last_out.elapsed(), timeout, extra) {
+                hard_cap = cap;
                 end = Some(FailKind::Timeout);
             }
             if end.is_some() {
@@ -480,5 +484,6 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
         return Outcome::fail(FailKind::Unreachable, e.to_string());
     }
     let code = exit.as_ref().and_then(|x| x.get("code")).and_then(|c| c.as_i64()).map(|c| c as i32);
-    parser.finish(p, vars, timeout, end, code == Some(0), code, &stderr_acc, started.elapsed().as_millis() as u64, started_wall)
+    let out = parser.finish(p, vars, timeout, end, code == Some(0), code, &stderr_acc, started.elapsed().as_millis() as u64, started_wall);
+    if hard_cap { crate::run::capped(out, timeout) } else { out }
 }
