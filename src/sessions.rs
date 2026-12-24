@@ -569,11 +569,12 @@ impl RelayServer {
             attachments: None,
             schema: None,
             stream: None,
+            session: None,
         };
         let (r, _) = match self.ask_inner(ask).await {
             Ok(x) => x,
             Err(_) => {
-                let ask = crate::tools::AskArgs { prompt: a.question.clone(), provider: None, model: None, route: Some(cfg.relay.summary_route.clone()), cwd: None, mode: None, attachments: None, schema: None, stream: None };
+                let ask = crate::tools::AskArgs { prompt: a.question.clone(), provider: None, model: None, route: Some(cfg.relay.summary_route.clone()), cwd: None, mode: None, attachments: None, schema: None, stream: None, session: None };
                 self.ask_inner(ask).await?
             }
         };
@@ -644,6 +645,7 @@ impl RelayServer {
             attachments: None,
             schema: None,
             stream: None,
+            session: None,
         };
         let (summary, via) = match self.ask_inner(ask).await {
             Ok((r, _)) if r.outcome.ok() => (r.outcome.answer, format!("{} ({})", r.provider, r.model.unwrap_or_default())),

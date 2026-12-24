@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 const MAX_INLINE: u64 = 256 * 1024;
 const MAX_IMAGE: u64 = 20 * 1024 * 1024;
 pub const SCHEMA_RETRIES: usize = 2;
+/// Claude Code takes a schema'd answer through its StructuredOutput tool. Asked to "answer as JSON", a model often
+/// writes the JSON as text first and is then told to call the tool: the whole conversation sent a second time.
+pub const STRUCTURED_NOTE: &str =
+    "\n\nGive the answer by calling the StructuredOutput tool, once, as your last step. Never write the JSON as text.";
 
 pub struct Prepared {
     pub images: Vec<PathBuf>,
@@ -150,6 +154,9 @@ impl Prepared {
                         vars.push(("schema_file".into(), f.to_string_lossy().into_owned()));
                     }
                     section.extend(s.args.iter().cloned());
+                    if s.args.iter().any(|a| a == "--json-schema") {
+                        prompt.push_str(STRUCTURED_NOTE);
+                    }
                 }
             } else {
                 prompt.push_str(&format!(
@@ -184,6 +191,11 @@ pub fn validate(schema: &Value, v: &Value) -> Result<(), String> {
     if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) }
 }
 
+/// Two counts that may each be unknown.
+fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a.is_none() && b.is_none() { None } else { Some(a.unwrap_or(0) + b.unwrap_or(0)) }
+}
+
 impl RelayServer {
     /// One call; with a schema, validate and retry up to 2 times with the error.
     pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared, log: Option<crate::run::LogSink>) -> Outcome {
@@ -207,6 +219,8 @@ impl RelayServer {
                 let mut f = Outcome::fail(FailKind::Error, format!("schema_invalid after {} retries: {err}", SCHEMA_RETRIES));
                 f.tokens_in = tokens.0;
                 f.tokens_out = tokens.1;
+                f.calls = out.calls;
+                f.tokens_cached = out.tokens_cached;
                 f.answer = out.answer;
                 f.any_output = true;
                 f.tool_seen = true; // don't fall back: the provider answered, just badly
@@ -218,9 +232,12 @@ impl RelayServer {
                 out.answer.chars().take(4000).collect::<String>()
             );
             let (tin, tout) = (out.tokens_in, out.tokens_out);
+            let (calls, cached) = (out.calls, out.tokens_cached);
             out = self.one_shot(t, choice, retry, cwd.clone(), None, prep, log.clone()).await;
             out.tokens_in += tin;
             out.tokens_out += tout;
+            out.calls = add(out.calls, calls);
+            out.tokens_cached = add(out.tokens_cached, cached);
         }
     }
 }

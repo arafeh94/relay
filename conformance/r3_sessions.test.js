@@ -60,6 +60,10 @@ test('structured_output_native_prompted_and_retry', async (t) => {
   let { ok, value: v } = await h.call('ask', { prompt: 'SCHEMA_GOOD', provider: 'fj', schema: schema() });
   assert.ok(ok, j(v));
   assert.deepEqual(v.json, { name: 'relay', ok: true });
+  // Claude Code is told to answer through its tool, not to write the JSON first.
+  ({ value: v } = await h.call('ask', { prompt: 'hi', provider: 'fj', schema: { type: 'string' } }));
+  assert.ok(v.error.message.includes('schema_invalid'), j(v));
+  assert.ok(v.answer.includes('StructuredOutput tool, once'), j(v));
   // no native flag: schema goes in the prompt, answer validated
   ({ ok, value: v } = await h.call('ask', { prompt: 'SCHEMA_GOOD', provider: 'plain', schema: schema() }));
   assert.ok(ok, j(v));

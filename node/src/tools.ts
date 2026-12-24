@@ -45,6 +45,17 @@ export interface AskArgs {
   attachments?: Attachment[] | null;
   schema?: any;
   stream?: boolean | null;
+  session?: string | null;
+}
+
+/** A session id goes into a command line: only what the CLIs' ids are made of. */
+function sessionOk(s: string): boolean {
+  return s.length <= 200 && /^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$/.test(s);
+}
+
+/** Two counts that may each be unknown. */
+function add(a: number | null, b: number | null): number | null {
+  return a === null && b === null ? null : (a ?? 0) + (b ?? 0);
 }
 
 let installHint: ((cli: string) => string) | null = null;
@@ -121,6 +132,8 @@ async function schemaLoop(app: App, t: Target, choice: ModeChoice, prompt: strin
       const f = failOutcome('error', `schema_invalid after ${features.SCHEMA_RETRIES} retries: ${err}`);
       f.tokens_in = out.tokens_in;
       f.tokens_out = out.tokens_out;
+      f.calls = out.calls;
+      f.tokens_cached = out.tokens_cached;
       f.answer = out.answer;
       f.any_output = true;
       f.tool_seen = true; // don't fall back: the provider answered, just badly
@@ -130,9 +143,12 @@ async function schemaLoop(app: App, t: Target, choice: ModeChoice, prompt: strin
     const retry = `${prompt}\n\nYour previous answer was:\n${takeChars(out.answer, 4000)}\n\nIt did not match the schema: ${err}\nReply again with only the corrected JSON.`;
     const tin = out.tokens_in;
     const tout = out.tokens_out;
+    const { calls, tokens_cached: cached } = out;
     out = await oneShot(app, t, choice, retry, cwd, null, prep, log);
     out.tokens_in += tin;
     out.tokens_out += tout;
+    out.calls = add(out.calls, calls);
+    out.tokens_cached = add(out.tokens_cached, cached);
   }
 }
 
@@ -151,6 +167,11 @@ export async function askWith(app: App, a: AskArgs, log: LogSink | null): Promis
     if (!ok) throw new Error(`cwd does not exist: ${a.cwd}`);
     cwd = a.cwd;
   } else cwd = app.paths.scratch();
+  const session = a.session ?? null;
+  if (session !== null) {
+    if (a.provider === null || a.provider === undefined) throw new Error('session needs `provider`: the one that session was made with');
+    if (!sessionOk(session)) throw new Error('session is not a session id');
+  }
   const prep = Prepared.make(a.attachments ?? [], a.schema === undefined ? null : a.schema);
   const [targets, skips, direct] = await app.targets(cfg, a.provider ?? null, a.model ?? null, a.route ?? null);
   const res = await app.execute(targets, skips, direct, mode, 'ask', null, async (t, choice) => {
@@ -158,6 +179,11 @@ export async function askWith(app: App, a: AskArgs, log: LogSink | null): Promis
       prep.supports(t.provider);
     } catch (e: any) {
       return failOutcome('config', e.message);
+    }
+    if (session !== null) {
+      const resume = t.provider.resume;
+      if (!resume) return failOutcome('config', `${t.provider.name} has no [resume] section`);
+      choice = { ...choice, args: [...choice.args, ...resume.args.map((x) => x.replaceAll('{session}', session))] };
     }
     return schemaLoop(app, t, choice, a.prompt, cwd, prep, log);
   });
@@ -284,6 +310,10 @@ export function register(t: Tools, app: App): void {
       mode: res.mode,
       tokens_in: o.tokens_in,
       tokens_out: o.tokens_out,
+      tokens_cached: o.tokens_cached,
+      calls: o.calls,
+      context: o.context,
+      session: o.session,
       duration_ms: o.duration_ms,
       skipped: res.skipped,
       note: res.note ?? null,

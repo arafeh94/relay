@@ -111,6 +111,14 @@ pub struct AskArgs {
     /// Send the answer's text while it is written, as MCP progress
     /// notifications on this call's progress token. Default false.
     pub stream: Option<bool>,
+    /// Carry on this session (the `session` of an earlier ask's result)
+    /// instead of starting a new one. Needs its `provider`, and the same `cwd`.
+    pub session: Option<String>,
+}
+
+/// A session id goes into a command line: only what the CLIs' ids are made of.
+fn session_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 200 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
 }
 
 impl RelayServer {
@@ -175,19 +183,35 @@ impl RelayServer {
             }
             None => self.app.paths.scratch(),
         };
+        if let Some(s) = &a.session {
+            if a.provider.is_none() {
+                return Err("session needs `provider`: the one that session was made with".into());
+            }
+            if !session_ok(s) {
+                return Err("session is not a session id".into());
+            }
+        }
         let prep = crate::features::Prepared::new(a.attachments.clone().unwrap_or_default(), a.schema.clone())?;
         let (targets, skips, direct) = self.app.targets(&cfg, a.provider.as_deref(), a.model.as_deref(), a.route.as_deref()).await?;
         let prompt = a.prompt.clone();
         let this = self.clone();
         let prep = Arc::new(prep);
         let prep2 = prep.clone();
+        let session = a.session.clone();
         let res = self
             .app
-            .execute(targets, skips, direct, mode, "ask", None, move |t: Target, choice: ModeChoice| {
+            .execute(targets, skips, direct, mode, "ask", None, move |t: Target, mut choice: ModeChoice| {
                 let (this, prep, prompt, cwd, log) = (this.clone(), prep2.clone(), prompt.clone(), cwd.clone(), log.clone());
+                let session = session.clone();
                 Box::pin(async move {
                     if let Err(e) = prep.supports(&t.provider) {
                         return run::Outcome::fail(run::FailKind::Config, e);
+                    }
+                    if let Some(s) = &session {
+                        match &t.provider.resume {
+                            Some(r) => choice.args.extend(r.args.iter().map(|x| x.replace("{session}", s))),
+                            None => return run::Outcome::fail(run::FailKind::Config, format!("{} has no [resume] section", t.provider.name)),
+                        }
                     }
                     this.schema_loop(&t, &choice, &prompt, cwd, &prep, log).await
                 })
@@ -340,6 +364,10 @@ impl RelayServer {
             "mode": res.mode,
             "tokens_in": o.tokens_in,
             "tokens_out": o.tokens_out,
+            "tokens_cached": o.tokens_cached,
+            "calls": o.calls,
+            "context": o.context,
+            "session": o.session,
             "duration_ms": o.duration_ms,
             "skipped": res.skipped,
             "note": res.note,

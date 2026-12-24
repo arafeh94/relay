@@ -349,7 +349,7 @@ async function main() {
     }
   }
   if (tool) {
-    out({ message: { content: [{ input: {}, name: 'Edit', type: 'tool_use' }], usage: { cache_read_input_tokens: 100, input_tokens: 5 } }, session_id: session, type: 'assistant' });
+    out({ message: { id: 'msg-1', content: [{ input: {}, name: 'Edit', type: 'tool_use' }], usage: { cache_read_input_tokens: 100, input_tokens: 5 } }, session_id: session, type: 'assistant' });
   }
   if (toolfail) {
     out({ is_error: true, result: 'crashed after editing', session_id: session, type: 'result' });
@@ -377,7 +377,7 @@ async function main() {
     return waitEof();
   }
   out({
-    message: { content: [{ text: answer, type: 'text' }], usage: { cache_creation_input_tokens: 10, cache_read_input_tokens: 1000, input_tokens: 7 } },
+    message: { id: 'msg-2', content: [{ text: answer, type: 'text' }], usage: { cache_creation_input_tokens: 10, cache_read_input_tokens: 1000, input_tokens: 7 } },
     session_id: session,
     type: 'assistant',
   });

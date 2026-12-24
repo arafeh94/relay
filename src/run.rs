@@ -61,6 +61,10 @@ pub struct Outcome {
     pub tokens_in: u64,
     pub tokens_out: u64,
     pub context: Option<u64>,
+    /// How many times the model was called (Claude Code's assistant messages); None when the CLI doesn't tell.
+    pub calls: Option<u64>,
+    /// The part of `tokens_in` read from the prompt cache; None when the CLI doesn't tell.
+    pub tokens_cached: Option<u64>,
     pub tool_seen: bool,
     pub any_output: bool,
     pub exit_code: Option<i32>,
@@ -200,6 +204,9 @@ struct OutState {
     tokens_in: u64,
     tokens_out: u64,
     ctx: Option<u64>,
+    /// Ids of the model's messages: one a call, however many events each comes in.
+    messages: std::collections::HashSet<String>,
+    cached: Option<u64>,
     is_error: bool,
     err_text: Vec<String>,
     tool_seen: bool,
@@ -236,6 +243,8 @@ impl OutState {
             tokens_in: 0,
             tokens_out: 0,
             ctx: None,
+            messages: Default::default(),
+            cached: None,
             is_error: false,
             err_text: vec![],
             tool_seen: false,
@@ -307,6 +316,19 @@ impl OutState {
         }
         if let Some(n) = fieldpath::sum(&self.context, ev) {
             self.ctx = Some(n);
+        }
+        match ev.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                if let Some(id) = ev.pointer("/message/id").and_then(Value::as_str) {
+                    self.messages.insert(id.to_string());
+                }
+            }
+            Some("result") => {
+                if let Some(n) = ev.pointer("/usage/cache_read_input_tokens").and_then(Value::as_u64) {
+                    self.cached = Some(self.cached.unwrap_or(0) + n);
+                }
+            }
+            _ => {}
         }
         if fieldpath::any_match(&self.error, ev) {
             self.is_error = true;
@@ -590,6 +612,8 @@ impl Parser {
             tokens_in: st.tokens_in,
             tokens_out: st.tokens_out,
             context: st.ctx.filter(|c| *c > 0),
+            calls: Some(st.messages.len() as u64).filter(|n| *n > 0),
+            tokens_cached: st.cached,
             tool_seen: st.tool_seen,
             any_output: self.any_output,
             exit_code,

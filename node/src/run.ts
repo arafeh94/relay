@@ -32,6 +32,10 @@ export interface Outcome {
   tokens_in: number;
   tokens_out: number;
   context: number | null;
+  /** How many times the model was called (Claude Code's assistant messages); null when the CLI doesn't tell. */
+  calls: number | null;
+  /** The part of `tokens_in` read from the prompt cache; null when the CLI doesn't tell. */
+  tokens_cached: number | null;
   tool_seen: boolean;
   any_output: boolean;
   exit_code: number | null;
@@ -50,6 +54,8 @@ export function emptyOutcome(): Outcome {
     tokens_in: 0,
     tokens_out: 0,
     context: null,
+    calls: null,
+    tokens_cached: null,
     tool_seen: false,
     any_output: false,
     exit_code: null,
@@ -215,6 +221,9 @@ class OutState {
   tokens_in = 0;
   tokens_out = 0;
   ctx: number | null = null;
+  /** Ids of the model's messages: one a call, however many events each comes in. */
+  messages = new Set<string>();
+  cached: number | null = null;
   is_error = false;
   err_text: string[] = [];
   tool_seen = false;
@@ -253,6 +262,8 @@ class OutState {
     if (to !== undefined) this.tokens_out += to;
     const c = fieldpath.sum(this.context, ev);
     if (c !== undefined) this.ctx = c;
+    if (ev?.type === 'assistant' && typeof ev.message?.id === 'string') this.messages.add(ev.message.id);
+    if (ev?.type === 'result' && typeof ev.usage?.cache_read_input_tokens === 'number') this.cached = (this.cached ?? 0) + ev.usage.cache_read_input_tokens;
     if (fieldpath.anyMatch(this.error, ev)) {
       this.is_error = true;
       this.err_text.push(...fieldpath.strings(this.error_text, ev));
@@ -427,6 +438,8 @@ export class Parser {
       tokens_in: st.tokens_in,
       tokens_out: st.tokens_out,
       context: st.ctx !== null && st.ctx > 0 ? st.ctx : null,
+      calls: st.messages.size > 0 ? st.messages.size : null,
+      tokens_cached: st.cached,
       tool_seen: st.tool_seen,
       any_output: this.any_output,
       exit_code: exitCode,

@@ -204,6 +204,14 @@ asyncio.run(main())
 Without a key, start `relay.cmd stdio` with the library's stdio client
 instead. To hear when a task ends without polling, read `GET /events` (below).
 
+## Carrying on an ask
+
+An `ask` result has the `session` it ran in. Pass it back as `session`, with the same `provider` and `cwd`, and the
+next `ask` carries on from there: the model still knows what it read, so the prompt holds only what's new. It needs a
+provider with a `[resume]` section. The result also says how many times the model was called (`calls`), how much of
+`tokens_in` came from the prompt cache (`tokens_cached`) and how full the session is (`context`); each is null when
+the CLI doesn't tell.
+
 ## Streaming
 
 Optional: clients that don't ask get exactly what they got before. Text is

@@ -55,6 +55,27 @@ test('ask_text_and_stream_json', async (t) => {
   assert.ok(Date.now() - t0 < 10_000);
 });
 
+test('ask_carries_on_a_session_and_counts_calls', async (t) => {
+  const h = await harness(t);
+  let { ok, value: v } = await h.call('ask', { prompt: 'TOOL first', provider: 'fj' });
+  assert.ok(ok, j(v));
+  assert.deepEqual([v.calls, v.tokens_cached, v.context], [2, 2000, 1017], j(v));
+  const session = v.session;
+
+  ({ ok, value: v } = await h.call('ask', { prompt: 'ARGS', provider: 'fj', session }));
+  assert.ok(ok, j(v));
+  assert.equal(v.session, session);
+  assert.ok(v.answer.includes(`"--resume","${session}"`), j(v));
+
+  // It belongs to one provider, one that can resume, and its id is an id.
+  ({ ok, value: v } = await h.call('ask', { prompt: 'x', session }));
+  assert.ok(!ok && j(v).includes('session needs `provider`'), j(v));
+  ({ ok, value: v } = await h.call('ask', { prompt: 'x', provider: 'ft', session }));
+  assert.ok(!ok && j(v).includes('no [resume] section'), j(v));
+  ({ ok, value: v } = await h.call('ask', { prompt: 'x', provider: 'fj', session: '--model' }));
+  assert.ok(!ok && j(v).includes('not a session id'), j(v));
+});
+
 test('stdin_jsonl_message_carries_event_for_agy', async (t) => {
   // Antigravity's agy reads a stdin message by its "event" field (Claude Code by "type"): both are sent.
   const h = await harness(t);

@@ -106,6 +106,13 @@ export const TOOL_DEFS: ToolDef[] = [
         "schema": {
           "description": "JSON Schema the answer must match; the result is validated JSON."
         },
+        "session": {
+          "description": "Carry on this session (the `session` of an earlier ask's result)\ninstead of starting a new one. Needs its `provider`, and the same `cwd`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "stream": {
           "description": "Send the answer's text while it is written, as MCP progress\nnotifications on this call's progress token. Default false.",
           "type": [

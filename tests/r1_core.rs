@@ -48,6 +48,28 @@ async fn ask_text_and_stream_json() {
 }
 
 #[tokio::test]
+async fn ask_carries_on_a_session_and_counts_calls() {
+    let h = harness().await;
+    let (ok, v) = h.call("ask", json!({"prompt": "TOOL first", "provider": "fj"})).await;
+    assert!(ok, "{v}");
+    assert_eq!((&v["calls"], &v["tokens_cached"], &v["context"]), (&json!(2), &json!(2000), &json!(1017)), "{v}");
+    let session = v["session"].as_str().unwrap().to_string();
+
+    let (ok, v) = h.call("ask", json!({"prompt": "ARGS", "provider": "fj", "session": session})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["session"], json!(session), "{v}");
+    assert!(v["answer"].as_str().unwrap().contains(&format!("\"--resume\",\"{session}\"")), "{v}");
+
+    // It belongs to one provider, one that can resume, and its id is an id.
+    let (ok, v) = h.call("ask", json!({"prompt": "x", "session": session})).await;
+    assert!(!ok && v.to_string().contains("session needs `provider`"), "{v}");
+    let (ok, v) = h.call("ask", json!({"prompt": "x", "provider": "ft", "session": session})).await;
+    assert!(!ok && v.to_string().contains("no [resume] section"), "{v}");
+    let (ok, v) = h.call("ask", json!({"prompt": "x", "provider": "fj", "session": "--model"})).await;
+    assert!(!ok && v.to_string().contains("not a session id"), "{v}");
+}
+
+#[tokio::test]
 async fn route_falls_back_and_benches() {
     let h = harness().await;
     let (ok, v) = h.call("ask", json!({"prompt": "route me"})).await;

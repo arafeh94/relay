@@ -70,6 +70,10 @@ async fn structured_output_native_prompted_and_retry() {
     let (ok, v) = h.call("ask", json!({"prompt": "SCHEMA_GOOD", "provider": "fj", "schema": schema()})).await;
     assert!(ok, "{v}");
     assert_eq!(v["json"], json!({"name": "relay", "ok": true}));
+    // Claude Code is told to answer through its tool, not to write the JSON first.
+    let (_, v) = h.call("ask", json!({"prompt": "hi", "provider": "fj", "schema": {"type": "string"}})).await;
+    assert!(v["error"]["message"].as_str().unwrap().contains("schema_invalid"), "{v}");
+    assert!(v["answer"].as_str().unwrap().contains("StructuredOutput tool, once"), "{v}");
     // no native flag: schema goes in the prompt, answer validated
     let (ok, v) = h.call("ask", json!({"prompt": "SCHEMA_GOOD", "provider": "plain", "schema": schema()})).await;
     assert!(ok, "{v}");

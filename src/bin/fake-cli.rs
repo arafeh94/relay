@@ -182,7 +182,7 @@ fn main() {
         }
     }
     if tool {
-        out(json!({"type": "assistant", "session_id": session, "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));
+        out(json!({"type": "assistant", "session_id": session, "message": {"id": "msg-1", "content": [{"type": "tool_use", "name": "Edit", "input": {}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));
     }
     if toolfail {
         out(json!({"type": "result", "is_error": true, "result": "crashed after editing", "session_id": session}));
@@ -204,7 +204,7 @@ fn main() {
         out(json!({"type": "result", "is_error": true, "result": "boom", "session_id": session}));
         return wait_eof(jsonl_in);
     }
-    out(json!({"type": "assistant", "session_id": session, "message": {"content": [{"type": "text", "text": answer}], "usage": {"input_tokens": 7, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 10}}}));
+    out(json!({"type": "assistant", "session_id": session, "message": {"id": "msg-2", "content": [{"type": "text", "text": answer}], "usage": {"input_tokens": 7, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 10}}}));
     let mut result = json!({"type": "result", "is_error": false, "result": answer, "session_id": session,
         "usage": {"input_tokens": 12, "cache_read_input_tokens": 2000, "cache_creation_input_tokens": 20, "output_tokens": 34}});
     if prompt.contains("SCHEMA_GOOD") {

@@ -18,6 +18,12 @@ const require = createRequire(import.meta.url);
 const MAX_INLINE = 256 * 1024;
 const MAX_IMAGE = 20 * 1024 * 1024;
 export const SCHEMA_RETRIES = 2;
+/**
+ * Claude Code takes a schema'd answer through its StructuredOutput tool. Asked to "answer as JSON", a model often
+ * writes the JSON as text first and is then told to call the tool: the whole conversation sent a second time.
+ */
+export const STRUCTURED_NOTE =
+  '\n\nGive the answer by calling the StructuredOutput tool, once, as your last step. Never write the JSON as text.';
 
 export interface Attachment {
   path: string;
@@ -266,6 +272,7 @@ export class Prepared {
             vars.push(['schema_file', f]);
           }
           section.push(...s.args);
+          if (s.args.includes('--json-schema')) prompt += STRUCTURED_NOTE;
         }
       } else {
         prompt += `\n\nReply with only one JSON value that matches this JSON Schema. No prose, no code fences.\nSchema: ${c}`;
