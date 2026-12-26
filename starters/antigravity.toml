@@ -63,3 +63,6 @@ reset    = "retry (?:after|in) ([^.\\n\"]+)"
 
 [extras]
 run = ["agy", "mcp", "list"]
+
+[agents]
+# Antigravity's own agents (always on). It has no setting for how many run at once: an ask's limit has to be in its prompt.

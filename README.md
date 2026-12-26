@@ -266,6 +266,9 @@ leaving it out runs the provider as its file has it. The CLI runs the agents: Re
 them, as the provider's `[agents]` section says. `providers` lists "agents" among the features of those that have one;
 for the others the call runs without, and the result's `agents` is null.
 
+Claude Code, Ori and Codex keep to the limit themselves. OpenCode and Antigravity have no setting for it, so say it in
+the prompt too. DeepCode and plain Ollama models have no agents.
+
 ## Providers
 
 `%LOCALAPPDATA%\Relay\providers\*.toml`. Shipped: `claude`, `opencode`, `ori`,

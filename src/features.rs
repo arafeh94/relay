@@ -149,7 +149,7 @@ impl Prepared {
                         // For CLIs that take the schema as a file (Codex --output-schema).
                         let f = work.join("schema.json");
                         std::fs::create_dir_all(work)
-                            .and_then(|_| std::fs::write(&f, schema.to_string()))
+                            .and_then(|_| std::fs::write(&f, if s.strict { strict(schema).to_string() } else { compact.clone() }))
                             .map_err(|e| format!("can't write the schema file: {e}"))?;
                         vars.push(("schema_file".into(), f.to_string_lossy().into_owned()));
                     }
@@ -185,6 +185,62 @@ pub fn json_of(o: &Outcome) -> Result<Value, String> {
     serde_json::from_str(&strip_fences(&o.answer)).map_err(|e| format!("the answer is not JSON ({e})"))
 }
 
+/// The answer's JSON, if it matches the schema. An optional property left null counts as left out.
+pub fn checked(schema: &Value, o: &Outcome) -> Result<Value, String> {
+    let mut v = json_of(o)?;
+    drop_nulls(schema, &mut v);
+    validate(schema, &v).map(|_| v)
+}
+
+fn required(schema: &Value, name: &str) -> bool {
+    schema["required"].as_array().is_some_and(|r| r.iter().any(|x| x == name))
+}
+
+fn takes_null(schema: &Value) -> bool {
+    match &schema["type"] {
+        Value::String(t) => t == "null",
+        Value::Array(ts) => ts.iter().any(|t| t == "null"),
+        _ => true, // it doesn't say: null may mean something
+    }
+}
+
+fn drop_nulls(schema: &Value, v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            let Some(props) = schema["properties"].as_object() else { return };
+            o.retain(|k, v| !v.is_null() || required(schema, k) || props.get(k).is_none_or(takes_null));
+            for (k, v) in o.iter_mut() {
+                if let Some(s) = props.get(k) {
+                    drop_nulls(s, v);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| drop_nulls(&schema["items"], v)),
+        _ => {}
+    }
+}
+
+/// The schema as OpenAI's strict mode takes it: objects have no other properties and require all of theirs, and one
+/// that was optional may be null.
+fn strict(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    if let Some(props) = schema["properties"].as_object() {
+        let props = props.iter().map(|(k, s)| {
+            let s = strict(s);
+            let s = if required(schema, k) || (takes_null(&s) && !s["type"].is_null()) { s } else { json!({"anyOf": [s, {"type": "null"}]}) };
+            (k.clone(), s)
+        });
+        let props: serde_json::Map<String, Value> = props.collect();
+        out["required"] = props.keys().cloned().collect();
+        out["properties"] = Value::Object(props);
+        out["additionalProperties"] = json!(false);
+    }
+    if schema["items"].is_object() {
+        out["items"] = strict(&schema["items"]);
+    }
+    out
+}
+
 pub fn validate(schema: &Value, v: &Value) -> Result<(), String> {
     let val = jsonschema::validator_for(schema).map_err(|e| e.to_string())?;
     let errs: Vec<String> = val.iter_errors(v).map(|e| format!("{} at {}", e, e.instance_path())).take(5).collect();
@@ -206,7 +262,7 @@ impl RelayServer {
             if !out.ok() {
                 return out;
             }
-            let err = match json_of(&out).and_then(|v| validate(schema, &v).map(|_| v)) {
+            let err = match checked(schema, &out) {
                 Ok(v) => {
                     out.structured = Some(v.clone());
                     out.answer = v.to_string();
@@ -239,5 +295,25 @@ impl RelayServer {
             out.calls = add(out.calls, calls);
             out.tokens_cached = add(out.tokens_cached, cached);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_strict_schema_asks_for_everything_and_takes_null_for_the_optional() {
+        let schema = json!({"type": "object", "properties": {"answer": {"type": "string"}, "next": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "why": {"type": "string"}}, "required": ["title"]}}}, "required": ["answer"]});
+        let s = strict(&schema);
+        assert_eq!(s["required"], json!(["answer", "next"]));
+        assert_eq!(s["additionalProperties"], false);
+        assert_eq!(s["properties"]["answer"], json!({"type": "string"}));
+        let item = &s["properties"]["next"]["anyOf"][0]["items"];
+        assert_eq!((&item["additionalProperties"], &item["required"]), (&json!(false), &json!(["title", "why"])));
+        let said = |v: Value| Outcome { answer: v.to_string(), ..Default::default() };
+        assert_eq!(checked(&schema, &said(json!({"answer": "a", "next": null}))), Ok(json!({"answer": "a"})));
+        assert_eq!(checked(&schema, &said(json!({"answer": "a", "next": [{"title": "t", "why": null}]}))), Ok(json!({"answer": "a", "next": [{"title": "t"}]})));
+        assert!(checked(&schema, &said(json!({"answer": null}))).is_err());
     }
 }

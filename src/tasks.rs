@@ -572,7 +572,7 @@ pub async fn finish_turn(app: Arc<App>, task: String, n: i64, row: TaskRow, res:
             let mut err = r.outcome.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message));
             let mut structured = None;
             if let (Some(schema), "done") = (&schema, st) {
-                match crate::features::json_of(&r.outcome).and_then(|v| crate::features::validate(schema, &v).map(|_| v)) {
+                match crate::features::checked(schema, &r.outcome) {
                     Ok(v) => structured = Some(v.to_string()),
                     Err(e) => {
                         let retries = app.db.turns(&task).unwrap_or_default().iter().rev().take_while(|t| t.kind == "schema_retry").count();

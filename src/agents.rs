@@ -1,8 +1,9 @@
-//! The agents a CLI starts for parts of its work, followed while they run (Claude Code's stream-json): which there are,
-//! what each is doing, and what it reported back.
+//! The agents a CLI starts for parts of its work, followed while they run (Claude Code, Codex, OpenCode, Antigravity):
+//! which there are, what each is doing, and what it reported back, as far as the CLI says.
 
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// An agent's report, cut to this many characters.
 const REPORT: usize = 4000;
@@ -13,6 +14,16 @@ pub struct Agents {
     running: HashMap<String, Option<String>>,
     /// Done without a report yet: it comes as the result of the tool call.
     late: HashSet<String>,
+    /// Those of the other CLIs, by their own id, in the order they started.
+    open: Vec<Open>,
+}
+
+struct Open {
+    id: String,
+    /// Antigravity's log of the agent: what it did and reported is only there.
+    log: Option<PathBuf>,
+    /// The steps already told.
+    told: usize,
 }
 
 impl Agents {
@@ -21,6 +32,19 @@ impl Agents {
     pub fn on_event(&mut self, ev: &Value) -> Vec<Value> {
         let s = |k: &str| ev.get(k).and_then(Value::as_str);
         match (s("type"), s("subtype")) {
+            (Some("item.completed"), _) if ev["item"]["type"] == "collab_tool_call" => self.codex(&ev["item"]),
+            (Some("tool_use"), _) if ev["part"]["tool"] == "subagent" => {
+                let state = &ev["part"]["state"];
+                let id = state.pointer("/metadata/metadata/sessionID").or_else(|| state.pointer("/metadata/sessionID")).and_then(Value::as_str);
+                self.start(id, state["input"]["description"].as_str(), None)
+            }
+            // OpenCode says which it still waits for: the others are done.
+            (Some("background_wait"), _) => {
+                let left: HashSet<&str> = ev["jobs"].as_array().into_iter().flatten().filter_map(|j| j["id"].as_str()).collect();
+                let done: Vec<String> = self.open.iter().map(|o| o.id.clone()).filter(|id| !left.contains(id.as_str())).collect();
+                done.iter().filter_map(|id| self.stop(id, "done", None)).collect()
+            }
+            (None, _) if ev["event"] == "step_update" => self.antigravity(&ev["step_update"]),
             (Some("system"), Some("task_started")) if s("task_type") == Some("local_agent") => {
                 let Some(id) = s("tool_use_id") else { return vec![] };
                 // Started by another agent: its work shows as that agent's.
@@ -80,6 +104,105 @@ impl Agents {
             _ => vec![],
         }
     }
+
+    /// The CLI is done: what still ran ended with it.
+    pub fn end(&mut self) -> Vec<Value> {
+        let mut out = self.logs();
+        for id in self.open.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
+            out.extend(self.stop(&id, "done", None));
+        }
+        out
+    }
+
+    fn start(&mut self, id: Option<&str>, title: Option<&str>, log: Option<PathBuf>) -> Vec<Value> {
+        let Some(id) = id.filter(|id| !self.open.iter().any(|o| o.id == *id)) else { return vec![] };
+        self.open.push(Open { id: id.into(), log, told: 0 });
+        vec![json!({"agent": id, "state": "running", "title": title.map(titled).filter(|t| !t.is_empty()).unwrap_or("Agent".into())})]
+    }
+
+    fn stop(&mut self, id: &str, state: &str, report: Option<&str>) -> Option<Value> {
+        let at = self.open.iter().position(|o| o.id == id)?;
+        self.open.remove(at);
+        Some(json!({"agent": id, "state": state, "report": report.map(cut).filter(|r| !r.is_empty())}))
+    }
+
+    /// Codex: `spawn_agent` names the agent it started (none when its limit refused it), and every later call says how
+    /// those it was about are, with what they last said.
+    fn codex(&mut self, item: &Value) -> Vec<Value> {
+        if item["tool"] == "spawn_agent" {
+            return self.start(item["receiver_thread_ids"][0].as_str(), item["prompt"].as_str(), None);
+        }
+        let mut out = vec![];
+        for (id, how) in item["agents_states"].as_object().into_iter().flatten() {
+            let state = match how["status"].as_str() {
+                Some("completed") => "done",
+                Some("errored" | "not_found") => "failed",
+                Some("shutdown" | "interrupted") => "stopped",
+                _ => continue,
+            };
+            out.extend(self.stop(id, state, how["message"].as_str()));
+        }
+        out
+    }
+
+    /// Antigravity: a step names the agents it started and each one's log. A system message is a report that came.
+    fn antigravity(&mut self, step: &Value) -> Vec<Value> {
+        match step["step_type"].as_str() {
+            Some("subagent") if step["state"] == "DONE" => {
+                let mut out = vec![];
+                for a in step.pointer("/subagent_info/subagents").and_then(Value::as_array).into_iter().flatten() {
+                    let log = a["log_uri"].as_str().and_then(|u| u.strip_prefix("file:///")).map(|p| PathBuf::from(p.replace("%20", " ")));
+                    out.extend(self.start(a["conversation_id"].as_str(), a["role"].as_str(), log));
+                }
+                out
+            }
+            Some("system_message") => self.logs(),
+            _ => vec![],
+        }
+    }
+
+    /// What the agents' logs say since they were last read: the steps, and the report of one that sent it.
+    fn logs(&mut self) -> Vec<Value> {
+        let (mut out, mut done) = (vec![], vec![]);
+        for o in &mut self.open {
+            let Some(text) = o.log.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else { continue };
+            let (mut seen, mut report) = (0, None);
+            for ev in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+                for call in ev["tool_calls"].as_array().into_iter().flatten() {
+                    // Its arguments are JSON inside strings.
+                    let arg = |k: &str| call["args"][k].as_str().map(|v| serde_json::from_str::<String>(v).unwrap_or(v.into()));
+                    let step = match call["name"].as_str() {
+                        Some("send_message") => {
+                            report = arg("Message").or(report);
+                            continue;
+                        }
+                        Some("read_file" | "view_file") => crate::run::step_line("Read", &json!({"file_path": arg("Path").or_else(|| arg("AbsolutePath"))})),
+                        Some("run_command") => crate::run::step_line("Bash", &json!({"command": arg("CommandLine").or_else(|| arg("Command"))})),
+                        Some("grep_search") => crate::run::step_line("Grep", &json!({"pattern": arg("Query")})),
+                        Some(name) => Some(format!("Using {name}")),
+                        None => None,
+                    };
+                    seen += 1;
+                    if let Some(step) = step.filter(|_| seen > o.told) {
+                        out.push(json!({"agent": o.id, "step": step}));
+                    }
+                }
+            }
+            o.told = o.told.max(seen);
+            if let Some(r) = report {
+                done.push((o.id.clone(), r));
+            }
+        }
+        out.extend(done.iter().filter_map(|(id, r)| self.stop(id, "done", Some(r))).collect::<Vec<_>>());
+        out
+    }
+}
+
+/// An agent's name from what it was asked: its first sentence, short.
+fn titled(asked: &str) -> String {
+    let line = asked.trim().lines().next().unwrap_or("");
+    let first = line.split_once(". ").map_or(line, |(a, _)| a).trim_end_matches('.');
+    if first.chars().count() <= 60 { first.into() } else { first.chars().take(59).collect::<String>().trim_end().to_string() + "\u{2026}" }
 }
 
 /// A report without the frame Claude Code puts around it for the model ("[Subagent hand-back] ... The report follows:",
@@ -128,5 +251,44 @@ mod tests {
         );
         // A background command ends the same way, and is no agent.
         assert!(a.on_event(&ev(r#"{"type":"system","subtype":"task_notification","tool_use_id":"b1","status":"completed"}"#)).is_empty());
+    }
+
+    #[test]
+    fn codex_opencode_and_antigravity_say_it_their_own_way() {
+        let ev = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let mut a = Agents::default();
+        assert_eq!(
+            a.on_event(&ev(r#"{"type":"item.completed","item":{"type":"collab_tool_call","tool":"spawn_agent","receiver_thread_ids":["c1"],"prompt":"Read a.txt in the workspace. Do not modify anything.","agents_states":{"c1":{"status":"pending_init"}}}}"#)),
+            vec![json!({"agent": "c1", "state": "running", "title": "Read a.txt in the workspace"})]
+        );
+        // The limit refused this one.
+        assert!(a.on_event(&ev(r#"{"type":"item.completed","item":{"type":"collab_tool_call","tool":"spawn_agent","receiver_thread_ids":[],"prompt":"Read b.txt","agents_states":{},"status":"failed"}}"#)).is_empty());
+        assert_eq!(
+            a.on_event(&ev(r#"{"type":"item.completed","item":{"type":"collab_tool_call","tool":"wait","agents_states":{"c1":{"status":"completed","message":"alpha=1"}}}}"#)),
+            vec![json!({"agent": "c1", "state": "done", "report": "alpha=1"})]
+        );
+        assert!(a.end().is_empty());
+
+        for (id, name) in [("s1", "Read a.txt"), ("s2", "Read b.txt")] {
+            let got = a.on_event(&json!({"type": "tool_use", "part": {"tool": "subagent", "state": {"input": {"description": name}, "metadata": {"metadata": {"sessionID": id}}}}}));
+            assert_eq!(got, vec![json!({"agent": id, "state": "running", "title": name})]);
+        }
+        assert_eq!(a.on_event(&ev(r#"{"type":"background_wait","jobs":[{"id":"s2","kind":"subagent"}]}"#)), vec![json!({"agent": "s1", "state": "done", "report": null})]);
+        assert_eq!(a.end(), vec![json!({"agent": "s2", "state": "done", "report": null})]);
+
+        let log = std::env::temp_dir().join(format!("relay-agents-{}.jsonl", std::process::id()));
+        let uri = format!("file:///{}", log.display().to_string().replace('\\', "/"));
+        let sub = json!({"event": "step_update", "step_update": {"state": "DONE", "step_type": "subagent", "subagent_info": {"subagents": [{"role": "Reader", "conversation_id": "g1", "log_uri": uri}]}}});
+        assert_eq!(a.on_event(&sub), vec![json!({"agent": "g1", "state": "running", "title": "Reader"})]);
+        let lines = [
+            json!({"tool_calls": [{"name": "read_file", "args": {"Path": "\"C:\\\\x\\\\a.txt\""}}]}),
+            json!({"tool_calls": [{"name": "send_message", "args": {"Message": "\"alpha=1\""}}]}),
+        ];
+        std::fs::write(&log, lines.map(|l| l.to_string()).join("\n")).unwrap();
+        let got = a.on_event(&ev(r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"system_message"}}"#));
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0]["step"].as_str().unwrap().starts_with("Reading ") && got[0]["step"].as_str().unwrap().ends_with("a.txt"), "{got:?}");
+        assert_eq!(got[1], json!({"agent": "g1", "state": "done", "report": "alpha=1"}));
     }
 }

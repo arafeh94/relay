@@ -894,6 +894,11 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
     if let Some(t) = stdin_task {
         t.abort();
     }
+    if let Some(log) = ctl.log.as_ref().filter(|_| end.is_none()) {
+        for a in parser.st.agents.end() {
+            log("agent", &a.to_string());
+        }
+    }
     let stderr_text = tokio::time::timeout(Duration::from_secs(5), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
     let out = parser.finish(
         &p,

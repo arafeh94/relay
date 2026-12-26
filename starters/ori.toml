@@ -84,3 +84,9 @@ parser = "claude-jsonl"
 [context]
 window  = 128000
 compact = "/compact"
+
+[agents]
+# Claude Code's own agents, as in claude.toml.
+readonly = ["--tools", "Agent"]
+env      = { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = "{agents}", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH = "1" }
+off      = ["--disallowedTools", "Agent"]

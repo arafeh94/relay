@@ -47,3 +47,6 @@ args = ["-s", "{session}"]
 
 [context]
 window = 32768
+
+[agents]
+# OpenCode's own agents (always on). It has no setting for how many run at once: an ask's limit has to be in its prompt.

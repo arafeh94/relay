@@ -81,3 +81,6 @@ run = ["opencode", "api", "post", "/api/session/{session}/interrupt"]
 
 [context]
 window = 128000
+
+[agents]
+# OpenCode's own agents (always on). It has no setting for how many run at once: an ask's limit has to be in its prompt.

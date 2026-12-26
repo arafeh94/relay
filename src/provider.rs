@@ -273,6 +273,9 @@ pub struct AttachSec {
 pub struct SchemaSec {
     pub args: Vec<String>,
     pub result: Option<String>,
+    /// The CLI only takes OpenAI's strict schemas (no other properties, every property required): it is given the
+    /// schema that way, and what it left null is dropped from the answer.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

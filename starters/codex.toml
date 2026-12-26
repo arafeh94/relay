@@ -54,7 +54,8 @@ image_args = ["-i", "{path}"]
 files      = "inline"
 
 [schema]
-args = ["--output-schema", "{schema_file}"]
+args   = ["--output-schema", "{schema_file}"]
+strict = true   # OpenAI takes only strict schemas
 
 [auth]
 run        = ["codex", "login", "status"]
@@ -67,3 +68,8 @@ reset    = "try again (?:at|in) ([^.\\n\"]+)"
 
 [extras]
 run = ["codex", "mcp", "list"]
+
+[agents]
+# Codex's own agents, for an ask that says how many may run at once. Codex refuses one over the limit.
+args = ["-c", "agents.max_threads={agents}"]
+off  = ["-c", "agents.enabled=false"]
