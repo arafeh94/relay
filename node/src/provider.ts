@@ -22,6 +22,13 @@ export function parseMode(s: string): Mode {
   throw new Error(`unknown mode '${t}' (readonly | ask | auto | allow)`);
 }
 
+export interface AgentsSec {
+  args: string[];
+  readonly: string[];
+  env: Record<string, string>;
+  off: string[];
+}
+
 export interface ArgsSec {
   args: string[];
 }
@@ -140,6 +147,8 @@ export interface Provider {
   resume: ArgsSec | null;
   continue: ArgsSec | null;
   btw: ArgsSec | null;
+  /** How to cap the CLI's own agents. Read and checked; `ask`'s `agents` is the Rust runtime's only. */
+  agents: AgentsSec | null;
   steer: ModeArgsSec | null;
   slash: ModeArgsSec | null;
   attach: AttachSec | null;
@@ -157,7 +166,7 @@ export interface Provider {
 
 export const PLACEHOLDERS = [
   'prompt', 'prompt_file', 'model', 'cwd', 'session', 'path', 'schema_file', 'relay_mcp_config',
-  'task', 'endpoint', 'pid', 'args', 'command', 'schema_json', 'cwd_name', 'home',
+  'task', 'endpoint', 'pid', 'args', 'command', 'schema_json', 'cwd_name', 'home', 'agents',
 ];
 
 // ---------- typed reading of a TOML table (serde-like: defaults, type checks) ----------
@@ -336,6 +345,7 @@ export function providerFrom(t: Record<string, any>): Provider {
     resume: R.sec(t, 'resume', (s) => ({ args: R.strs(s, 'args') })),
     continue: R.sec(t, 'continue', (s) => ({ args: R.strs(s, 'args') })),
     btw: R.sec(t, 'btw', (s) => ({ args: R.strs(s, 'args') })),
+    agents: R.sec(t, 'agents', (s) => ({ args: R.strs(s, 'args'), readonly: R.strs(s, 'readonly'), env: R.strMap(s, 'env'), off: R.strs(s, 'off') })),
     steer: R.sec(t, 'steer', (s) => ({ mode: R.str(s, 'mode', ''), args: R.strs(s, 'args') })),
     slash: R.sec(t, 'slash', (s) => ({ mode: R.str(s, 'mode', ''), args: R.strs(s, 'args') })),
     attach: R.sec(t, 'attach', (s) => ({

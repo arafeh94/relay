@@ -654,7 +654,8 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
         let out = match stream {
             "event" => return append(&ev_log, &format!("{text}\n")),
             "stderr" => text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>(),
-            _ => text,
+            "text" => text,
+            _ => return, // steps, what it said on the way, its agents: a live ask's, and the raw events have them
         };
         let _g = out_lock.lock().unwrap();
         let at = std::fs::metadata(&out_log).map(|m| m.len()).unwrap_or(0);
