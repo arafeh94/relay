@@ -70,8 +70,8 @@ test('shim_reconnects_after_service_restart', async (t) => {
 });
 
 // Not in the Rust suite: when the client closes stdin, `relay stdio` exits on its
-// own with code 0 and nothing on stderr (the Node runtime used to die there with
-// a libuv assertion, which MCP clients log as a server crash).
+// own with code 0 and nothing on stderr (MCP clients log
+// anything else as a server crash).
 test('shim_exits_cleanly_when_the_client_closes', async (t) => {
   const h = await H.start([], '');
   const shim = spawnRelay(h.home, ['stdio'], { stdio: ['pipe', 'pipe', 'pipe'] });

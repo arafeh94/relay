@@ -196,8 +196,7 @@ pub fn install_bins(paths: &Paths) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// `<data>\bin\relay.cmd`: the one command callers use, whichever runtime is
-/// installed (the Node runtime writes its own, running node.exe + relay.js).
+/// `<data>\bin\relay.cmd`: the one command callers use.
 pub const RELAY_CMD: &str = "@\"%~dp0relay.exe\" %*\r\n";
 
 pub fn relay_cmd_path(paths: &Paths) -> PathBuf {
@@ -263,8 +262,7 @@ pub fn claude_dir() -> PathBuf {
 }
 
 /// Claude Code config dirs to register in: the default one (None) plus every
-/// profile (~/.claude-<x>), as the Node runtime does, so switching runtime
-/// replaces every entry the other one wrote.
+/// profile (~/.claude-<x>).
 fn claude_config_dirs() -> Vec<Option<PathBuf>> {
     let home = dirs::home_dir().unwrap_or_default();
     std::iter::once(None).chain(claude_profiles(&home).into_iter().map(|p| Some(home.join(format!(".{p}"))))).collect()
@@ -404,7 +402,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cmd).unwrap(), "@\"%~dp0relay.exe\" %*\r\n");
         remove_relay_cmd(&paths);
         assert!(!cmd.exists());
-        // One the Node runtime wrote is not ours to remove.
+        // One we did not write is not ours to remove.
         std::fs::write(&cmd, "@\"C:\\node.exe\" \"x\\relay.js\" %*\r\n").unwrap();
         remove_relay_cmd(&paths);
         assert!(cmd.exists());
