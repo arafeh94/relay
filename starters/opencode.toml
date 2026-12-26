@@ -7,6 +7,11 @@ timeout_s   = 1800
 concurrency = 1
 version = ["opencode", "--version"]
 
+[env]
+# Read only: the plan agent may start only OpenCode's reading agent (explore). Its other agents write files whatever
+# the agent that starts them may do. The shared background server ignores this, so read only runs with its own.
+OPENCODE_CONFIG_CONTENT = '{"agents":{"plan":{"permissions":[{"action":"subagent","resource":"*","effect":"deny"},{"action":"subagent","resource":"explore","effect":"allow"}]}}}'
+
 [model]
 args    = ["-m", "{model}"]
 default = "opencode/deepseek-v4.1-flash-free"
@@ -36,7 +41,7 @@ tool       = "type=tool_use"
 # It has no ask flag, so `ask` falls to the stricter read-only plan agent.
 [permissions]
 max      = "allow"
-readonly = ["--agent", "plan"]
+readonly = ["--standalone", "--agent", "plan"]
 auto     = ["--auto"]
 allow    = ["--auto"]
 
@@ -47,7 +52,7 @@ args = ["-s", "{session}"]
 args = ["-c"]
 
 [btw]
-args = ["-s", "{session}", "--fork", "--agent", "plan"]
+args = ["-s", "{session}", "--fork", "--standalone", "--agent", "plan"]
 
 [steer]
 mode = "queue"

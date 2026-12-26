@@ -10,7 +10,8 @@ timeout_s   = 3600
 concurrency = 1
 
 [env]
-OPENCODE_CONFIG_CONTENT = '{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"{endpoint}/v1"},"models":{"{model}":{}}}}}'
+# The plan agent (read only) may start only OpenCode's reading agent: its others write files.
+OPENCODE_CONFIG_CONTENT = '{"agents":{"plan":{"permissions":[{"action":"subagent","resource":"*","effect":"deny"},{"action":"subagent","resource":"explore","effect":"allow"}]}},"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"{endpoint}/v1"},"models":{"{model}":{}}}}}'
 
 [model]
 args = ["-m", "ollama/{model}"]
