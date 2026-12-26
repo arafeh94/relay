@@ -202,7 +202,10 @@ impl Agents {
 fn titled(asked: &str) -> String {
     let line = asked.trim().lines().next().unwrap_or("");
     let first = line.split_once(". ").map_or(line, |(a, _)| a).trim_end_matches('.');
-    if first.chars().count() <= 60 { first.into() } else { first.chars().take(59).collect::<String>().trim_end().to_string() + "\u{2026}" }
+    // A whole path says too much: its last two parts do.
+    let paths = regex::Regex::new(r#"(?:[A-Za-z]:|(?:^|\s)~?)[\\/][^\s"'`]*[\\/]([^\s"'`\\/]+[\\/][^\s"'`\\/]+)"#).unwrap();
+    let first = &paths.replace_all(first, |c: &regex::Captures| format!("{}{}", if c[0].starts_with(char::is_whitespace) { " " } else { "" }, c[1].replace('\\', "/")));
+    if first.chars().count() <= 60 { first.to_string() } else { first.chars().take(59).collect::<String>().trim_end().to_string() + "\u{2026}" }
 }
 
 /// A report without the frame Claude Code puts around it for the model ("[Subagent hand-back] ... The report follows:",
@@ -261,6 +264,9 @@ mod tests {
             a.on_event(&ev(r#"{"type":"item.completed","item":{"type":"collab_tool_call","tool":"spawn_agent","receiver_thread_ids":["c1"],"prompt":"Read a.txt in the workspace. Do not modify anything.","agents_states":{"c1":{"status":"pending_init"}}}}"#)),
             vec![json!({"agent": "c1", "state": "running", "title": "Read a.txt in the workspace"})]
         );
+        assert_eq!(titled(r"Read only C:\Users\me\repo\shop_web\README.md and say what it is. Then stop"), "Read only shop_web/README.md and say what it is");
+        assert_eq!(titled("Read /home/me/shop/a.py"), "Read shop/a.py");
+        assert_eq!(titled("Check and/or fix src/app.rs"), "Check and/or fix src/app.rs");
         // The limit refused this one.
         assert!(a.on_event(&ev(r#"{"type":"item.completed","item":{"type":"collab_tool_call","tool":"spawn_agent","receiver_thread_ids":[],"prompt":"Read b.txt","agents_states":{},"status":"failed"}}"#)).is_empty());
         assert_eq!(
