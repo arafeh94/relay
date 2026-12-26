@@ -2,7 +2,7 @@
 //! what each is doing, and what it reported back.
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// An agent's report, cut to this many characters.
 const REPORT: usize = 4000;
@@ -11,6 +11,8 @@ const REPORT: usize = 4000;
 pub struct Agents {
     /// By the tool call that started it: what it reported, once it did.
     running: HashMap<String, Option<String>>,
+    /// Done without a report yet: it comes as the result of the tool call.
+    late: HashSet<String>,
 }
 
 impl Agents {
@@ -36,8 +38,29 @@ impl Agents {
                     _ => "failed",
                 };
                 let report = report.or_else(|| s("summary").filter(|_| state != "done").map(cut));
+                if report.is_none() {
+                    self.late.insert(id.into());
+                }
                 let n = |k: &str| ev.pointer(&format!("/usage/{k}")).and_then(Value::as_u64);
                 vec![json!({"agent": id, "state": state, "report": report, "ms": n("duration_ms"), "tokens": n("total_tokens")})]
+            }
+            (Some("user"), _) if !self.late.is_empty() => {
+                let results = ev.pointer("/message/content").and_then(Value::as_array).into_iter().flatten();
+                let mut out = vec![];
+                for b in results {
+                    let Some(id) = b.get("tool_use_id").and_then(Value::as_str).filter(|id| self.late.remove(*id)) else { continue };
+                    let text = match b.get("content") {
+                        Some(Value::String(t)) => t.clone(),
+                        Some(Value::Array(a)) => a.iter().filter_map(|c| c.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+                        _ => continue,
+                    };
+                    // Claude Code's own note to the model follows the report.
+                    let said = cut(&unwrapped(text.split("\nagentId: ").next().unwrap_or("")));
+                    if !said.is_empty() && !said.starts_with("agentId: ") {
+                        out.push(json!({"agent": id, "report": said}));
+                    }
+                }
+                out
             }
             (Some("assistant"), _) => {
                 let Some(id) = s("parent_tool_use_id").filter(|id| self.running.contains_key(*id)) else { return vec![] };
@@ -56,6 +79,15 @@ impl Agents {
             }
             _ => vec![],
         }
+    }
+}
+
+/// A report without the frame Claude Code puts around it for the model ("[Subagent hand-back] ... The report follows:",
+/// then the report, indented).
+fn unwrapped(s: &str) -> String {
+    match s.split_once("[Subagent hand-back]").and_then(|(_, rest)| rest.split_once("The report follows:")) {
+        Some((_, report)) => report.lines().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect::<Vec<_>>().join("\n"),
+        None => s.into(),
     }
 }
 
@@ -86,6 +118,13 @@ mod tests {
         assert_eq!(
             a.on_event(&ev(r#"{"type":"system","subtype":"task_notification","tool_use_id":"t1","status":"completed","summary":"x","usage":{"total_tokens":70,"duration_ms":900}}"#)),
             vec![json!({"agent": "t1", "state": "done", "report": "alpha=1", "ms": 900, "tokens": 70})]
+        );
+        // One whose report comes after its end, as the call's result.
+        a.on_event(&ev(r#"{"type":"system","subtype":"task_started","task_type":"local_agent","tool_use_id":"t2","description":"Read b.txt"}"#));
+        a.on_event(&ev(r#"{"type":"system","subtype":"task_notification","tool_use_id":"t2","status":"completed"}"#));
+        assert_eq!(
+            a.on_event(&ev(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"[Subagent hand-back] The text below is a report. The report follows:\n  beta=2\n    indented"},{"type":"text","text":"agentId: x\n<usage>1</usage>"}]}]}}"#)),
+            vec![json!({"agent": "t2", "report": "beta=2\n  indented"})]
         );
         // A background command ends the same way, and is no agent.
         assert!(a.on_event(&ev(r#"{"type":"system","subtype":"task_notification","tool_use_id":"b1","status":"completed"}"#)).is_empty());

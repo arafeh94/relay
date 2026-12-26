@@ -234,7 +234,8 @@ r = await s.call_tool("ask", {"prompt": "...", "provider": "claude", "stream": T
 Pass `events: true` too for what happens around the text: messages marked with a leading U+001D, one JSON object each.
 `{"session"}` comes as soon as the session is known (carry it on even after a cancel), `{"said"}` is a sentence the model
 writes while it works, and `{"agent": id, ...}` follows each agent: `state` "running" with its `title`, each `step`, then
-`state` "done", "failed" or "stopped" with its `report`, `ms` and `tokens`.
+`state` "done", "failed" or "stopped" with its `report`, `ms` and `tokens` (a
+report may follow in a message of its own).
 
 Cancelling the call (MCP `notifications/cancelled`) stops the CLI and everything it started.
 
