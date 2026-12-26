@@ -127,6 +127,15 @@ pub struct RunControl {
     pub on_session: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
+/// What a one-shot call has beside its prompt: who listens while it runs, what stops it, and environment of its own.
+#[derive(Clone, Default)]
+pub struct Live {
+    pub log: Option<LogSink>,
+    pub cancel: CancellationToken,
+    pub on_session: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
 impl Default for RunControl {
     fn default() -> Self {
         RunControl { cancel: CancellationToken::new(), steer: None, log: None, on_pid: None, extend: None, on_session: None }
@@ -219,6 +228,7 @@ struct OutState {
     held: String,
     holding: bool,
     structured: Option<Value>,
+    agents: crate::agents::Agents,
 }
 
 impl OutState {
@@ -254,6 +264,7 @@ impl OutState {
             structured_block: None,
             held: String::new(),
             holding: false,
+            agents: Default::default(),
         }
     }
 
@@ -294,7 +305,8 @@ impl OutState {
 
     /// Process one JSON event; returns (live text pieces, done?).
     fn on_event(&mut self, ev: &Value) -> (Vec<String>, bool) {
-        let mut pieces = fieldpath::strings(&self.stream, ev);
+        let own = ev.get("parent_tool_use_id").is_none_or(Value::is_null); // not an agent's
+        let mut pieces = if own { fieldpath::strings(&self.stream, ev) } else { vec![] };
         for s in &pieces {
             self.streamed.push_str(s);
         }
@@ -314,7 +326,7 @@ impl OutState {
         if let Some(n) = fieldpath::sum(&self.tout, ev) {
             self.tokens_out += n;
         }
-        if let Some(n) = fieldpath::sum(&self.context, ev) {
+        if let Some(n) = fieldpath::sum(&self.context, ev).filter(|_| own) {
             self.ctx = Some(n);
         }
         match ev.get("type").and_then(Value::as_str) {
@@ -396,12 +408,22 @@ pub fn steps(ev: &Value) -> Vec<String> {
     out
 }
 
+/// What the model says before it goes on working ("Checking how the login route is set up"): the text of a message
+/// that isn't its last word. Not an agent's.
+fn said(ev: &Value) -> Option<String> {
+    if ev.get("type").and_then(Value::as_str) != Some("assistant") || !ev.get("parent_tool_use_id").is_none_or(Value::is_null) {
+        return None;
+    }
+    let text = ev.pointer("/message/content")?.as_array()?.iter().filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<String>();
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
 /// One tool call in short: a verb, then what it acts on.
 pub fn step_line(name: &str, input: &Value) -> Option<String> {
     let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
     let path = |k: &str| s(k).map(short_path);
     let line = match name {
-        "StructuredOutput" | "TodoWrite" | "ExitPlanMode" => return None,
+        "StructuredOutput" | "SubagentHandback" | "TodoWrite" | "ExitPlanMode" => return None,
         "Read" | "NotebookRead" => format!("Reading {}", path("file_path").or_else(|| path("notebook_path"))?),
         "Edit" | "MultiEdit" | "NotebookEdit" => format!("Editing {}", path("file_path").or_else(|| path("notebook_path"))?),
         "Write" => format!("Writing {}", path("file_path")?),
@@ -568,8 +590,16 @@ impl Parser {
                         for piece in pieces {
                             emit("text", &piece);
                         }
-                        for step in steps(&ev) {
-                            emit("step", &step);
+                        // An agent's steps are its own: a client that doesn't follow agents gets them as steps.
+                        let step = if ev.get("parent_tool_use_id").is_none_or(Value::is_null) { "step" } else { "agent-step" };
+                        for s in steps(&ev) {
+                            emit(step, &s);
+                        }
+                        if let Some(said) = said(&ev) {
+                            emit("said", &said);
+                        }
+                        for a in self.st.agents.on_event(&ev) {
+                            emit("agent", &a.to_string());
                         }
                         return done;
                     }

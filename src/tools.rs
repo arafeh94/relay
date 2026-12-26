@@ -114,7 +114,20 @@ pub struct AskArgs {
     /// Carry on this session (the `session` of an earlier ask's result)
     /// instead of starting a new one. Needs its `provider`, and the same `cwd`.
     pub session: Option<String>,
+    /// How many agents the model may have at once for parts of the work: its
+    /// CLI starts them, on its own judgment. 0 = none. Default: as the
+    /// provider's file has it. Needs a provider with an `[agents]` section
+    /// (feature "agents"); the result's `agents` is null when it has none.
+    pub agents: Option<u32>,
+    /// With `stream`: also what happens around the text, as messages marked
+    /// with a leading U+001D and one JSON object each: {"session"} as soon as
+    /// it is known, {"said"} while it works, {"agent"} for each agent's
+    /// start, steps and report. Default false.
+    pub events: Option<bool>,
 }
+
+/// More at once than this is no use to anyone.
+const MOST_AGENTS: u32 = 32;
 
 /// A session id goes into a command line: only what the CLIs' ids are made of.
 fn session_ok(s: &str) -> bool {
@@ -135,7 +148,7 @@ impl RelayServer {
         cwd: std::path::PathBuf,
         timeout: Option<Duration>,
         prep: &crate::features::Prepared,
-        log: Option<run::LogSink>,
+        live: run::Live,
     ) -> run::Outcome {
         let p = t.provider.clone();
         let work = self.app.paths.tasks().join(format!("ask-{}", uuid::Uuid::new_v4().simple()));
@@ -153,24 +166,24 @@ impl RelayServer {
             section_args: section,
             vars,
             extra_blocks: blocks,
-            env: Default::default(),
+            env: live.env,
             work_dir: work.clone(),
             timeout: timeout.unwrap_or(Duration::from_secs(p.timeout_s)),
             structured_spec: prep.structured_spec(&p),
             host_dir: None,
             meta: serde_json::Value::Null,
         };
-        let out = run::run(req, RunControl { log, ..Default::default() }).await;
+        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, ..Default::default() }).await;
         let _ = std::fs::remove_dir_all(&work);
         out
     }
 
     pub async fn ask_inner(&self, a: AskArgs) -> Result<(ExecResult, Option<Value>), String> {
-        self.ask_with(a, None).await
+        self.ask_with(a, Default::default()).await
     }
 
-    /// `ask`, with the answer's live text sent to `log` as it arrives.
-    pub async fn ask_with(&self, a: AskArgs, log: Option<run::LogSink>) -> Result<(ExecResult, Option<Value>), String> {
+    /// `ask`, with the answer's live text sent to `live.log` as it arrives, and stopped by `live.cancel`.
+    pub async fn ask_with(&self, a: AskArgs, live: run::Live) -> Result<(ExecResult, Option<Value>), String> {
         let cfg = self.app.config();
         let mode = parse_mode(a.mode.as_deref())?;
         let cwd = match &a.cwd {
@@ -198,10 +211,11 @@ impl RelayServer {
         let prep = Arc::new(prep);
         let prep2 = prep.clone();
         let session = a.session.clone();
+        let agents = a.agents.map(|n| n.min(MOST_AGENTS));
         let res = self
             .app
             .execute(targets, skips, direct, mode, "ask", None, move |t: Target, mut choice: ModeChoice| {
-                let (this, prep, prompt, cwd, log) = (this.clone(), prep2.clone(), prompt.clone(), cwd.clone(), log.clone());
+                let (this, prep, prompt, cwd, mut live) = (this.clone(), prep2.clone(), prompt.clone(), cwd.clone(), live.clone());
                 let session = session.clone();
                 Box::pin(async move {
                     if let Err(e) = prep.supports(&t.provider) {
@@ -213,7 +227,12 @@ impl RelayServer {
                             None => return run::Outcome::fail(run::FailKind::Config, format!("{} has no [resume] section", t.provider.name)),
                         }
                     }
-                    this.schema_loop(&t, &choice, &prompt, cwd, &prep, log).await
+                    if let (Some(n), Some(sec)) = (agents, &t.provider.agents) {
+                        let (args, env) = sec.apply(n, choice.mode == Some(crate::provider::Mode::Readonly));
+                        choice.args.extend(args);
+                        live.env = env;
+                    }
+                    this.schema_loop(&t, &choice, &prompt, cwd, &prep, live).await
                 })
             })
             .await?;
@@ -324,8 +343,12 @@ impl RelayServer {
         // step, its message marked with a leading U+001E ("\u{1e}Reading
         // src/app.rs") at the text's position so far.
         let token = if a.stream == Some(true) { ctx.meta.get_progress_token() } else { None };
+        let events = a.events == Some(true);
+        let wanted = a.agents.map(|n| n.min(MOST_AGENTS));
+        // The caller cancelled its call (or the connection it came on is gone): the CLI and all it started stop too.
+        let live = run::Live { cancel: ctx.ct.clone(), ..Default::default() };
         let (res, structured) = match token {
-            None => self.ask_inner(a).await?,
+            None => self.ask_with(a, live).await?,
             Some(token) => {
                 let peer = ctx.peer.clone();
                 let (step_peer, step_token) = (peer.clone(), token.clone());
@@ -337,19 +360,29 @@ impl RelayServer {
                 });
                 let count = crate::stream::Counter::new(b);
                 let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
-                    if stream == "text" {
-                        count.push(text);
-                    } else if stream == "step" {
+                    let msg = match stream {
+                        "text" => {
+                            count.push(text);
+                            return;
+                        }
+                        "step" => format!("\u{1e}{text}"),
+                        "agent-step" if !events => format!("\u{1e}{text}"),
+                        "agent" if events => format!("\u{1d}{text}"),
+                        "said" | "session" if events => format!("\u{1d}{}", json!({stream: text})),
+                        _ => return,
+                    };
+                    {
                         if let Ok(rt) = tokio::runtime::Handle::try_current() {
                             let (peer, token, at) = (step_peer.clone(), step_token.clone(), count.pos());
-                            let msg = format!("\u{1e}{text}");
                             rt.spawn(async move {
                                 let _ = peer.notify_progress(ProgressNotificationParam::new(token, at as f64).with_message(msg)).await;
                             });
                         }
                     }
                 });
-                let r = self.ask_with(a, Some(log)).await;
+                let tell = log.clone();
+                let on_session: Option<Arc<dyn Fn(&str) + Send + Sync>> = events.then(|| Arc::new(move |s: &str| tell("session", s)) as _);
+                let r = self.ask_with(a, run::Live { log: Some(log), on_session, ..live }).await;
                 // Every sink clone is gone with the run: send the rest before the result.
                 let _ = tokio::time::timeout(Duration::from_secs(2), done).await;
                 r?
@@ -368,6 +401,7 @@ impl RelayServer {
             "calls": o.calls,
             "context": o.context,
             "session": o.session,
+            "agents": wanted.filter(|_| self.app.config().providers.get(&res.provider).is_some_and(|p| p.agents.is_some())),
             "duration_ms": o.duration_ms,
             "skipped": res.skipped,
             "note": res.note,

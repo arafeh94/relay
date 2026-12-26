@@ -198,8 +198,8 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 
 impl RelayServer {
     /// One call; with a schema, validate and retry up to 2 times with the error.
-    pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared, log: Option<crate::run::LogSink>) -> Outcome {
-        let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), None, prep, log.clone()).await;
+    pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared, live: crate::run::Live) -> Outcome {
+        let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), None, prep, live.clone()).await;
         let Some(schema) = &prep.schema else { return out };
         let mut attempt = 0;
         loop {
@@ -233,7 +233,7 @@ impl RelayServer {
             );
             let (tin, tout) = (out.tokens_in, out.tokens_out);
             let (calls, cached) = (out.calls, out.tokens_cached);
-            out = self.one_shot(t, choice, retry, cwd.clone(), None, prep, log.clone()).await;
+            out = self.one_shot(t, choice, retry, cwd.clone(), None, prep, live.clone()).await;
             out.tokens_in += tin;
             out.tokens_out += tout;
             out.calls = add(out.calls, calls);

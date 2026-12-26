@@ -76,6 +76,33 @@ pub struct ArgsSec {
     pub args: Vec<String>,
 }
 
+/// How a CLI's own agents (helpers it starts for parts of the work) are turned on, capped and turned off, for a call
+/// that says how many may run at once (`ask`'s `agents`). A call that says nothing runs as the rest of the file has it.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AgentsSec {
+    /// Added when agents are on; `{agents}` is the most at once.
+    pub args: Vec<String>,
+    /// Added too when agents are on in readonly mode.
+    pub readonly: Vec<String>,
+    /// Set when agents are on; `{agents}` is the most at once.
+    pub env: BTreeMap<String, String>,
+    /// Added for `agents = 0`: the CLI starts none.
+    pub off: Vec<String>,
+}
+
+impl AgentsSec {
+    /// The arguments and the environment of a call that may have `most` agents at once.
+    pub fn apply(&self, most: u32, readonly: bool) -> (Vec<String>, BTreeMap<String, String>) {
+        if most == 0 {
+            return (self.off.clone(), BTreeMap::new());
+        }
+        let fill = |s: &String| s.replace("{agents}", &most.to_string());
+        let extra: &[String] = if readonly { &self.readonly } else { &[] };
+        (self.args.iter().chain(extra).map(fill).collect(), self.env.iter().map(|(k, v)| (k.clone(), fill(v))).collect())
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ModelSec {
@@ -320,6 +347,7 @@ pub struct Provider {
     pub context: Option<ContextSec>,
     pub check: Option<CheckSec>,
     pub cancel: Option<RunSec>,
+    pub agents: Option<AgentsSec>,
 }
 
 impl Default for Provider {
@@ -361,13 +389,14 @@ impl Default for Provider {
             context: None,
             check: None,
             cancel: None,
+            agents: None,
         }
     }
 }
 
 pub const PLACEHOLDERS: &[&str] = &[
     "prompt", "prompt_file", "model", "cwd", "session", "path", "schema_file", "relay_mcp_config",
-    "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name", "home",
+    "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name", "home", "agents",
 ];
 
 impl Provider {
@@ -404,6 +433,7 @@ impl Provider {
         has(self.transcript.is_some(), "transcript", &mut f);
         has(self.extras.is_some(), "extras", &mut f);
         has(self.cancel.is_some(), "cancel", &mut f);
+        has(self.agents.is_some(), "agents", &mut f);
         f
     }
 

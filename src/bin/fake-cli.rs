@@ -8,7 +8,7 @@
 //!   auth [out]              print {"loggedIn": ...}
 //!   models                  print a model list
 //! Prompt keywords: LIMIT, FAIL, SLOW, TOOL, TOOL_THEN_FAIL, EDIT:<file>,
-//! ENV:<NAME>, ASK_PERMISSION, WAIT_STEER, ARGS, SCHEMA_BAD, SCHEMA_GOOD.
+//! ENV:<NAME>, ASK_PERMISSION, WAIT_STEER, AGENT, PIDFILE:<file>, ARGS, SCHEMA_BAD, SCHEMA_GOOD.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -180,6 +180,21 @@ fn main() {
             out(json!({"type": "stream_event", "session_id": session, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": format!("w{k} ")}}}));
             std::thread::sleep(Duration::from_millis(30));
         }
+    }
+    // PIDFILE:f says which process this is (is it gone after a cancel?).
+    if let Some(i) = own.find("PIDFILE:") {
+        let file: String = own[i + 8..].chars().take_while(|c| !c.is_whitespace()).collect();
+        let _ = std::fs::write(file, std::process::id().to_string());
+        std::thread::sleep(Duration::from_secs(30));
+    }
+    // An agent of the CLI's own, as Claude Code reports it.
+    if prompt.contains("AGENT") {
+        out(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "msg-0", "content": [{"type": "text", "text": "Splitting this up"}]}}));
+        out(json!({"type": "system", "subtype": "task_started", "task_type": "local_agent", "tool_use_id": "t1", "description": "Read a.txt", "spawn_depth": 1}));
+        out(json!({"type": "stream_event", "parent_tool_use_id": "t1", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "not the answer"}}}));
+        out(json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"id": "msg-a", "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.txt"}}], "usage": {"input_tokens": 9999}}}));
+        out(json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"id": "msg-b", "content": [{"type": "text", "text": "alpha is 1"}]}}));
+        out(json!({"type": "system", "subtype": "task_notification", "tool_use_id": "t1", "status": "completed", "usage": {"total_tokens": 70, "duration_ms": 900}}));
     }
     if tool {
         out(json!({"type": "assistant", "session_id": session, "message": {"id": "msg-1", "content": [{"type": "tool_use", "name": "Edit", "input": {}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));

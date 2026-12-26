@@ -82,6 +82,10 @@ version = ["my-cli", "--version"]
               files = "inline"                # or "args" with file_args
 [schema]      args = ["--json-schema", "{schema_json}"]
               result = "type=result:structured_output"
+[agents]      args = ["--max-agents", "{agents}"]   # an `ask` with agents = N: the CLI's own agents on, N at once
+              readonly = [...]                # added too in readonly mode
+              env = { MY_CLI_MAX_AGENTS = "{agents}" }
+              off = ["--no-agents"]           # agents = 0
 [auth]        run = ["my-cli", "auth", "status"]
               ok = "json:loggedIn=true"       # exit0 | regex:<re> | json:<path>=<value> | env:<NAME>
               login_hint = "my-cli login"

@@ -231,6 +231,13 @@ async def on_text(progress, total, message):
 r = await s.call_tool("ask", {"prompt": "...", "provider": "claude", "stream": True}, progress_callback=on_text)
 ```
 
+Pass `events: true` too for what happens around the text: messages marked with a leading U+001D, one JSON object each.
+`{"session"}` comes as soon as the session is known (carry it on even after a cancel), `{"said"}` is a sentence the model
+writes while it works, and `{"agent": id, ...}` follows each agent: `state` "running" with its `title`, each `step`, then
+`state` "done", "failed" or "stopped" with its `report`, `ms` and `tokens`.
+
+Cancelling the call (MCP `notifications/cancelled`) stops the CLI and everything it started.
+
 If a route falls back to another provider, the text of the failed attempt
 was already streamed: the final result is the answer.
 
@@ -250,6 +257,13 @@ your cursor. If an event's `offset` is past your cursor, or you get a
 notice can arrive just before the last `text`: on it, read
 `task_log since=<cursor>` once more. Plain `GET /events` sends task notices
 only, as before.
+
+## Agents
+
+`ask` with `agents: N` lets the model hand parts of the work to at most N agents at once; `0` lets it start none, and
+leaving it out runs the provider as its file has it. The CLI runs the agents: Relay turns them on, caps and reports
+them, as the provider's `[agents]` section says. `providers` lists "agents" among the features of those that have one;
+for the others the call runs without, and the result's `agents` is null.
 
 ## Providers
 

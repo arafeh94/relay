@@ -124,3 +124,94 @@ async fn task_text_on_events_with_task_filter_only() {
     assert!(pevs.iter().any(|(_, v)| v["task_id"] == id.as_str() && v["state"] == "done"), "{plain}");
     let _ = other;
 }
+
+const AGENTS: &str = r#"
+[agents]
+args = ["--agents-on", "{agents}"]
+readonly = ["--agents-read"]
+env = { FAKE_AGENTS = "{agents}" }
+off = ["--agents-off"]
+"#;
+
+#[tokio::test]
+async fn ask_caps_the_clis_own_agents() {
+    let h = H::start(&[("fa", json_provider("fa", &[], AGENTS)), ("fj", json_provider("fj", &[], ""))], "").await;
+    let ask = async |p: &str, prov: &str, more: Value| {
+        let mut a = json!({"prompt": p, "provider": prov});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (ok, v) = h.call("ask", a).await;
+        assert!(ok, "{v}");
+        v
+    };
+    let on = ask("ARGS", "fa", json!({"agents": 3})).await;
+    let args = on["answer"].as_str().unwrap();
+    assert!(args.contains(r#""--agents-on","3""#) && !args.contains("--agents-read") && !args.contains("--agents-off"), "{args}");
+    assert_eq!(on["agents"], 3);
+    assert!(ask("ARGS", "fa", json!({"agents": 3, "mode": "readonly"})).await["answer"].as_str().unwrap().contains("--agents-read"));
+    assert_eq!(ask("ENV:FAKE_AGENTS", "fa", json!({"agents": 5})).await["answer"], "env FAKE_AGENTS=5");
+    let off = ask("ARGS", "fa", json!({"agents": 0})).await;
+    assert!(off["answer"].as_str().unwrap().contains("--agents-off"), "{off}");
+    assert!(!ask("ARGS", "fa", json!({})).await["answer"].as_str().unwrap().contains("--agents"), "nothing said: as the file has it");
+    let none = ask("ARGS", "fj", json!({"agents": 3})).await;
+    assert!(none["agents"].is_null() && !none["answer"].as_str().unwrap().contains("--agents"), "{none}");
+}
+
+#[tokio::test]
+async fn events_follow_the_agents_and_the_session() {
+    let h = harness().await;
+    let rec = Rec::default();
+    let t = StreamableHttpClientTransport::from_config(StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", h.base)).auth_header(h.key.clone()));
+    let client = rec.clone().serve(t).await.expect("connect");
+    let ask = async |events: bool| {
+        rec.0.lock().unwrap().clear();
+        let args = json!({"prompt": "AGENT", "provider": "fj", "stream": true, "events": events}).as_object().unwrap().clone();
+        let r = client.call_tool(CallToolRequestParams::new("ask").with_arguments(args)).await.expect("ask");
+        let v: Value = serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got: Vec<String> = rec.0.lock().unwrap().iter().map(|(_, m)| m.clone()).collect();
+        (v, got)
+    };
+    let (v, got) = ask(true).await;
+    let events: Vec<Value> = got.iter().filter_map(|m| m.strip_prefix('\u{1d}')).map(|m| serde_json::from_str(m).unwrap()).collect();
+    assert!(events.contains(&json!({"session": v["session"]})), "{got:?}");
+    assert!(events.contains(&json!({"said": "Splitting this up"})), "{got:?}");
+    let agent: Vec<&Value> = events.iter().filter(|e| e["agent"] == "t1").collect();
+    assert_eq!(agent.len(), 3, "{got:?}");
+    assert!(events.contains(&json!({"agent": "t1", "state": "running", "title": "Read a.txt"})));
+    assert!(events.contains(&json!({"agent": "t1", "step": "Reading a.txt"})));
+    assert!(events.contains(&json!({"agent": "t1", "state": "done", "report": "alpha is 1", "ms": 900, "tokens": 70})));
+    assert!(!got.iter().any(|m| m.starts_with('\u{1e}') || m.contains("not the answer")), "an agent's steps and words aren't the answer's: {got:?}");
+    assert_ne!(v["context"], 9999, "an agent's context isn't the session's");
+
+    // A client that didn't ask for them gets steps, as before.
+    let (_, got) = ask(false).await;
+    assert!(!got.iter().any(|m| m.starts_with('\u{1d}')) && got.iter().any(|m| m == "\u{1e}Reading a.txt"), "{got:?}");
+}
+
+#[tokio::test]
+async fn a_cancelled_ask_stops_its_process() {
+    let h = harness().await;
+    let pidfile = tmpdir("pid").join("pid");
+    let args = json!({"prompt": format!("PIDFILE:{}", pidfile.display()), "provider": "fj"}).as_object().unwrap().clone();
+    let req = rmcp::model::ClientRequest::CallToolRequest(rmcp::model::Request::new(CallToolRequestParams::new("ask").with_arguments(args)));
+    let call = h.client.send_cancellable_request(req, Default::default()).await.expect("sent");
+    let pid = wait_for(|| std::fs::read_to_string(&pidfile).ok().filter(|s| !s.is_empty())).await.expect("it runs");
+    let alive = || {
+        let o = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).contains("fake-cli")
+    };
+    assert!(alive());
+    call.cancel(Some("stop".into())).await.expect("cancelled");
+    assert!(wait_for(|| (!alive()).then_some(())).await.is_some(), "the CLI still runs after its ask was cancelled");
+}
+
+/// Until `f` gives something, 8 s at most.
+async fn wait_for<T>(f: impl Fn() -> Option<T>) -> Option<T> {
+    for _ in 0..80 {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
