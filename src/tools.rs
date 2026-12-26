@@ -124,6 +124,11 @@ pub struct AskArgs {
     /// it is known, {"said"} while it works, {"agent"} for each agent's
     /// start, steps and report. Default false.
     pub events: Option<bool>,
+    /// A side question about this session (its id, instead of `session`):
+    /// answered from a copy of it as it is now, even while it works, and the
+    /// session itself stays as it was. Needs its `provider`, the same `cwd`,
+    /// and a `[btw]` section in the provider's file (feature "btw").
+    pub btw: Option<String>,
 }
 
 /// More at once than this is no use to anyone.
@@ -196,7 +201,12 @@ impl RelayServer {
             }
             None => self.app.paths.scratch(),
         };
-        if let Some(s) = &a.session {
+        let fork = a.btw.is_some();
+        if fork && a.session.is_some() {
+            return Err("give `session` or `btw`, not both".into());
+        }
+        let session = a.btw.clone().or_else(|| a.session.clone());
+        if let Some(s) = &session {
             if a.provider.is_none() {
                 return Err("session needs `provider`: the one that session was made with".into());
             }
@@ -210,7 +220,6 @@ impl RelayServer {
         let this = self.clone();
         let prep = Arc::new(prep);
         let prep2 = prep.clone();
-        let session = a.session.clone();
         let agents = a.agents.map(|n| n.min(MOST_AGENTS));
         let res = self
             .app
@@ -222,9 +231,9 @@ impl RelayServer {
                         return run::Outcome::fail(run::FailKind::Config, e);
                     }
                     if let Some(s) = &session {
-                        match &t.provider.resume {
+                        match if fork { &t.provider.btw } else { &t.provider.resume } {
                             Some(r) => choice.args.extend(r.args.iter().map(|x| x.replace("{session}", s))),
-                            None => return run::Outcome::fail(run::FailKind::Config, format!("{} has no [resume] section", t.provider.name)),
+                            None => return run::Outcome::fail(run::FailKind::Config, format!("{} has no [{}] section", t.provider.name, if fork { "btw" } else { "resume" })),
                         }
                     }
                     if let (Some(n), Some(sec)) = (agents, &t.provider.agents) {
@@ -365,8 +374,8 @@ impl RelayServer {
                             count.push(text);
                             return;
                         }
-                        "step" => format!("\u{1e}{text}"),
-                        "agent-step" if !events => format!("\u{1e}{text}"),
+                        "step" if events => format!("\u{1e}{text}"),
+                        "step" | "agent-step" if !events => format!("\u{1e}{}", run::plain_step(text)),
                         "agent" if events => format!("\u{1d}{text}"),
                         "said" | "session" if events => format!("\u{1d}{}", json!({stream: text})),
                         _ => return,

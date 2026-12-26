@@ -418,6 +418,15 @@ fn said(ev: &Value) -> Option<String> {
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
+/// Between what a step is for and what it runs ("Check the Dockerfile\u{1f}Running git log -1 -- Dockerfile"). Only a
+/// client that asked for `events` gets the first part.
+pub const WHY: char = '\u{1f}';
+
+/// A step without what it's for: "Running git log -1 -- Dockerfile".
+pub fn plain_step(step: &str) -> &str {
+    step.split_once(WHY).map_or(step, |(_, what)| what)
+}
+
 /// One tool call in short: a verb, then what it acts on.
 pub fn step_line(name: &str, input: &Value) -> Option<String> {
     let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
@@ -427,7 +436,11 @@ pub fn step_line(name: &str, input: &Value) -> Option<String> {
         "Read" | "NotebookRead" => format!("Reading {}", path("file_path").or_else(|| path("notebook_path"))?),
         "Edit" | "MultiEdit" | "NotebookEdit" => format!("Editing {}", path("file_path").or_else(|| path("notebook_path"))?),
         "Write" => format!("Writing {}", path("file_path")?),
-        "Bash" | "PowerShell" => format!("Running {}", whole(s("command")?)),
+        // What the command is for, in the model's own words, goes first ("Check the Dockerfile"): see `plain_step`.
+        "Bash" | "PowerShell" => match s("description") {
+            Some(d) => format!("{}{WHY}Running {}", short(d, 120), whole(s("command")?)),
+            None => format!("Running {}", whole(s("command")?)),
+        },
         "Grep" => format!("Searching for {}", short(s("pattern")?, 60)),
         "Glob" => format!("Finding {}", short(s("pattern")?, 60)),
         "LS" => format!("Listing {}", path("path")?),
@@ -996,9 +1009,13 @@ mod tests {
             {"type":"tool_use","id":"b","name":"Read","input":{"file_path":"C:\\Users\\a\\repo\\src\\routes\\bank.ts"}},
             {"type":"tool_use","id":"c","name":"StructuredOutput","input":{}},
             {"type":"tool_use","id":"d","name":"mcp__crew__jira_get_issue","input":{}}]}}"#).unwrap();
-        assert_eq!(steps(&ev), vec!["Running git diff dev...HEAD --stat", "Reading …/src/routes/bank.ts", "Using crew: jira get issue"]);
+        assert_eq!(steps(&ev), vec!["x\u{1f}Running git diff dev...HEAD --stat", "Reading …/src/routes/bank.ts", "Using crew: jira get issue"]);
         let codex: Value = serde_json::from_str(r#"{"type":"item.started","item":{"id":"i","type":"command_execution","command":"cargo test\nmore"}}"#).unwrap();
         assert_eq!(steps(&codex), vec!["Running cargo test\nmore"]);
+        let told = step_line("Bash", &json!({"command": "git log -1", "description": "Show the last commit"})).unwrap();
+        assert_eq!(told, "Show the last commit\u{1f}Running git log -1");
+        assert_eq!(plain_step(&told), "Running git log -1");
+        assert_eq!(plain_step("Reading a.rs"), "Reading a.rs");
         assert_eq!(whole(&"é".repeat(5000)).chars().count(), 4001);
         assert!(steps(&serde_json::from_str::<Value>(r#"{"type":"user","message":{"content":[]}}"#).unwrap()).is_empty());
     }

@@ -235,7 +235,11 @@ Pass `events: true` too for what happens around the text: messages marked with a
 `{"session"}` comes as soon as the session is known (carry it on even after a cancel), `{"said"}` is a sentence the model
 writes while it works, and `{"agent": id, ...}` follows each agent: `state` "running" with its `title`, each `step`, then
 `state` "done", "failed" or "stopped" with its `report`, `ms` and `tokens` (a
-report may follow in a message of its own).
+report may follow in a message of its own). A step that says what it's for has that first, then U+001F and what it runs:
+`Check the Dockerfile\u001fRunning git log -1`.
+
+`btw: "<session>"` (with its `provider` and `cwd`) asks a side question: it is answered from a copy of that session, even
+while it works, and the session stays as it was.
 
 Cancelling the call (MCP `notifications/cancelled`) stops the CLI and everything it started.
 
