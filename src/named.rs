@@ -345,6 +345,10 @@ impl Team {
             let knows = if self.past(app, m, false).is_some() { " Still knows its earlier work for you." } else { "" };
             s += &format!("- {}, {}{about}{reads}{knows} ({on})\n", m.name, m.role);
         }
+        if self.copies {
+            s += "Those that edit each do it in a copy of this folder. Relay merges what they changed into the folder before you get their \
+                  report, which says so: the files here are what counts, whatever path the report names.\n";
+        }
         s + "Give a part to the one whose role fits it; you needn't use them all. If a call of `assign` breaks off, they go on: call it with no parts.]\n\n"
     }
 
@@ -648,6 +652,13 @@ async fn with_copy<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Se
     tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))
 }
 
+/// A part's text with the folder's paths turned into those of the agent's copy: the lead knows only the folder.
+fn in_copy(text: &str, folder: &str, copy: &str) -> String {
+    let parts: Vec<String> = folder.split(['/', '\\']).filter(|p| !p.is_empty()).map(regex::escape).collect();
+    let Ok(re) = regex::RegexBuilder::new(&format!(r"{}($|[^\w.-]|\.(?:$|\W))", parts.join(r"[/\\]{1,2}"))).case_insensitive(true).build() else { return text.into() };
+    re.replace_all(text, |c: &regex::Captures| copy.replace('\\', "/") + &c[1]).into_owned()
+}
+
 /// Starts one part and follows it to its end.
 async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
     let m = &team.members[i];
@@ -680,7 +691,8 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
         }
         team.know(&event, &r.id, 1);
     }
-    let went = match again.map(|r| (r.id.clone(), start_turn(app, &r, format!("[Relay: the lead has another part for you.{note}]\n\n{}", x.task), "turn"))) {
+    let task_for = |r: &TaskRow| if r.worktree.is_some() { in_copy(&x.task, &team.cwd, &r.cwd) } else { x.task.clone() };
+    let went = match again.map(|r| (r.id.clone(), start_turn(app, &r, format!("[Relay: the lead has another part for you.{note}]\n\n{}", task_for(&r)), "turn"))) {
         Some((id, Ok(n))) => Ok((id, n)),
         _ => {
             let copy = if team.copies && team.edits(m) {
@@ -696,7 +708,7 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
                 None
             };
             let args = RunTaskArgs {
-                prompt: x.task,
+                prompt: copy.as_ref().map_or(x.task.clone(), |(_, dir)| in_copy(&x.task, &team.cwd, &dir.to_string_lossy())),
                 cwd: team.cwd.clone(),
                 provider: Some(provider),
                 model,
@@ -831,5 +843,17 @@ impl Team {
             (p.task, p.turn) = (Some(task.into()), turn);
         }
         self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_part_names_files_in_the_agents_copy() {
+        let to = |t: &str| super::in_copy(t, r"C:\Users\me\repo", r"C:\w\ask-1");
+        assert_eq!(to(r"Edit C:\Users\me\repo\src\a.rs"), r"Edit C:/w/ask-1\src\a.rs");
+        assert_eq!(to("in c:/users/me/repo, and `C:/Users/me/repo`."), "in C:/w/ask-1, and `C:/w/ask-1`.");
+        assert_eq!(to("C:/Users/me/repo."), "C:/w/ask-1.");
+        assert_eq!(to("C:/Users/me/repo2/x and C:/Users/me/repo-old"), "C:/Users/me/repo2/x and C:/Users/me/repo-old");
     }
 }
