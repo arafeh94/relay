@@ -313,3 +313,19 @@ fn starter_files_parse() {
     let r: relay::provider::RoutesToml = toml::from_str(relay::install::ROUTES_TOML).unwrap();
     assert!(r.route.contains_key("quick"));
 }
+
+#[tokio::test]
+async fn a_provider_whose_cli_is_gone_leaves_the_lists() {
+    let h = harness().await;
+    h.write_provider("gone", &text_provider("gone", &[], "").replace(&fake(), "no-such-cli-anywhere"));
+    let (ok, v) = h.call("models", json!({"refresh": true})).await;
+    assert!(ok, "{v}");
+    let names: Vec<&str> = v.as_array().unwrap().iter().filter_map(|p| p["provider"].as_str()).collect();
+    assert!(names.contains(&"fj") && !names.contains(&"gone"), "{names:?}");
+    let (_, v) = h.call("providers", json!({})).await;
+    assert!(!v["providers"].as_array().unwrap().iter().any(|p| p["name"] == "gone"), "{v}");
+    assert_eq!(v["not_installed"], json!([{"name": "gone", "command": "no-such-cli-anywhere"}]));
+    // Named, it still says why it can't run.
+    let (ok, v) = h.call("ask", json!({"prompt": "hi", "provider": "gone"})).await;
+    assert!(!ok && v.to_string().contains("command not found: no-such-cli-anywhere"), "{v}");
+}

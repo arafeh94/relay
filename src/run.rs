@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// Windows' command line limit is 32767 chars; leave room for the rest.
@@ -117,6 +117,8 @@ pub struct RunRequest {
 pub struct RunControl {
     pub cancel: CancellationToken,
     pub steer: Option<mpsc::UnboundedReceiver<String>>,
+    /// Whole lines for the CLI's stdin as they are (stdin-jsonl, run directly): what stops one of its agents.
+    pub lines: Option<broadcast::Sender<String>>,
     pub log: Option<LogSink>,
     /// Called with the child pid once spawned.
     pub on_pid: Option<Box<dyn FnOnce(u32) + Send>>,
@@ -134,11 +136,12 @@ pub struct Live {
     pub cancel: CancellationToken,
     pub on_session: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub env: std::collections::BTreeMap<String, String>,
+    pub lines: Option<broadcast::Sender<String>>,
 }
 
 impl Default for RunControl {
     fn default() -> Self {
-        RunControl { cancel: CancellationToken::new(), steer: None, log: None, on_pid: None, extend: None, on_session: None }
+        RunControl { cancel: CancellationToken::new(), steer: None, lines: None, log: None, on_pid: None, extend: None, on_session: None }
     }
 }
 
@@ -794,6 +797,8 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
     // stdin: prompt, then steering messages until the done event (stdin-jsonl).
     let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
     let mut steer = ctl.steer.take();
+    let mut lines = ctl.lines.as_ref().map(|l| l.subscribe());
+    let stoppable = lines.is_some() && launch.stdin_mode == PromptMode::StdinJsonl;
     let stdin_task = child.stdin.take().map(|mut stdin| {
         let mode = launch.stdin_mode;
         let first = launch.first_input.clone().unwrap_or_default();
@@ -815,6 +820,16 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
                                 let _ = stdin.flush().await;
                             }
                             None => { steer = None; }
+                        }
+                    }
+                    l = async { match lines.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
+                        match l {
+                            Ok(line) => {
+                                if stdin.write_all(line.as_bytes()).await.is_err() { break; }
+                                let _ = stdin.flush().await;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => { lines = None; }
                         }
                     }
                 }
@@ -846,6 +861,7 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
     });
 
     let mut parser = Parser::new(&p, req.structured_spec.as_deref());
+    parser.st.agents.stoppable = stoppable;
     let mut close_tx = Some(close_tx);
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();

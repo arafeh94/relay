@@ -215,6 +215,19 @@ pub struct NeedsInputSec {
     pub args: Vec<String>,
 }
 
+/// `[team]`: how a task's CLI reaches Relay, to message the other agents of its job and start its own.
+/// A provider whose `[needs_input]` args hold `{relay_mcp_config}` reaches it already.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TeamSec {
+    /// Added to a task's run: `{relay_mcp_config}` (a file), `{relay_mcp_url}` and `{relay_key}`.
+    pub args: Vec<String>,
+    /// Set for a task's run; same placeholders. Replaces a value of `[env]`.
+    pub env: BTreeMap<String, String>,
+    /// The CLI can't be given an MCP server for one run: it uses the `relay team` command in its shell.
+    pub shell: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SteerSec {
@@ -351,6 +364,7 @@ pub struct Provider {
     pub check: Option<CheckSec>,
     pub cancel: Option<RunSec>,
     pub agents: Option<AgentsSec>,
+    pub team: Option<TeamSec>,
 }
 
 impl Default for Provider {
@@ -393,6 +407,7 @@ impl Default for Provider {
             check: None,
             cancel: None,
             agents: None,
+            team: None,
         }
     }
 }
@@ -400,6 +415,7 @@ impl Default for Provider {
 pub const PLACEHOLDERS: &[&str] = &[
     "prompt", "prompt_file", "model", "cwd", "session", "path", "schema_file", "relay_mcp_config",
     "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name", "home", "agents",
+    "relay_mcp_url", "relay_key",
 ];
 
 impl Provider {
@@ -437,6 +453,7 @@ impl Provider {
         has(self.extras.is_some(), "extras", &mut f);
         has(self.cancel.is_some(), "cancel", &mut f);
         has(self.agents.is_some(), "agents", &mut f);
+        has(crate::team::reach(self, None) != crate::team::Reach::Answer, "team", &mut f);
         f
     }
 
@@ -619,6 +636,8 @@ pub struct RelayToml {
     pub auto_compact_pct: u8,
     pub notify: bool,
     pub summary_route: String,
+    /// How often messages between agents may start a turn in one job, per hour (two agents could go on forever).
+    pub wakes_per_hour: u32,
 }
 
 impl Default for RelayToml {
@@ -630,6 +649,7 @@ impl Default for RelayToml {
             auto_compact_pct: 80,
             notify: true,
             summary_route: "quick".into(),
+            wakes_per_hour: 30,
         }
     }
 }

@@ -189,6 +189,28 @@ async fn events_follow_the_agents_and_the_session() {
 }
 
 #[tokio::test]
+async fn one_stuck_agent_is_stopped_and_the_answer_comes() {
+    let h = harness().await;
+    let rec = Rec::default();
+    let t = StreamableHttpClientTransport::from_config(StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", h.base)).auth_header(h.key.clone()));
+    let client = rec.clone().serve(t).await.expect("connect");
+    let args = json!({"prompt": "STUCK_HELPER", "provider": "fj", "stream": true, "events": true}).as_object().unwrap().clone();
+    let asked = client.call_tool(CallToolRequestParams::new("ask").with_arguments(args));
+    let stop = async {
+        let seen = || rec.0.lock().unwrap().iter().any(|(_, m)| m.contains(r#""stop":"bg7""#)).then_some(());
+        assert!(wait_for(seen).await.is_some(), "it says the agent can be stopped");
+        assert!(!h.call("stop_agent", json!({"agent": "nobody"})).await.0);
+        let (ok, v) = h.call("stop_agent", json!({"agent": "t7"})).await;
+        assert!(ok, "{v}");
+    };
+    let (r, ()) = tokio::join!(asked, stop);
+    let v: Value = serde_json::from_str(&r.expect("ask").content[0].as_text().unwrap().text).unwrap();
+    assert!(v["answer"].as_str().unwrap().contains("stop_task bg7"), "{v}");
+    assert!(rec.0.lock().unwrap().iter().any(|(_, m)| m.contains(r#""state":"stopped""#)));
+    assert!(!h.call("stop_agent", json!({"agent": "t7"})).await.0, "it no longer runs");
+}
+
+#[tokio::test]
 async fn a_cancelled_ask_stops_its_process() {
     let h = harness().await;
     let pidfile = tmpdir("pid").join("pid");

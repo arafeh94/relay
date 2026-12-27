@@ -131,6 +131,54 @@ pub struct AskArgs {
     pub btw: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StopAgentArgs {
+    /// The agent's id, as the ask's events have it.
+    pub agent: String,
+}
+
+/// How one running agent is stopped: whose ask it helps, that ask's line to its CLI, and what the CLI calls it.
+pub struct AgentStop {
+    by: Option<String>,
+    lines: tokio::sync::broadcast::Sender<String>,
+    task: String,
+}
+
+/// The agents of one ask that can be stopped, known to `stop_agent` while they run; gone with the ask.
+struct Stops {
+    app: Arc<App>,
+    by: Option<String>,
+    lines: tokio::sync::broadcast::Sender<String>,
+    ids: std::sync::Mutex<Vec<String>>,
+}
+
+impl Stops {
+    fn on_agent(&self, event: &str) {
+        let Ok(ev) = serde_json::from_str::<Value>(event) else { return };
+        let Some(id) = ev["agent"].as_str() else { return };
+        if let Some(task) = ev["stop"].as_str() {
+            self.ids.lock().unwrap().push(id.into());
+            self.app.agent_stops.lock().unwrap().insert(id.into(), AgentStop { by: self.by.clone(), lines: self.lines.clone(), task: task.into() });
+        } else if ev["state"].is_string() {
+            self.app.agent_stops.lock().unwrap().remove(id);
+        }
+    }
+}
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        let mut all = self.app.agent_stops.lock().unwrap();
+        for id in self.ids.lock().unwrap().iter() {
+            all.remove(id);
+        }
+    }
+}
+
+/// Is the provider's CLI on this PC? Uninstalled, it's left out of the lists; its file stays for when it's back.
+fn here(p: &provider::Provider) -> bool {
+    p.is_builtin_runner() || p.run.first().is_none_or(|c| crate::spawn::installed(c))
+}
+
 /// More at once than this is no use to anyone.
 const MOST_AGENTS: u32 = 32;
 
@@ -141,7 +189,7 @@ fn session_ok(s: &str) -> bool {
 
 impl RelayServer {
     pub fn new(app: Arc<App>) -> Self {
-        RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() }
+        RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() + Self::team_router() }
     }
 
     /// One plain provider call (used by `ask`, `btw` fallbacks, summaries, provider_test).
@@ -178,7 +226,7 @@ impl RelayServer {
             host_dir: None,
             meta: serde_json::Value::Null,
         };
-        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, ..Default::default() }).await;
+        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, lines: live.lines, ..Default::default() }).await;
         let _ = std::fs::remove_dir_all(&work);
         out
     }
@@ -256,10 +304,10 @@ impl RelayServer {
 
 #[tool_router(router = core_router)]
 impl RelayServer {
-    #[tool(description = "List providers: reachable, auth status, version, bench state, queue, supported features. Templates (no endpoint yet) and broken files are listed too.")]
+    #[tool(description = "List providers: reachable, auth status, version, bench state, queue, supported features. Those whose CLI is not installed (any more), templates (no endpoint yet) and broken files are listed apart.")]
     async fn providers(&self) -> Result<String, String> {
         let cfg = self.app.config();
-        let futs = cfg.providers.values().map(|p| {
+        let futs = cfg.providers.values().filter(|p| here(p)).map(|p| {
             let app = self.app.clone();
             let p = p.clone();
             async move {
@@ -311,22 +359,29 @@ impl RelayServer {
             .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": crate::app::template_note(t)}))
             .collect();
         let errors: Vec<_> = cfg.errors.iter().map(|(n, e)| json!({"file": format!("{n}.toml"), "error": e})).collect();
-        to_json(json!({"providers": list, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))
+        let gone: Vec<_> = cfg.providers.values().filter(|p| !here(p)).map(|p| json!({"name": p.name, "command": p.run[0]})).collect();
+        to_json(json!({"providers": list, "not_installed": gone, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))
     }
 
-    #[tool(description = "Discovered models per provider, with a `free` flag and where each came from (static, command, url). Cached; refresh=true re-discovers.")]
+    #[tool(description = "Discovered models per provider, with a `free` flag and where each came from (static, command, url). Cached; refresh=true re-discovers, and first looks for CLIs installed meanwhile. Providers whose CLI isn't installed are left out.")]
     async fn models(&self, Parameters(a): Parameters<ModelsArgs>) -> Result<String, String> {
+        let refresh = a.refresh.unwrap_or(false);
+        if refresh {
+            self.app.scan().await;
+        }
         let cfg = self.app.config();
         let list: Vec<_> = match &a.provider {
             Some(n) => vec![cfg.provider(n)?],
-            None => cfg.providers.values().cloned().collect(),
+            None => cfg.providers.values().filter(|p| here(p)).cloned().collect(),
         };
-        let mut out = Vec::new();
-        for p in list {
-            let l = crate::models::list(&self.app.db, &p, a.refresh.unwrap_or(false)).await;
-            out.push(json!({"provider": p.name, "default": p.default_model(), "models": l.models, "fetched": l.fetched, "error": l.error}));
-        }
-        to_json(out)
+        let futs = list.into_iter().map(|p| {
+            let app = self.app.clone();
+            async move {
+                let l = crate::models::list(&app.db, &p, refresh).await;
+                json!({"provider": p.name, "default": p.default_model(), "models": l.models, "fetched": l.fetched, "error": l.error})
+            }
+        });
+        to_json(futures::future::join_all(futs).await)
     }
 
     #[tool(description = "Whether each provider's CLI is signed in, and the login command to run if not.")]
@@ -344,7 +399,7 @@ impl RelayServer {
     }
 
     #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given. Returns the answer, the model used, and which providers were skipped and why.")]
-    async fn ask(&self, Parameters(a): Parameters<AskArgs>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
+    async fn ask(&self, Parameters(a): Parameters<AskArgs>, Extension(parts): Extension<Parts>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
         // stream=true: the answer's text as it arrives, as progress
         // notifications (message = new text, progress = bytes so far). Asked
         // for explicitly: some clients (rmcp) put a progress token on every call.
@@ -368,6 +423,8 @@ impl RelayServer {
                     }
                 });
                 let count = crate::stream::Counter::new(b);
+                let stops = Stops { app: self.app.clone(), by: caller(&parts).map(|c| c.name), lines: tokio::sync::broadcast::channel(16).0, ids: Default::default() };
+                let live = run::Live { lines: events.then(|| stops.lines.clone()), ..live };
                 let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
                     let msg = match stream {
                         "text" => {
@@ -376,7 +433,10 @@ impl RelayServer {
                         }
                         "step" if events => format!("\u{1e}{text}"),
                         "step" | "agent-step" if !events => format!("\u{1e}{}", run::plain_step(text)),
-                        "agent" if events => format!("\u{1d}{text}"),
+                        "agent" if events => {
+                            stops.on_agent(text);
+                            format!("\u{1d}{text}")
+                        }
                         "said" | "session" if events => format!("\u{1d}{}", json!({stream: text})),
                         _ => return,
                     };
@@ -417,6 +477,15 @@ impl RelayServer {
             "error": o.failure,
         });
         if o.ok() { to_json(body) } else { Err(to_json(body)?) }
+    }
+
+    #[tool(description = "Stop one agent of an `ask` that is running, by the `agent` id its events gave (`events: true`). Only those whose start came with `stop`; the other agents and the answer go on.")]
+    async fn stop_agent(&self, Parameters(a): Parameters<StopAgentArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
+        let by = caller(&parts).map(|c| c.name);
+        let line = self.app.agent_stops.lock().unwrap().get(&a.agent).filter(|s| s.by == by).map(|s| (s.lines.clone(), s.task.clone()));
+        let (lines, task) = line.ok_or("no such agent is running, or it can't be stopped on its own")?;
+        lines.send(crate::agents::stop_line(&task)).map_err(|_| "its answer is already ending".to_string())?;
+        to_json(json!({"stopping": a.agent}))
     }
 
     #[tool(description = "Check a provider step by step: binary found, reachable, auth, one tiny prompt, output parsed (text, session, tokens).")]
@@ -462,7 +531,8 @@ impl ServerHandler for RelayServer {
             .with_instructions(
             "Relay runs LLM agent CLIs on this PC (Claude Code, OpenCode, Ollama models ...) through one interface. \
              Use `providers`/`models` to see what's available, `ask` for one-shot questions, `run_task` for agent work \
-             (then task_status / task_result / task_log), and routes for fallback chains.",
+             (then task_status / task_result / task_log), and routes for fallback chains. \
+             Agents of one job work together with `team`, `message`, `inbox` and the shared `todo_*` list.",
         )
     }
 }

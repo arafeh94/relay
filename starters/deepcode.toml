@@ -41,3 +41,7 @@ parser = "deepcode-jsonl"
 [transcript]
 source = "files"
 parser = "deepcode-jsonl"
+
+[team]
+# DeepCode takes no MCP server for one run: its agents use the `relay team` command in their shell.
+shell = true

@@ -54,6 +54,15 @@ impl Client {
         Ok(c)
     }
 
+    /// Connect as an agent, with the file Relay wrote for its task.
+    pub async fn connect_as(file: &std::path::Path) -> Result<Client> {
+        let text = std::fs::read_to_string(file).with_context(|| format!("can't read {} (it is there only while the agent's turn runs)", file.display()))?;
+        let v: Value = serde_json::from_str(&text)?;
+        let srv = &v["mcpServers"]["relay"];
+        let (Some(url), Some(auth)) = (srv["url"].as_str(), srv["headers"]["Authorization"].as_str()) else { bail!("{} is not an agent's file", file.display()) };
+        Self::connect_to(url.trim_end_matches("/mcp"), auth.trim_start_matches("Bearer ")).await
+    }
+
     /// Note a task this terminal started.
     pub fn mine(&self, task: &str) {
         if let Some(p) = &self.home {

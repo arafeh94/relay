@@ -8,7 +8,7 @@
 //!   auth [out]              print {"loggedIn": ...}
 //!   models                  print a model list
 //! Prompt keywords: LIMIT, FAIL, SLOW, TOOL, TOOL_THEN_FAIL, EDIT:<file>,
-//! ENV:<NAME>, ASK_PERMISSION, WAIT_STEER, AGENT, PIDFILE:<file>, ARGS, SCHEMA_BAD, SCHEMA_GOOD.
+//! ENV:<NAME>, ASK_PERMISSION, WAIT_STEER, AGENT, STUCK_HELPER, PIDFILE:<file>, ARGS, SCHEMA_BAD, SCHEMA_GOOD.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
@@ -88,6 +88,11 @@ fn main() {
         args.last().cloned().unwrap_or_default()
     };
 
+    // `MCP {...}` lines are calls to make (below); keywords in them belong to whoever gets them.
+    let (calls, rest): (Vec<&str>, Vec<&str>) = prompt.lines().partition(|l| l.starts_with("MCP "));
+    let calls: Vec<String> = calls.into_iter().map(String::from).collect();
+    let prompt = if calls.is_empty() { prompt } else { rest.join("\n") };
+
     // Keywords inside a CHILD:<provider>/<prompt> token belong to the child.
     let own: String = prompt.split_whitespace().filter(|w| !w.starts_with("CHILD:")).collect::<Vec<_>>().join(" ");
     if let Some(i) = own.find("SLEEP:") {
@@ -118,6 +123,25 @@ fn main() {
         if prompt.contains("CHILD_WAIT") {
             std::thread::sleep(Duration::from_secs(20));
         }
+    }
+    // A line `MCP {"tool": ..., "args": {...}}` calls that Relay tool; its reply goes into the answer. `$ID` in the
+    // args is the task_id of the first reply that had one.
+    let mut id = String::new();
+    for l in calls.iter().filter_map(|l| l.strip_prefix("MCP ")) {
+        let v: Value = serde_json::from_str(&l.replace("$ID", &id)).expect("MCP line");
+        if let Some(n) = v["sleep"].as_u64() {
+            std::thread::sleep(Duration::from_millis(n));
+            continue;
+        }
+        let reply = match mcp.as_deref().map(|f| mcp_call(f, v["tool"].as_str().unwrap(), v["args"].clone())) {
+            Some(Ok(r)) => tool_text(&r),
+            Some(Err(e)) => format!("error: {e}"),
+            None => "no mcp config".into(),
+        };
+        if let (true, Ok(r)) = (id.is_empty(), serde_json::from_str::<Value>(&reply)) {
+            id = r["task_id"].as_str().unwrap_or("").into();
+        }
+        mcp_note += &format!("\n<<{} {reply}>>", v["tool"].as_str().unwrap());
     }
     if prompt.contains("SLOW") {
         std::thread::sleep(Duration::from_secs(30));
@@ -195,6 +219,16 @@ fn main() {
         out(json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"id": "msg-a", "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "a.txt"}}], "usage": {"input_tokens": 9999}}}));
         out(json!({"type": "assistant", "parent_tool_use_id": "t1", "message": {"id": "msg-b", "content": [{"type": "text", "text": "alpha is 1"}]}}));
         out(json!({"type": "system", "subtype": "task_notification", "tool_use_id": "t1", "status": "completed", "usage": {"total_tokens": 70, "duration_ms": 900}}));
+    }
+    // One that hangs until the client stops it, as Claude Code's `stop_task` does.
+    if prompt.contains("STUCK_HELPER") && stdin_lines.is_some() {
+        out(json!({"type": "system", "subtype": "task_started", "task_type": "local_agent", "task_id": "bg7", "tool_use_id": "t7", "description": "Hang", "spawn_depth": 1}));
+        let stdin = std::io::stdin();
+        if let Some(Ok(l)) = stdin.lock().lines().next() {
+            let v: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
+            answer = format!("{} {}", v["request"]["subtype"].as_str().unwrap_or("?"), v["request"]["task_id"].as_str().unwrap_or("?"));
+            out(json!({"type": "system", "subtype": "task_notification", "tool_use_id": "t7", "task_id": "bg7", "status": "stopped", "summary": "Hang"}));
+        }
     }
     if tool {
         out(json!({"type": "assistant", "session_id": session, "message": {"id": "msg-1", "content": [{"type": "tool_use", "name": "Edit", "input": {}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));

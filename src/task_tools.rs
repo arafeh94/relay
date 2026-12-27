@@ -127,6 +127,17 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
 
 /// Start another turn of an existing task in its session (pinned provider/model).
 pub fn start_turn(app: &Arc<App>, row: &TaskRow, prompt: String, kind: &str) -> Result<i64, String> {
+    let _g = app.ext.turn_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // `row` may be from before the lock; its state is what the caller says when a turn is just ending.
+    if ACTIVE.contains(&row.state.as_str()) || (kind != "schema_retry" && kind != "compact" && get_row(app, &row.id).is_ok_and(|r| ACTIVE.contains(&r.state.as_str()))) {
+        let state = get_row(app, &row.id).map(|r| r.state).unwrap_or_else(|_| row.state.clone());
+        return Err(format!("task {} is {state}; wait for it, steer it, or cancel it first", row.id));
+    }
+    start_turn_locked(app, row, prompt, kind)
+}
+
+/// `start_turn` for a caller that holds `turn_lock`.
+pub fn start_turn_locked(app: &Arc<App>, row: &TaskRow, prompt: String, kind: &str) -> Result<i64, String> {
     if ACTIVE.contains(&row.state.as_str()) {
         return Err(format!("task {} is {}; wait for it, steer it, or cancel it first", row.id, row.state));
     }
@@ -144,13 +155,9 @@ pub fn start_turn(app: &Arc<App>, row: &TaskRow, prompt: String, kind: &str) -> 
         });
     }
     let n = app.db.turns(&row.id).map_err(|e| e.to_string())?.iter().map(|t| t.n).max().unwrap_or(0) + 1;
-    let live = app.ext.reset_live(&row.id);
-    let queued: Vec<String> = std::mem::take(&mut *live.queued_steer.lock().unwrap());
-    let prompt = if queued.is_empty() {
-        prompt
-    } else {
-        format!("{}\n\n{}", queued.iter().map(|m| format!("(message sent while you were working: {m})")).collect::<Vec<_>>().join("\n"), prompt)
-    };
+    app.ext.reset_live(&row.id);
+    // A slash command or a retry is the whole prompt; anything else brings the unread messages along.
+    let prompt = if matches!(kind, "turn" | "message") { crate::team::with_unread(app, row, n, prompt) } else { prompt };
     app.db.turn_insert(&row.id, n, &prompt, kind).map_err(|e| e.to_string())?;
     let _ = app.db.task_set(&row.id, "error", None);
     app.set_state(&row.id, "queued");
@@ -283,12 +290,20 @@ impl RelayServer {
         }))
     }
 
-    #[tool(description = "Final answer of a task (or its JSON), tokens and a summary of files changed. wait_s waits for it to finish; returns early if it needs input.")]
-    async fn task_result(&self, Parameters(a): Parameters<ResultArgs>) -> Result<String, String> {
+    #[tool(description = "Final answer of a task (or its JSON), tokens and a summary of files changed. wait_s waits for it to finish; returns early if it needs input, or (for an agent) when another agent sends you a message.")]
+    async fn task_result(&self, Parameters(a): Parameters<ResultArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
         let mut rx = self.app.ext.changed.subscribe();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(a.wait_s.unwrap_or(0).min(3600));
+        // An agent waiting here must still hear a question of the one it waits for.
+        let me = caller(&parts).and_then(|c| c.task_id).filter(|_| a.wait_s.unwrap_or(0) > 0);
+        let _waiting = me.as_ref().map(|m| crate::team::Waiting::new(&self.app, m));
+        let mut messages = None;
         let row = loop {
             let row = get_row(&self.app, &a.task_id)?;
+            if let Some(m) = me.as_ref().filter(|m| crate::team::has_unread(&self.app, m)) {
+                messages = crate::team::take_now(&self.app, m);
+                break row;
+            }
             if !matches!(row.state.as_str(), "queued" | "running") || tokio::time::Instant::now() >= deadline {
                 break row;
             }
@@ -304,7 +319,7 @@ impl RelayServer {
         };
         let ch = if ACTIVE.contains(&row.state.as_str()) { None } else { changes_of(&row, &turns, all, false).ok() };
         let pending = self.app.ext.pending.lock().unwrap().get(&row.id).map(|p| p.question.clone());
-        let body = json!({
+        let mut body = json!({
             "task_id": row.id, "state": row.state,
             "answer": last.and_then(|t| t.answer.clone()),
             "json": last.and_then(|t| t.structured.as_ref()).and_then(|s| serde_json::from_str::<Value>(s).ok()),
@@ -317,6 +332,9 @@ impl RelayServer {
             "error": row.error,
             "hint": if row.state == "failed" { Some("continue_task to retry in the same session, or handoff to another provider") } else { None },
         });
+        if let Some(m) = messages {
+            body["messages"] = json!(m);
+        }
         to_json(body)
     }
 
@@ -402,9 +420,10 @@ impl RelayServer {
     }
 
     #[tool(description = "New turn in the same session (done/failed/cancelled tasks with a session id). Stays on the provider/model that actually ran.")]
-    async fn continue_task(&self, Parameters(a): Parameters<ContinueArgs>) -> Result<String, String> {
+    async fn continue_task(&self, Parameters(a): Parameters<ContinueArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
         let row = get_row(&self.app, &a.task_id)?;
-        let n = start_turn(&self.app, &row, a.prompt, "turn")?;
+        let prompt = crate::team::labelled(&self.app, caller(&parts).as_ref(), &row.id, a.prompt);
+        let n = start_turn(&self.app, &row, prompt, "turn")?;
         to_json(json!({"task_id": row.id, "turn": n, "state": "queued"}))
     }
 
@@ -506,6 +525,7 @@ impl RelayServer {
                 let _ = tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch)).await;
             }
             self.app.db.task_delete(&r.id).map_err(|e| e.to_string())?;
+            let _ = self.app.db.team_delete(&r.id);
             let _ = std::fs::remove_dir_all(self.app.paths.task_dir(&r.id));
             deleted.push(r.id.clone());
         }

@@ -89,3 +89,9 @@ window = 128000
 
 [agents]
 # OpenCode's own agents (always on). It has no setting for how many run at once: an ask's limit has to be in its prompt.
+
+[team]
+# Relay as an MCP server for this run only. The variable replaces the one in [env], so it repeats what that says;
+# the shared background server ignores it, so a task runs with its own.
+args = ["--standalone"]
+env  = { OPENCODE_CONFIG_CONTENT = '{"agents":{"plan":{"permissions":[{"action":"subagent","resource":"*","effect":"deny"},{"action":"subagent","resource":"explore","effect":"allow"}]}},"mcp":{"servers":{"relay":{"type":"remote","url":"{relay_mcp_url}","headers":{"Authorization":"Bearer {relay_key}"}}}}}' }

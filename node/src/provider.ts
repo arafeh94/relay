@@ -167,6 +167,8 @@ export interface Provider {
 export const PLACEHOLDERS = [
   'prompt', 'prompt_file', 'model', 'cwd', 'session', 'path', 'schema_file', 'relay_mcp_config',
   'task', 'endpoint', 'pid', 'args', 'command', 'schema_json', 'cwd_name', 'home', 'agents',
+  // [team] (agents messaging each other) is the Rust runtime's; the files have to load here too.
+  'relay_mcp_url', 'relay_key',
 ];
 
 // ---------- typed reading of a TOML table (serde-like: defaults, type checks) ----------

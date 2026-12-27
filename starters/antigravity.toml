@@ -66,3 +66,6 @@ run = ["agy", "mcp", "list"]
 
 [agents]
 # Antigravity's own agents (always on). It has no setting for how many run at once: an ask's limit has to be in its prompt.
+
+# No [team]: Antigravity takes no MCP server for one run, and its sandbox keeps the shell from reaching Relay, so
+# `relay team` fails there. Relay sends its agents' answers to messages back for them.

@@ -26,6 +26,7 @@ pub mod spawn;
 pub mod stream;
 pub mod task_tools;
 pub mod tasks;
+pub mod team;
 pub mod template;
 pub mod testprov;
 pub mod tools;

@@ -263,6 +263,12 @@ notice can arrive just before the last `text`: on it, read
 `task_log since=<cursor>` once more. Plain `GET /events` sends task notices
 only, as before.
 
+## Installed and removed CLIs
+
+While it runs, Relay looks once a minute, and on `models` with `refresh: true` (so on `/model` in the chat screen), for
+the CLIs it has starters for: one installed meanwhile is turned on. A provider whose CLI is gone is left out of `models`
+and listed under `not_installed` in `providers`; its file stays, so it is back as it was when the CLI is. (Rust runtime)
+
 ## Agents
 
 `ask` with `agents: N` lets the model hand parts of the work to at most N agents at once; `0` lets it start none, and
@@ -272,6 +278,32 @@ for the others the call runs without, and the result's `agents` is null.
 
 Claude Code, Ori and Codex keep to the limit themselves. OpenCode and Antigravity have no setting for it, so say it in
 the prompt too. DeepCode and plain Ollama models have no agents.
+
+`stop_agent` stops one agent of a running `ask` by the id in its events (Rust runtime); the other agents and the answer
+go on. It works for agents whose start event has `stop`: those of Claude Code and the CLIs that speak as it does.
+
+### Agents working together
+
+A task can start others with `run_task`, on any provider. A task and everything started below it is one **job**, led by
+its first task. The agents of a job (Rust runtime) have:
+
+- `message`: to an agent's task id, `"lead"` or `"all"`. The reader sees which agent sent it and that it is not from
+  the user, with the text quoted. A running agent reads it at once if its provider can be steered, else in `inbox` or
+  when its turn ends; a finished one is woken to read it. `"all"` wakes nobody. A cancelled task is not woken.
+- `inbox`: the unread messages, with `wait_s` to wait for one. `task_result` returns early for a message too, so a lead
+  waiting for a helper still hears its question.
+- `team`: the agents, their states, the to-do list and (with `messages: N`) the last messages. Clients can follow a job
+  with it: `job` is any task of it.
+- `todo_add`, `todo_claim`, `todo_update`: one shared list. Only one agent can have an item, and an agent that fails or
+  is cancelled gives its items back.
+
+Messages are kept in `relay.db`, so a restart loses none. In one job they start at most `wakes_per_hour` turns an hour
+(`relay.toml`, default 30), so two agents can't keep each other going forever.
+
+Claude Code, Ori, Codex and OpenCode get these as MCP tools. DeepCode, which takes no MCP server for one run, uses the
+`relay team` command in its shell. Antigravity can do neither (its sandbox keeps the shell from reaching Relay). For it,
+any other provider, and a read-only agent with only the shell way, Relay sends the agent's answer to a message back:
+it can be asked and can answer, but not write to others by itself.
 
 ## Providers
 
@@ -308,6 +340,7 @@ Routes (`routes.toml`) are fallback chains: `provider[:model-glob]`.
 | Providers | `providers`, `models`, `auth_status`, `usage`, `provider_test`, `provider_save`, `cli_extras`, `unbench`, `whoami` |
 | One-shot | `ask` |
 | Tasks | `run_task`, `task_status`, `task_result`, `task_log`, `task_changes`, `tasks`, `cancel`, `continue_task`, `steer`, `btw`, `slash`, `respond`, `handoff`, `task_merge`, `task_discard`, `task_decisions` |
+| Agents | `team`, `message`, `inbox`, `todo_add`, `todo_claim`, `todo_update` |
 | Sessions | `sessions`, `resume_session`, `transcript` |
 | Scheduling | `schedule`, `schedules`, `unschedule` |
 

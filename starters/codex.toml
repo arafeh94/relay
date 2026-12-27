@@ -73,3 +73,9 @@ run = ["codex", "mcp", "list"]
 # Codex's own agents, for an ask that says how many may run at once. Codex refuses one over the limit.
 args = ["-c", "agents.max_threads={agents}"]
 off  = ["-c", "agents.enabled=false"]
+
+[team]
+# Relay as an MCP server for this run only, to work with the other agents of the job.
+args = ["-c", 'mcp_servers.relay.url="{relay_mcp_url}"', "-c", 'mcp_servers.relay.bearer_token_env_var="RELAY_AGENT_KEY"',
+        "-c", 'mcp_servers.relay.default_tools_approval_mode="approve"', "-c", "mcp_servers.relay.tool_timeout_sec=3600"]
+env  = { RELAY_AGENT_KEY = "{relay_key}" }
