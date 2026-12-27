@@ -110,7 +110,21 @@ mod windows_impl {
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
     use windows::core::PWSTR;
 
-    /// The processes that a connection to 127.0.0.1:`port` can reach: those on that very address, else on every address.
+    /// Of these listeners (address, port, process), those that a connection to 127.0.0.1:`port` can reach: the ones on that
+    /// very address, else on every address.
+    pub fn behind(rows: impl Iterator<Item = ([u8; 4], u16, u32)>, port: u16) -> Vec<u32> {
+        let (mut exact, mut every) = (vec![], vec![]);
+        for (addr, _, pid) in rows.filter(|r| r.1 == port) {
+            match addr {
+                [127, 0, 0, 1] => exact.push(pid),
+                [0, 0, 0, 0] => every.push(pid),
+                _ => {}
+            }
+        }
+        if exact.is_empty() { every } else { exact }
+    }
+
+    /// The processes behind 127.0.0.1:`port`.
     pub fn listeners(port: u16) -> Vec<u32> {
         let mut size = 0u32;
         let mut buf: Vec<u32> = vec![];
@@ -122,12 +136,7 @@ mod windows_impl {
             if r == 0 && !buf.is_empty() {
                 // SAFETY: the call filled in a count and that many rows after it.
                 let rows = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), buf[0] as usize) };
-                let at = |addr: [u8; 4]| -> Vec<u32> {
-                    let here = |r: &&MIB_TCPROW_OWNER_PID| u16::from_be(r.dwLocalPort as u16) == port && r.dwLocalAddr.to_ne_bytes() == addr;
-                    rows.iter().filter(here).map(|r| r.dwOwningPid).collect()
-                };
-                let exact = at([127, 0, 0, 1]);
-                return if exact.is_empty() { at([0; 4]) } else { exact };
+                return behind(rows.iter().map(|r| (r.dwLocalAddr.to_ne_bytes(), u16::from_be(r.dwLocalPort as u16), r.dwOwningPid)), port);
             }
             buf = vec![0; size as usize / 4 + 64];
             size = buf.len() as u32 * 4;
@@ -199,6 +208,16 @@ mod tests {
         let t = std::time::Instant::now();
         (0..100).for_each(|_| drop(ours(135)));
         println!("one look: {:?}", t.elapsed() / 100);
+    }
+
+    /// Made-up rows: a test program that really listened on every address would bring up a Windows Firewall prompt.
+    #[test]
+    fn a_listener_on_every_address_counts_unless_one_has_this_address() {
+        let (this, every, lan) = ([127, 0, 0, 1], [0; 4], [192, 168, 1, 5]);
+        let behind = |rows: &[([u8; 4], u16, u32)]| windows_impl::behind(rows.iter().copied(), 4791);
+        assert_eq!(behind(&[(every, 4791, 7), (every, 80, 8), (lan, 4791, 9)]), [7]);
+        assert_eq!(behind(&[(every, 4791, 7), (this, 4791, 5)]), [5]);
+        assert!(behind(&[(lan, 4791, 9), (this, 4792, 5)]).is_empty());
     }
 
     #[tokio::test]
