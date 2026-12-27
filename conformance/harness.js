@@ -66,8 +66,8 @@ function which(name) {
 }
 
 /**
- * The Relay under test. RELAY_CMD is an exe path or a command line such as
- * `node C:\...\node\dist\relay.js`; default ../target/debug/relay.exe.
+ * The Relay under test. RELAY_CMD is an exe path or a command line;
+ * default ../target/debug/relay.exe.
  */
 export function relayCmd() {
   const raw = process.env.RELAY_CMD?.trim() || path.join(CONF_DIR, '..', 'target', 'debug', process.platform === 'win32' ? 'relay.exe' : 'relay');
@@ -108,7 +108,6 @@ export function relayEnv(home, extra = {}) {
   env.RELAY_SECRETS_FILE = path.join(home, 'test-secrets.json');
   const cmd = relayCmd();
   // The agent host is `relay.exe agent-host <dir>`; RELAY_EXE names that exe.
-  // A non-exe runtime (node relay.js) must find its own entry point instead.
   if (cmd.singleExe) env.RELAY_EXE = cmd.program;
   return { ...env, ...extra };
 }

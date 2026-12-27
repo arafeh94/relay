@@ -342,14 +342,14 @@ test('starter_files_parse', async (t) => {
   assert.ok(fs.existsSync(path.join(home, 'stdio.key')), 'serve writes the stdio key');
 });
 
-// Not in the Rust suite: `relay --version` (and -V) names the runtime, so
-// install.ps1 and callers can tell which one bin\relay.cmd runs.
+// Not in the Rust suite: `relay --version` (and -V) prints the form
+// install.ps1 checks.
 test('version_names_the_runtime', async (t) => {
   const home = tmpdir('version');
   t.after(() => rmrf(home));
   for (const flag of ['--version', '-V']) {
     const r = runCli(home, [flag]);
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout.trim(), /^relay \d+\.\d+\.\d+ \((rust|node)\)$/);
+    assert.match(r.stdout.trim(), /^relay \d+\.\d+\.\d+ \(rust\)$/);
   }
 });

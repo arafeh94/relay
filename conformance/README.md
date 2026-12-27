@@ -3,8 +3,8 @@
 Black-box tests for Relay. They start whichever Relay `RELAY_CMD` names as a
 separate process and check it only through its public surface: the CLI, the HTTP
 endpoints (`/health`, `/events`, `/admin/restart`), the MCP tools over streamable
-HTTP (`/mcp`), and files in the data folder. The same suite runs against the Rust
-build and the Node.js port.
+HTTP (`/mcp`), and files in the data folder. The suite is JavaScript;
+Relay itself is Rust.
 
 The tests are ports of `tests/r1_core.rs` … `r5_stream.rs`, `restart.rs` and
 `stdio_shim.rs` (one `*.test.js` per Rust file, same test names). `live.rs` (real
@@ -18,13 +18,11 @@ Node.js 22.5 or later (`node:sqlite` is used by one test).
 cd conformance
 npm ci
 
-# Rust (default: ..\target\debug\relay.exe; build it first with `cargo build`)
+# default: ..\target\debug\relay.exe; build it first with `cargo build`
 npm test
 
 # any other build
 $env:RELAY_CMD = 'C:\path\to\relay.exe'; npm test
-# the Node port: a command line, split into program + arguments
-$env:RELAY_CMD = 'node C:\...\node\dist\relay.js'; npm test
 
 # one file / one test
 node --test --test-concurrency=1 r2_tasks.test.js
@@ -88,7 +86,6 @@ Providers run `fake-cli.js` (a port of `src/bin/fake-cli.rs`) as
 
 - `respond_returns_after_the_task_left_needs_input`: `respond` returns only once
   the task has left needs_input (Relay 0.1.0 returned before, a race).
-- `version_names_the_runtime`: `relay --version` prints `relay X.Y.Z (rust)` or
-  `relay X.Y.Z (node)`.
+- `version_names_the_runtime`: `relay --version` prints `relay X.Y.Z (rust)`.
 - `shim_exits_cleanly_when_the_client_closes`: `relay stdio` exits with 0 and an
   empty stderr once its client closes stdin.
