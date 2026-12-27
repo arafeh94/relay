@@ -585,19 +585,16 @@ impl RelayServer {
     }
 
     #[tool(description = "Send a message into a running task (delivered mid-turn when the provider supports it, otherwise queued for the next continue_task).")]
-    async fn steer(&self, Parameters(a): Parameters<SteerArgs>) -> Result<String, String> {
+    async fn steer(&self, Parameters(a): Parameters<SteerArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
         let row = get_row(&self.app, &a.task_id)?;
-        let live = self.app.ext.live(&row.id);
-        if row.state == "running" {
-            if let Some(tx) = live.steer_tx.lock().unwrap().as_ref() {
-                if tx.send(a.message.clone()).is_ok() {
-                    tasks_log(&self.app, &row.id, &format!("\n[steer] {}\n", a.message));
-                    return to_json(json!({"task_id": row.id, "delivered": "now"}));
-                }
-            }
+        let from = caller(&parts).ok_or("no key")?;
+        // From an agent it is a message, with its sender on it: only a client's words may look like the user's.
+        if from.task_id.is_some() {
+            let d = crate::team::send(&self.app, &from, &row.id, &a.message, true)?;
+            return to_json(json!({"task_id": row.id, "delivered": d.word()}));
         }
-        live.queued_steer.lock().unwrap().push(a.message);
-        to_json(json!({"task_id": row.id, "delivered": "queued for the next continue_task"}))
+        let now = crate::team::typed(&self.app, &row.id, &from.name, &a.message)?;
+        to_json(json!({"task_id": row.id, "delivered": if now { "now" } else { "queued for the next continue_task" }}))
     }
 
     #[tool(description = "Run a slash command (/compact, /clear ...) in a task's session, where the provider supports it.")]
@@ -708,10 +705,6 @@ impl RelayServer {
         }
         to_json(json!({"providers": reports, "relay": relay_usage(&self.app, a.provider.as_deref(), a.days.unwrap_or(7))}))
     }
-}
-
-fn tasks_log(app: &App, id: &str, text: &str) {
-    crate::tasks::append(&app.paths.task_dir(id).join("output.log"), text);
 }
 
 impl RelayServer {

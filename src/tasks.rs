@@ -261,7 +261,8 @@ impl Db {
 pub struct Live {
     pub cancel: CancellationToken,
     pub steer_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
-    pub queued_steer: Mutex<Vec<String>>,
+    /// Calls of the agent that are waiting for messages (`inbox`, `task_result`).
+    pub waiting: std::sync::atomic::AtomicUsize,
     pub pid: Mutex<Option<u32>>,
     pub extend: watch::Sender<Duration>,
     /// Provider whose queue slot this task holds right now.
@@ -274,7 +275,7 @@ impl Live {
         Live {
             cancel: CancellationToken::new(),
             steer_tx: Mutex::new(None),
-            queued_steer: Mutex::new(vec![]),
+            waiting: Default::default(),
             pid: Mutex::new(None),
             extend: watch::channel(Duration::ZERO).0,
             slot: Mutex::new(None),
@@ -308,6 +309,9 @@ pub struct TaskState {
     pub text: broadcast::Sender<Value>,
     pub pending: Mutex<HashMap<String, Pending>>,
     pub changed: watch::Sender<u64>,
+    /// Held while a finished task's next turn starts, while a turn's end is recorded and while a message is
+    /// handed over: none of them may see another half done.
+    pub turn_lock: Mutex<()>,
 }
 
 impl Default for TaskState {
@@ -319,6 +323,7 @@ impl Default for TaskState {
             text: crate::events::channel(),
             pending: Mutex::new(HashMap::new()),
             changed: watch::channel(0).0,
+            turn_lock: Mutex::new(()),
         }
     }
 }
@@ -339,7 +344,6 @@ impl TaskState {
         let fresh = Arc::new(Live::new());
         if let Some(old) = m.get(id) {
             *fresh.allow_rules.lock().unwrap() = old.allow_rules.lock().unwrap().clone();
-            *fresh.queued_steer.lock().unwrap() = std::mem::take(&mut *old.queued_steer.lock().unwrap());
         }
         m.insert(id.to_string(), fresh.clone());
         fresh
@@ -493,15 +497,16 @@ pub fn append(path: &PathBuf, text: &str) {
 }
 
 /// Per-task MCP config so the task's CLI can call Relay (approve, child tasks).
-fn write_mcp_config(app: &App, p: &Provider, task: &str, dir: &std::path::Path) -> anyhow::Result<PathBuf> {
+fn write_mcp_config(app: &App, p: &Provider, task: &str, dir: &std::path::Path) -> anyhow::Result<(PathBuf, String, String)> {
     let key = crate::install::new_key();
     app.db.add_key(&format!("task:{task}"), &key, "task", Some(task))?;
     let port = *app.port.lock().unwrap();
     let base = p.relay_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-    let cfg = json!({"mcpServers": {"relay": {"type": "http", "url": format!("{}/mcp", base.trim_end_matches('/')), "headers": {"Authorization": format!("Bearer {key}")}}}});
+    let url = format!("{}/mcp", base.trim_end_matches('/'));
+    let cfg = json!({"mcpServers": {"relay": {"type": "http", "url": url, "headers": {"Authorization": format!("Bearer {key}")}}}});
     let f = dir.join("relay-mcp.json");
     std::fs::write(&f, serde_json::to_string_pretty(&cfg)?)?;
-    Ok(f)
+    Ok((f, url, key))
 }
 
 pub fn spawn_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan: TurnPlan) {
@@ -560,6 +565,8 @@ pub async fn finish_turn(app: Arc<App>, task: String, n: i64, row: TaskRow, res:
         *l.pid.lock().unwrap() = None;
     }
 
+    crate::team::unread_again(&app, &task, n);
+
     let schema: Option<Value> = row.schema.as_deref().and_then(|s| serde_json::from_str(s).ok());
     let mut retry_with: Option<String> = None;
     let (state, error) = match &res {
@@ -613,10 +620,13 @@ Reply again with only the corrected JSON value."));
             }
         }
     }
+    crate::team::turn_ended(&app, &row, n, state, res.as_ref().ok().map(|r| r.outcome.answer.as_str()));
     if state == "done" && crate::sessions::maybe_auto_compact(&app, &task).await {
         return;
     }
-    app.set_state(&task, state);
+    if crate::team::settle(&app, &task, state) {
+        return;
+    }
     let answer = app.db.turns(&task).ok().and_then(|t| t.into_iter().rev().find(|x| x.kind != "compact" && x.answer.is_some())).and_then(|t| t.answer);
     notice(&app, &task, state, answer, error);
 }
@@ -837,13 +847,39 @@ async fn run_one(
     app.set_state(&task, "running");
     app.emit(json!({"event": "task", "task_id": task, "state": "running", "provider": p.name, "model": t.model}));
 
+    let t_model = t.model.clone();
     let mut section = choice.args.clone();
     let mut vars: Vec<(String, String)> = vec![("task".into(), task.clone())];
-    if let Some(ni) = &p.needs_input {
+    let mut env = std::collections::BTreeMap::new();
+    if p.needs_input.is_some() || p.team.is_some() {
         match write_mcp_config(&app, &p, &task, &dir) {
-            Ok(f) => {
+            Ok((f, url, key)) => {
                 vars.push(("relay_mcp_config".into(), f.to_string_lossy().into()));
-                section.extend(ni.args.iter().cloned());
+                vars.push(("relay_mcp_url".into(), url));
+                vars.push(("relay_key".into(), key));
+                section.extend(p.needs_input.iter().flat_map(|ni| ni.args.iter().cloned()));
+                if let (Some(true), Some(dir)) = (p.team.as_ref().map(|t| t.shell), crate::host::relay_exe().parent()) {
+                    let old = std::env::var_os("PATH").unwrap_or_default();
+                    if let Ok(path) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&old))) {
+                        env.insert("PATH".to_string(), path.to_string_lossy().into_owned());
+                    }
+                }
+                if let Some(t) = &p.team {
+                    // Not twice when the mode's args have them already (OpenCode's readonly has --standalone too).
+                    if t.args.is_empty() || !section.windows(t.args.len()).any(|w| w == t.args) {
+                        section.extend(t.args.iter().cloned());
+                    }
+                    let mut v = run::base_vars(&p, t_model.as_deref(), &cwd);
+                    for (k, x) in &vars {
+                        v.set(k, x.clone());
+                    }
+                    for (k, x) in &t.env {
+                        match v.subst(x) {
+                            Ok(x) => env.insert(k.clone(), x),
+                            Err(e) => return Outcome::fail(FailKind::Config, format!("[team] env {k}: {e:#}")),
+                        };
+                    }
+                }
             }
             Err(e) => return Outcome::fail(FailKind::Config, format!("can't write the task's MCP config: {e:#}")),
         }
@@ -860,6 +896,10 @@ async fn run_one(
             None => return Outcome::fail(FailKind::Config, format!("{} has no [continue] section", p.name)),
         }
     }
+    let prompt = match app.db.task_get(&task).ok().flatten() {
+        Some(row) if n == 1 => crate::team::with_first_messages(&app, &row, &p, crate::team::intro(&app, &row, &p, &prompt)),
+        _ => prompt,
+    };
     let work = dir.join(format!("turn-{n}"));
     let (prompt, blocks) = match prep.apply(&p, &prompt, &work, &mut section, &mut vars) {
         Ok(x) => x,
@@ -882,7 +922,7 @@ async fn run_one(
         section_args: section,
         vars,
         extra_blocks: blocks,
-        env: Default::default(),
+        env,
         work_dir: work.clone(),
         timeout: Duration::from_secs(p.timeout_s),
         structured_spec: prep.structured_spec(&p),
@@ -973,6 +1013,11 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
         let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "allow (allow_session rule)", "relay");
         return json!({"behavior": "allow", "updatedInput": input});
     }
+    // Talking to its own team is not something to ask a person about.
+    if crate::team::is_own_tool(tool) {
+        let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "allow (team tool)", "relay");
+        return json!({"behavior": "allow", "updatedInput": input});
+    }
     let (tx, rx) = oneshot::channel();
     let question = json!({"tool": tool, "input": input, "asked_at": crate::db::now()});
     app.ext.pending.lock().unwrap().insert(task.to_string(), Pending { question, tx });
@@ -997,13 +1042,17 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
     if let Some(done) = done {
         let _ = done.send(());
     }
+    let who = match by.strip_prefix("task:") {
+        Some(t) => format!("Agent {t}"),
+        None => "The user".into(),
+    };
     match ans.as_str() {
         "allow" => json!({"behavior": "allow", "updatedInput": input}),
         "allow_session" => {
             live.allow_rules.lock().unwrap().insert(tool.to_string());
             json!({"behavior": "allow", "updatedInput": input})
         }
-        "deny" => json!({"behavior": "deny", "message": format!("The user denied this ({by}).")}),
-        text => json!({"behavior": "deny", "message": format!("The user answered instead of allowing: {text}")}),
+        "deny" => json!({"behavior": "deny", "message": format!("{who} denied this ({by}).")}),
+        text => json!({"behavior": "deny", "message": format!("{who} answered instead of allowing: {text}")}),
     }
 }

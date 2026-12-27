@@ -141,6 +141,14 @@ enum Cmd {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// For an agent Relay started, from its shell: message the other agents of its job
+    Team {
+        /// The agent's own file (Relay tells the agent)
+        #[arg(long = "as", value_name = "FILE")]
+        file: std::path::PathBuf,
+        #[command(subcommand)]
+        cmd: TeamCmd,
+    },
     /// Run the service (what autostart runs)
     Serve,
     /// stdio MCP shim for clients that only spawn stdio servers
@@ -188,6 +196,44 @@ enum Cmd {
         /// Name for the new key
         #[arg(long, default_value = "mcp-client")]
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TeamCmd {
+    /// The agents, the to-do list and the last messages
+    Status,
+    /// Send a message to an agent's id, "lead" or "all"
+    Message { to: String, text: Vec<String> },
+    /// Read the unread messages
+    Inbox {
+        /// Wait up to this many seconds for one
+        #[arg(long)]
+        wait: Option<u64>,
+    },
+    /// Put an item on the to-do list
+    Add {
+        title: String,
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// Take an item (the next open one without a number)
+    Claim { n: Option<i64> },
+    /// Set an item to done, open or blocked
+    Update { n: i64, state: String, note: Vec<String> },
+    /// Start another agent in this folder
+    Run {
+        #[arg(short, long)]
+        provider: String,
+        #[arg(short, long)]
+        model: Option<String>,
+        prompt: Vec<String>,
+    },
+    /// Wait for an agent's answer
+    Result {
+        task: String,
+        #[arg(long, default_value_t = 300)]
+        wait: u64,
     },
 }
 
@@ -273,6 +319,12 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Stdio => relay::shim::run(paths).await?,
+        Cmd::Team { file, cmd } => {
+            if let Err(e) = team_cmd(&file, cmd).await {
+                eprintln!("relay: {e:#}");
+                std::process::exit(1);
+            }
+        }
         Cmd::AgentHost { dir } => relay::host::host_main(&dir)?,
         Cmd::Restart { wait, force } => {
             let port = relay::shim::port(&paths);
@@ -417,6 +469,27 @@ async fn main() -> Result<()> {
             eprintln!("Claude Code: claude mcp add-json relay '<the \"relay\" object above>' -s user");
         }
         _ => unreachable!("client commands are handled above"),
+    }
+    Ok(())
+}
+
+/// `relay team`: the team tools with the agent's own key.
+async fn team_cmd(file: &std::path::Path, cmd: TeamCmd) -> Result<()> {
+    use serde_json::json as j;
+    let c = relay::client::Client::connect_as(file).await?;
+    let (tool, args) = match cmd {
+        TeamCmd::Status => ("team", j!({"messages": 20})),
+        TeamCmd::Message { to, text } => ("message", j!({"to": to, "text": text.join(" ")})),
+        TeamCmd::Inbox { wait } => ("inbox", j!({"wait_s": wait})),
+        TeamCmd::Add { title, detail } => ("todo_add", j!({"items": [{"title": title, "detail": detail}]})),
+        TeamCmd::Claim { n } => ("todo_claim", j!({"n": n})),
+        TeamCmd::Update { n, state, note } => ("todo_update", j!({"n": n, "state": state, "note": if note.is_empty() { None } else { Some(note.join(" ")) }})),
+        TeamCmd::Run { provider, model, prompt } => ("run_task", j!({"provider": provider, "model": model, "prompt": prompt.join(" "), "cwd": here(), "notify": false})),
+        TeamCmd::Result { task, wait } => ("task_result", j!({"task_id": task, "wait_s": wait})),
+    };
+    match c.call(tool, args).await? {
+        serde_json::Value::String(s) => println!("{s}"),
+        v => println!("{}", serde_json::to_string_pretty(&v)?),
     }
     Ok(())
 }

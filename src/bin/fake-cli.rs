@@ -88,6 +88,11 @@ fn main() {
         args.last().cloned().unwrap_or_default()
     };
 
+    // `MCP {...}` lines are calls to make (below); keywords in them belong to whoever gets them.
+    let (calls, rest): (Vec<&str>, Vec<&str>) = prompt.lines().partition(|l| l.starts_with("MCP "));
+    let calls: Vec<String> = calls.into_iter().map(String::from).collect();
+    let prompt = if calls.is_empty() { prompt } else { rest.join("\n") };
+
     // Keywords inside a CHILD:<provider>/<prompt> token belong to the child.
     let own: String = prompt.split_whitespace().filter(|w| !w.starts_with("CHILD:")).collect::<Vec<_>>().join(" ");
     if let Some(i) = own.find("SLEEP:") {
@@ -118,6 +123,25 @@ fn main() {
         if prompt.contains("CHILD_WAIT") {
             std::thread::sleep(Duration::from_secs(20));
         }
+    }
+    // A line `MCP {"tool": ..., "args": {...}}` calls that Relay tool; its reply goes into the answer. `$ID` in the
+    // args is the task_id of the first reply that had one.
+    let mut id = String::new();
+    for l in calls.iter().filter_map(|l| l.strip_prefix("MCP ")) {
+        let v: Value = serde_json::from_str(&l.replace("$ID", &id)).expect("MCP line");
+        if let Some(n) = v["sleep"].as_u64() {
+            std::thread::sleep(Duration::from_millis(n));
+            continue;
+        }
+        let reply = match mcp.as_deref().map(|f| mcp_call(f, v["tool"].as_str().unwrap(), v["args"].clone())) {
+            Some(Ok(r)) => tool_text(&r),
+            Some(Err(e)) => format!("error: {e}"),
+            None => "no mcp config".into(),
+        };
+        if let (true, Ok(r)) = (id.is_empty(), serde_json::from_str::<Value>(&reply)) {
+            id = r["task_id"].as_str().unwrap_or("").into();
+        }
+        mcp_note += &format!("\n<<{} {reply}>>", v["tool"].as_str().unwrap());
     }
     if prompt.contains("SLOW") {
         std::thread::sleep(Duration::from_secs(30));

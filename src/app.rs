@@ -118,6 +118,7 @@ impl App {
         paths.ensure()?;
         let db = Db::open(&paths.db())?;
         crate::tasks::migrate(&db)?;
+        crate::team::migrate(&db)?;
         Ok(Arc::new(App {
             paths,
             db,

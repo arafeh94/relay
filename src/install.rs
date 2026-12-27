@@ -154,6 +154,7 @@ pub fn init_data_with(paths: &Paths, home: &Path, cli_found: &dyn Fn(&str) -> bo
     }
     let db = Db::open(&paths.db())?;
     crate::tasks::migrate(&db)?;
+    crate::team::migrate(&db)?;
     if !paths.stdio_key().exists() {
         let key = new_key();
         db.add_key("stdio", &key, "client", None)?;

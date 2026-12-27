@@ -206,6 +206,9 @@ pub fn host_main(dir: &Path) -> Result<()> {
             }
             let steer = dir2.join("steer.jsonl");
             let mut offset = 0u64;
+            // How many the CLI was given: Relay keeps the rest for the next turn.
+            let mut read = 0usize;
+            let _ = std::fs::write(dir2.join("steer.read"), "0");
             loop {
                 std::thread::sleep(Duration::from_millis(100));
                 if let Ok(mut f) = std::fs::File::open(&steer) {
@@ -222,6 +225,10 @@ pub fn host_main(dir: &Path) -> Result<()> {
                         }
                     }
                     offset += complete as u64;
+                    if complete > 0 {
+                        read += s[..complete].lines().count();
+                        let _ = std::fs::write(dir2.join("steer.read"), read.to_string());
+                    }
                 }
                 if close3.load(Ordering::SeqCst) || dir2.join("close-stdin").exists() {
                     return; // dropping stdin closes it

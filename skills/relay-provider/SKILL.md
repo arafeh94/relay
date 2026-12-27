@@ -86,6 +86,10 @@ version = ["my-cli", "--version"]
               readonly = [...]                # added too in readonly mode
               env = { MY_CLI_MAX_AGENTS = "{agents}" }
               off = ["--no-agents"]           # agents = 0
+[team]        args = ["--mcp", "{relay_mcp_config}"]   # Relay's tools for a task's agent, to message the others of its
+              env = { MY_KEY = "{relay_key}" }         # job; not needed when [needs_input] has {relay_mcp_config}
+              shell = true                    # instead: the CLI takes no MCP server for one run, so its agent runs
+                                              # `relay team ...` in its shell (needs a mode that lets it)
 [auth]        run = ["my-cli", "auth", "status"]
               ok = "json:loggedIn=true"       # exit0 | regex:<re> | json:<path>=<value> | env:<NAME>
               login_hint = "my-cli login"
@@ -105,7 +109,7 @@ version = ["my-cli", "--version"]
 **Field paths**: `a.b` nested field, `list[]` any array element,
 `path=value` match, `filter=value:path` take `path` from matching events.
 **Placeholders**: `{prompt} {prompt_file} {model} {cwd} {session} {path}
-{schema_file} {schema_json} {relay_mcp_config} {task} {endpoint} {pid} {args} {cwd_name} {home}`
+{schema_file} {schema_json} {relay_mcp_config} {relay_mcp_url} {relay_key} {task} {endpoint} {pid} {args} {cwd_name} {home}`
 (`{home}` = the user's home folder, so a file never holds a user name);
 add `:sh` (e.g. `{cwd:sh}`) to shell-quote a value placed inside a
 `bash -lc "..."` string.

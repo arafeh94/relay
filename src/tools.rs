@@ -141,7 +141,7 @@ fn session_ok(s: &str) -> bool {
 
 impl RelayServer {
     pub fn new(app: Arc<App>) -> Self {
-        RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() }
+        RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() + Self::team_router() }
     }
 
     /// One plain provider call (used by `ask`, `btw` fallbacks, summaries, provider_test).
@@ -462,7 +462,8 @@ impl ServerHandler for RelayServer {
             .with_instructions(
             "Relay runs LLM agent CLIs on this PC (Claude Code, OpenCode, Ollama models ...) through one interface. \
              Use `providers`/`models` to see what's available, `ask` for one-shot questions, `run_task` for agent work \
-             (then task_status / task_result / task_log), and routes for fallback chains.",
+             (then task_status / task_result / task_log), and routes for fallback chains. \
+             Agents of one job work together with `team`, `message`, `inbox` and the shared `todo_*` list.",
         )
     }
 }
