@@ -676,6 +676,7 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
     RunControl {
         cancel: live.cancel.child_token(),
         steer,
+        lines: None,
         log: Some(log),
         on_pid: Some(Box::new(move |pid| {
             *live2.pid.lock().unwrap() = Some(pid);

@@ -273,6 +273,9 @@ for the others the call runs without, and the result's `agents` is null.
 Claude Code, Ori and Codex keep to the limit themselves. OpenCode and Antigravity have no setting for it, so say it in
 the prompt too. DeepCode and plain Ollama models have no agents.
 
+`stop_agent` stops one agent of a running `ask` by the id in its events (Rust runtime); the other agents and the answer
+go on. It works for agents whose start event has `stop`: those of Claude Code and the CLIs that speak as it does.
+
 ### Agents working together
 
 A task can start others with `run_task`, on any provider. A task and everything started below it is one **job**, led by

@@ -100,6 +100,8 @@ pub struct App {
     pub db: Db,
     check_cache: Mutex<HashMap<String, (Instant, Result<(), String>)>>,
     pub last_unreachable: Mutex<HashMap<String, (String, String)>>,
+    /// The agents of running asks that `stop_agent` can stop, by their id.
+    pub agent_stops: Mutex<HashMap<String, crate::tools::AgentStop>>,
     auth_cache: Mutex<HashMap<String, (Instant, AuthStatus)>>,
     pub shutdown: CancellationToken,
     pub port: Mutex<u16>,
@@ -124,6 +126,7 @@ impl App {
             db,
             check_cache: Mutex::new(HashMap::new()),
             last_unreachable: Mutex::new(HashMap::new()),
+            agent_stops: Mutex::new(HashMap::new()),
             auth_cache: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
             port: Mutex::new(0),

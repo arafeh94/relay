@@ -131,6 +131,49 @@ pub struct AskArgs {
     pub btw: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StopAgentArgs {
+    /// The agent's id, as the ask's events have it.
+    pub agent: String,
+}
+
+/// How one running agent is stopped: whose ask it helps, that ask's line to its CLI, and what the CLI calls it.
+pub struct AgentStop {
+    by: Option<String>,
+    lines: tokio::sync::broadcast::Sender<String>,
+    task: String,
+}
+
+/// The agents of one ask that can be stopped, known to `stop_agent` while they run; gone with the ask.
+struct Stops {
+    app: Arc<App>,
+    by: Option<String>,
+    lines: tokio::sync::broadcast::Sender<String>,
+    ids: std::sync::Mutex<Vec<String>>,
+}
+
+impl Stops {
+    fn on_agent(&self, event: &str) {
+        let Ok(ev) = serde_json::from_str::<Value>(event) else { return };
+        let Some(id) = ev["agent"].as_str() else { return };
+        if let Some(task) = ev["stop"].as_str() {
+            self.ids.lock().unwrap().push(id.into());
+            self.app.agent_stops.lock().unwrap().insert(id.into(), AgentStop { by: self.by.clone(), lines: self.lines.clone(), task: task.into() });
+        } else if ev["state"].is_string() {
+            self.app.agent_stops.lock().unwrap().remove(id);
+        }
+    }
+}
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        let mut all = self.app.agent_stops.lock().unwrap();
+        for id in self.ids.lock().unwrap().iter() {
+            all.remove(id);
+        }
+    }
+}
+
 /// More at once than this is no use to anyone.
 const MOST_AGENTS: u32 = 32;
 
@@ -178,7 +221,7 @@ impl RelayServer {
             host_dir: None,
             meta: serde_json::Value::Null,
         };
-        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, ..Default::default() }).await;
+        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, lines: live.lines, ..Default::default() }).await;
         let _ = std::fs::remove_dir_all(&work);
         out
     }
@@ -344,7 +387,7 @@ impl RelayServer {
     }
 
     #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given. Returns the answer, the model used, and which providers were skipped and why.")]
-    async fn ask(&self, Parameters(a): Parameters<AskArgs>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
+    async fn ask(&self, Parameters(a): Parameters<AskArgs>, Extension(parts): Extension<Parts>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
         // stream=true: the answer's text as it arrives, as progress
         // notifications (message = new text, progress = bytes so far). Asked
         // for explicitly: some clients (rmcp) put a progress token on every call.
@@ -368,6 +411,8 @@ impl RelayServer {
                     }
                 });
                 let count = crate::stream::Counter::new(b);
+                let stops = Stops { app: self.app.clone(), by: caller(&parts).map(|c| c.name), lines: tokio::sync::broadcast::channel(16).0, ids: Default::default() };
+                let live = run::Live { lines: events.then(|| stops.lines.clone()), ..live };
                 let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
                     let msg = match stream {
                         "text" => {
@@ -376,7 +421,10 @@ impl RelayServer {
                         }
                         "step" if events => format!("\u{1e}{text}"),
                         "step" | "agent-step" if !events => format!("\u{1e}{}", run::plain_step(text)),
-                        "agent" if events => format!("\u{1d}{text}"),
+                        "agent" if events => {
+                            stops.on_agent(text);
+                            format!("\u{1d}{text}")
+                        }
                         "said" | "session" if events => format!("\u{1d}{}", json!({stream: text})),
                         _ => return,
                     };
@@ -417,6 +465,15 @@ impl RelayServer {
             "error": o.failure,
         });
         if o.ok() { to_json(body) } else { Err(to_json(body)?) }
+    }
+
+    #[tool(description = "Stop one agent of an `ask` that is running, by the `agent` id its events gave (`events: true`). Only those whose start came with `stop`; the other agents and the answer go on.")]
+    async fn stop_agent(&self, Parameters(a): Parameters<StopAgentArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
+        let by = caller(&parts).map(|c| c.name);
+        let line = self.app.agent_stops.lock().unwrap().get(&a.agent).filter(|s| s.by == by).map(|s| (s.lines.clone(), s.task.clone()));
+        let (lines, task) = line.ok_or("no such agent is running, or it can't be stopped on its own")?;
+        lines.send(crate::agents::stop_line(&task)).map_err(|_| "its answer is already ending".to_string())?;
+        to_json(json!({"stopping": a.agent}))
     }
 
     #[tool(description = "Check a provider step by step: binary found, reachable, auth, one tiny prompt, output parsed (text, session, tokens).")]

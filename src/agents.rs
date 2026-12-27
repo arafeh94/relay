@@ -16,6 +16,8 @@ pub struct Agents {
     late: HashSet<String>,
     /// Those of the other CLIs, by their own id, in the order they started.
     open: Vec<Open>,
+    /// Its CLI hears us while it runs, so one agent can be stopped (Claude Code's `stop_task`).
+    pub stoppable: bool,
 }
 
 struct Open {
@@ -29,6 +31,7 @@ struct Open {
 impl Agents {
     /// What this event says about the agents, as `{"agent": id, ...}`: `state` "running" (with its `title`), a `step`
     /// it takes, or `state` "done" / "failed" / "stopped" (with its `report`, `ms` and `tokens` when known).
+    /// One that can be stopped on its own starts with `stop`: what its CLI calls it (see [`stop_line`]).
     pub fn on_event(&mut self, ev: &Value) -> Vec<Value> {
         let s = |k: &str| ev.get(k).and_then(Value::as_str);
         match (s("type"), s("subtype")) {
@@ -52,7 +55,11 @@ impl Agents {
                     return vec![];
                 }
                 self.running.insert(id.into(), None);
-                vec![json!({"agent": id, "state": "running", "title": s("description").unwrap_or("Agent")})]
+                let mut started = json!({"agent": id, "state": "running", "title": s("description").unwrap_or("Agent")});
+                if let Some(task) = s("task_id").filter(|_| self.stoppable) {
+                    started["stop"] = json!(task);
+                }
+                vec![started]
             }
             (Some("system"), Some("task_notification")) => {
                 let Some((id, report)) = s("tool_use_id").and_then(|id| self.running.remove(id).map(|r| (id, r))) else { return vec![] };
@@ -196,6 +203,12 @@ impl Agents {
         out.extend(done.iter().filter_map(|(id, r)| self.stop(id, "done", Some(r))).collect::<Vec<_>>());
         out
     }
+}
+
+/// The line on Claude Code's stdin that stops one of its agents; the others and the answer go on.
+pub fn stop_line(task: &str) -> String {
+    let id = format!("stop-{}", uuid::Uuid::new_v4().simple());
+    json!({"type": "control_request", "request_id": id, "request": {"subtype": "stop_task", "task_id": task}}).to_string() + "\n"
 }
 
 /// An agent's name from what it was asked: its first sentence, short.
