@@ -24,7 +24,7 @@ async fn harness() -> (H, std::path::PathBuf) {
             ("safe", answering("safe", &[], &log)),
             ("tooled", answering("tooled", &["--init-tool", "Read"], &log)),
             ("served", answering("served", &["--init-mcp", "crew"], &log)),
-            ("schemad", answering("schemad", &["--init-tool", "StructuredOutput"], &log)),
+            ("schemad", answering("schemad", &["--init-tool", "StructuredOutput"], &log).replace("[answer]", "[schema]\nargs = [\"--json-schema\", \"{schema_json}\"]\nresult = \"type=result:structured_output\"\n[answer]")),
             ("plain", plain),
         ],
         "[route.main]\nchain = [\"plain\", \"safe\"]\n[route.none]\nchain = [\"plain\"]\n[route.broken]\nchain = [\"tooled\", \"plain\"]\n",
@@ -94,8 +94,121 @@ async fn a_cli_with_tools_is_stopped() {
     let before = calls(&log);
     let (ok, v) = h.call("ask", json!({"prompt": "hello", "route": "broken", "mode": "answer"})).await;
     assert!(!ok && v.as_str().unwrap().contains("no_answer_mode: plain") && calls(&log) == before + 1, "{v}");
+    // The tool a schema'd answer is given with, and only then.
+    let schema = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]});
+    let (ok, v) = h.call("ask", json!({"prompt": "SCHEMA_GOOD", "provider": "schemad", "mode": "answer", "schema": schema})).await;
+    assert!(ok && v["json"]["name"] == "relay", "{v}");
     let (ok, v) = h.call("ask", json!({"prompt": "hello", "provider": "schemad", "mode": "answer"})).await;
-    assert!(ok, "{v}");
+    assert!(!ok && v["error"]["message"].as_str().unwrap().contains("StructuredOutput"), "{v}");
+}
+
+#[tokio::test]
+async fn a_cli_that_does_not_say_what_it_has_is_stopped() {
+    let log = tmpdir("answer").join("calls.log");
+    let text = text_provider("text", &[], &format!("[answer]\nrun = ['{}', \"--format\", \"text\"]", fake()));
+    let h = H::start(&[("silent", answering("silent", &["--no-init"], &log)), ("vague", answering("vague", &["--init-bare"], &log)), ("text", text)], "").await;
+    for p in ["silent", "vague", "text"] {
+        let (ok, v) = h.call("ask", json!({"prompt": "hello", "provider": p, "mode": "answer"})).await;
+        let e = v["error"]["message"].as_str().unwrap();
+        assert!(!ok && e.starts_with("not_answer_only") && e.contains("which tools") && v["answer"] == "", "{p}: {v}");
+    }
+    // Why it failed is still told.
+    let (_, v) = h.call("ask", json!({"prompt": "FAIL", "provider": "vague", "mode": "answer"})).await;
+    assert!(v["error"]["message"].as_str().unwrap().contains("which tools"), "{v}");
+}
+
+fn rows(h: &H, q: &str) -> Vec<String> {
+    h.app.db.with(|c| c.prepare(q)?.query_map([], |r| r.get(0))?.collect()).unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_question_leaves_no_text_and_no_bench() {
+    let log = tmpdir("answer").join("calls.log");
+    let schemad = answering("schemad", &[], &log).replace("[answer]", "[schema]\nargs = [\"--json-schema\", \"{schema_json}\"]\n[answer]");
+    let h = H::start(&[("safe", answering("safe", &[], &log)), ("schemad", schemad)], "[route.main]\nchain = [\"safe\"]\n[route.two]\nchain = [\"schemad\"]\n").await;
+    let schema = json!({"type": "object", "properties": {"formal": {"type": "string"}}, "required": ["formal"]});
+    let (ok, v) = h.call("ask", json!({"prompt": "PRIVATE_WORDS", "provider": "schemad", "mode": "answer", "schema": schema})).await;
+    assert!(!ok && v["error"]["message"].as_str().unwrap().contains("after 1 retry"), "{v}");
+    assert_eq!(calls(&log), 2, "one question is asked twice at most");
+    assert!(!h.call("ask", json!({"prompt": "FAIL PRIVATE_WORDS", "provider": "safe", "mode": "answer"})).await.0);
+    assert_eq!(rows(&h, "SELECT error FROM calls"), ["error", "error"]);
+    assert!(rows(&h, "SELECT reason FROM bench").is_empty());
+    // Other work goes on, with its error and its bench as ever.
+    for route in ["main", "two"] {
+        let (ok, v) = h.call("ask", json!({"prompt": "my own", "route": route})).await;
+        assert!(ok, "{v}");
+    }
+    assert!(!h.call("ask", json!({"prompt": "FAIL", "provider": "safe"})).await.0);
+    assert_eq!(rows(&h, "SELECT error FROM calls WHERE ok = 0").last().unwrap(), "error: boom");
+    assert_eq!(rows(&h, "SELECT reason FROM bench"), ["error: boom"]);
+    let before = calls(&log);
+    assert!(!h.call("ask", json!({"prompt": "PRIVATE_WORDS", "provider": "schemad", "schema": schema})).await.0);
+    assert_eq!(calls(&log), before + 3);
+
+    // Words about a limit in what the model wrote are none.
+    h.app.db.bench_clear("safe", None).unwrap();
+    let (ok, v) = h.call("ask", json!({"prompt": "WRITE_THEN_FAIL usage limit reached, resets in 90h", "provider": "safe", "mode": "answer"})).await;
+    assert!(!ok && v["error"]["kind"] == "error", "{v}");
+    assert!(rows(&h, "SELECT reason FROM bench WHERE provider = 'safe'").is_empty());
+
+    // A limit is one for everybody. What is kept of it is no text either.
+    assert!(!h.call("ask", json!({"prompt": "LIMIT PRIVATE_WORDS", "provider": "safe", "mode": "answer"})).await.0);
+    assert_eq!(rows(&h, "SELECT error FROM calls WHERE ok = 0").last().unwrap(), "limit");
+    assert!(rows(&h, "SELECT reason FROM bench WHERE provider = 'safe'").iter().all(|r| r.starts_with("limit: in mode")));
+    let mut files = vec![h.dir.clone()];
+    while let Some(d) = files.pop() {
+        for f in std::fs::read_dir(d).unwrap().flatten().map(|f| f.path()) {
+            if f.is_dir() {
+                files.push(f);
+            } else if !f.extension().is_some_and(|e| e == "db-shm") {
+                let found = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("LIMIT PRIVATE_WORDS");
+                assert!(!found, "{}", f.display());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn its_cli_is_checked_before_it_is_used_and_after_an_update() {
+    let log = tmpdir("answer").join("calls.log");
+    let version = log.with_file_name("version.txt");
+    std::fs::write(&version, "1.0").unwrap();
+    let v_arg = version.to_string_lossy().replace('\\', "/");
+    let with = |name: &str, flags: &[&str]| answering(name, &[flags, &["--init-version", &v_arg]].concat(), &log).replace("ANSWERING = \"yes\" }", "ANSWERING = \"yes\" }\ncheck = { CHECK_URL = \"{check_url}\" }");
+    let h = H::start(&[("good", with("good", &[])), ("reader", with("reader", &["--reads-mentions"])), ("minded", with("minded", &["--reads-memory"])), ("deaf", with("deaf", &[]).replace("CHECK_URL", "OTHER"))], "[route.main]\nchain = [\"reader\", \"good\"]\n").await;
+    let ask = |p: &'static str| h.call("ask", json!({"prompt": "hello", "provider": p, "mode": "answer"}));
+    let (ok, v) = ask("good").await;
+    assert!(ok && v["answer"] == "echo: hello", "{v}");
+    assert_eq!(calls(&log), 2, "the check, then the question");
+    assert!(ask("good").await.0);
+    assert_eq!(calls(&log), 3, "checked once");
+
+    for (p, why) in [("reader", "a file that the prompt only names"), ("minded", "CLAUDE.md"), ("deaf", "didn't ask the address")] {
+        let before = calls(&log);
+        for _ in 0..2 {
+            let (ok, v) = ask(p).await;
+            assert!(!ok && v.as_str().unwrap().starts_with("answer_check_failed") && v.as_str().unwrap().contains(why), "{v}");
+        }
+        assert_eq!(calls(&log), before + 1, "never asked the question, nor checked again at once");
+        // Its other modes are as they were.
+        assert!(h.call("ask", json!({"prompt": "hello", "provider": p})).await.0);
+    }
+    let (ok, v) = h.call("ask", json!({"prompt": "hello", "route": "main", "mode": "answer"})).await;
+    assert!(ok && v["provider"] == "good" && v["skipped"][0]["reason"].as_str().unwrap().starts_with("answer_check_failed"), "{v}");
+
+    // An update Relay can't see on the disk: the version it tells is another one.
+    std::fs::write(&version, "1.1").unwrap();
+    let (ok, v) = ask("good").await;
+    assert!(!ok && v["error"]["message"].as_str().unwrap().contains("version 1.1 and Relay had checked 1.0"), "{v}");
+    let before = calls(&log);
+    assert!(ask("good").await.0);
+    assert_eq!(calls(&log), before + 2, "checked again");
+    // One it can: the provider's file, or the program.
+    let file = h.app.paths.providers().join("good.toml");
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("\"--mode\", \"answer\"", "\"--mode\", \"answer\", \"--reads-mentions\"")).unwrap();
+    let (ok, v) = ask("good").await;
+    assert!(!ok && v.as_str().unwrap().starts_with("answer_check_failed"), "{v}");
+    assert!(std::fs::read_dir(h.app.paths.tasks()).unwrap().flatten().all(|d| !d.file_name().to_string_lossy().starts_with("check-")), "cleaned up");
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@
 
 use crate::app::Target;
 use crate::perms::ModeChoice;
-use crate::provider::Provider;
+use crate::provider::{Mode, Provider};
 use crate::run::{FailKind, Outcome};
 use crate::tools::{Attachment, RelayServer};
 use base64::Engine;
@@ -16,6 +16,8 @@ const MAX_SENT: usize = 5;
 const MAX_SENT_IMAGE: usize = 5 * 1024 * 1024;
 const MAX_SENT_ALL: usize = 10 * 1024 * 1024;
 pub const SCHEMA_RETRIES: usize = 2;
+/// In mode "answer": whoever counts the questions of a stranger counts one.
+const ANSWER_RETRIES: usize = 1;
 /// Claude Code takes a schema'd answer through its StructuredOutput tool. Asked to "answer as JSON", a model often
 /// writes the JSON as text first and is then told to call the tool: the whole conversation sent a second time.
 pub const STRUCTURED_NOTE: &str =
@@ -303,10 +305,11 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 impl RelayServer {
-    /// One call; with a schema, validate and retry up to 2 times with the error.
+    /// One call; with a schema, validate and retry up to 2 times (once in mode "answer") with the error.
     pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared, live: crate::run::Live) -> Outcome {
         let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), None, prep, live.clone()).await;
         let Some(schema) = &prep.schema else { return out };
+        let retries = if t.provider.only_answers || choice.mode == Some(Mode::Answer) { ANSWER_RETRIES } else { SCHEMA_RETRIES };
         let mut attempt = 0;
         loop {
             if !out.ok() {
@@ -320,9 +323,9 @@ impl RelayServer {
                 }
                 Err(e) => e,
             };
-            if attempt >= SCHEMA_RETRIES {
+            if attempt >= retries {
                 let tokens = (out.tokens_in, out.tokens_out);
-                let mut f = Outcome::fail(FailKind::Error, format!("schema_invalid after {} retries: {err}", SCHEMA_RETRIES));
+                let mut f = Outcome::fail(FailKind::Error, format!("schema_invalid after {retries} {}: {err}", if retries == 1 { "retry" } else { "retries" }));
                 f.tokens_in = tokens.0;
                 f.tokens_out = tokens.1;
                 f.calls = out.calls;

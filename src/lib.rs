@@ -1,6 +1,7 @@
 //! Relay: a provider-agnostic LLM agent MCP server.
 
 pub mod agents;
+pub mod answer_check;
 pub mod app;
 pub mod changes;
 pub mod cleanup;

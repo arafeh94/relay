@@ -70,6 +70,9 @@ pub struct Outcome {
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
     pub failure: Option<Failure>,
+    /// Mode "answer": its CLI isn't the version Relay checked, so that has to be checked again.
+    #[serde(skip)]
+    pub unchecked: bool,
     /// Native structured output (the provider's `[schema] result` field).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured: Option<Value>,
@@ -237,10 +240,15 @@ struct OutState {
     holding: bool,
     structured: Option<Value>,
     agents: crate::agents::Agents,
-    /// In mode "answer": the CLI may have no tools.
+    /// In mode "answer": the CLI may have no tools, and says so before anything it writes counts.
     only_answers: bool,
+    /// It said so.
+    unarmed: bool,
     /// What it had or did all the same.
     armed: Option<String>,
+    /// The version of the CLI that was checked for this mode, and whether another one ran.
+    checked_version: Option<String>,
+    unchecked: bool,
 }
 
 impl OutState {
@@ -278,7 +286,10 @@ impl OutState {
             holding: false,
             agents: Default::default(),
             only_answers: p.only_answers,
+            unarmed: false,
             armed: None,
+            checked_version: p.checked_version.clone(),
+            unchecked: false,
         }
     }
 
@@ -317,10 +328,49 @@ impl OutState {
         vec![]
     }
 
+    /// Why a CLI in mode "answer" is stopped at this event. It must say what it has when it starts (Claude Code's `init`),
+    /// with no tool and no MCP server in it, before it writes anything; and use no tool. StructuredOutput is how a
+    /// schema'd answer is given.
+    fn why_armed(&mut self, ev: &Value) -> Option<String> {
+        let kind = ev.get("type").and_then(Value::as_str);
+        let schema = self.structured_spec.is_some();
+        let is_answer = |t: &Value| schema && t.as_str() == Some("StructuredOutput");
+        if kind == Some("system") && ev.get("subtype").and_then(Value::as_str) == Some("init") {
+            let list = |k: &str| ev.get(k).and_then(Value::as_array);
+            let (Some(tools), Some(servers)) = (list("tools"), list("mcp_servers")) else {
+                return Some("its CLI doesn't say which tools and MCP servers it has".into());
+            };
+            if let Some(t) = tools.iter().find(|t| !is_answer(t)) {
+                return Some(format!("its CLI started with the tool {t}"));
+            }
+            if let Some(s) = servers.first() {
+                return Some(format!("its CLI started with the MCP server {}", s.get("name").unwrap_or(s)));
+            }
+            if let (Some(was), Some(now)) = (&self.checked_version, ev.get("claude_code_version").and_then(Value::as_str)) {
+                if was != now {
+                    self.unchecked = true;
+                    return Some(format!("its CLI is version {now} and Relay had checked {was}: ask again, and it is checked first"));
+                }
+            }
+            self.unarmed = true;
+            return None;
+        }
+        let blocks = ev.pointer("/message/content").and_then(Value::as_array).into_iter().flatten();
+        let used = blocks.filter(|b| b.get("type").and_then(Value::as_str).is_some_and(|t| t.ends_with("tool_use"))).find(|b| !is_answer(&b["name"]));
+        if let Some(b) = used {
+            return Some(format!("its CLI used a tool ({})", b["name"].as_str().unwrap_or("?")));
+        }
+        if let Some(s) = steps(ev).first() {
+            return Some(format!("its CLI used a tool ({})", plain_step(s)));
+        }
+        let wrote = matches!(kind, Some("assistant" | "stream_event")) || !fieldpath::strings(&self.text, ev).is_empty() || !fieldpath::strings(&self.stream, ev).is_empty();
+        (!self.unarmed && wrote && !fieldpath::any_match(&self.error, ev)).then(|| "its CLI answered without saying first which tools it has".into())
+    }
+
     /// Process one JSON event; returns (live text pieces, done?).
     fn on_event(&mut self, ev: &Value) -> (Vec<String>, bool) {
         if self.only_answers && self.armed.is_none() {
-            self.armed = armed(ev);
+            self.armed = self.why_armed(ev);
             if self.armed.is_some() {
                 return (vec![], true);
             }
@@ -386,20 +436,6 @@ impl OutState {
             self.streamed.trim().to_string()
         }
     }
-}
-
-/// What a CLI in mode "answer" must not have: a tool or an MCP server in what it says of itself when it starts (Claude
-/// Code's `init`), or a tool it used. StructuredOutput is how a schema'd answer is given.
-fn armed(ev: &Value) -> Option<String> {
-    if ev.get("subtype").and_then(Value::as_str) == Some("init") {
-        let list = |k: &str| ev.get(k).and_then(Value::as_array).into_iter().flatten();
-        let tool = list("tools").find(|t| t.as_str() != Some("StructuredOutput")).map(|t| format!("the tool {t}"));
-        let found = tool.or_else(|| list("mcp_servers").next().map(|s| format!("the MCP server {}", s.get("name").unwrap_or(s))));
-        if let Some(what) = found {
-            return Some(format!("its CLI started with {what}"));
-        }
-    }
-    steps(ev).first().map(|s| format!("its CLI used a tool ({})", plain_step(s)))
 }
 
 /// What the agent is doing, one step per tool call it starts, for a client
@@ -610,6 +646,13 @@ impl Parser {
         self.st.armed.clone()
     }
 
+    fn not_answer_only(&self, p: &Provider) -> Option<Outcome> {
+        let why = self.st.armed.as_ref()?;
+        let fix = if self.st.unchecked { "" } else { "; fix [answer] in its file" };
+        let message = format!("not_answer_only: {} was stopped, {why}{fix}", p.name);
+        Some(Outcome { unchecked: self.st.unchecked, ..Outcome::fail(FailKind::Config, message) })
+    }
+
     pub fn session(&self) -> Option<&str> {
         self.st.session_id.as_deref()
     }
@@ -664,7 +707,7 @@ impl Parser {
                         return done;
                     }
                     Err(_) => {
-                        if !t.is_empty() {
+                        if !t.is_empty() && !self.st.only_answers {
                             emit("text", &format!("{t}\n"));
                         }
                     }
@@ -674,7 +717,9 @@ impl Parser {
             _ => {
                 let line = format!("{}\n", text.trim_end_matches(['\r', '\n']));
                 self.raw_all.push_str(&line);
-                emit("text", &line);
+                if !self.st.only_answers {
+                    emit("text", &line);
+                }
             }
         }
         false
@@ -706,6 +751,17 @@ impl Parser {
         } else if self.format == "text" {
             st.answer.push(self.raw_all.trim().to_string());
         }
+        let ended_well = end.is_none() && exit_ok && !st.is_error;
+        if st.only_answers && !st.unarmed && ended_well && st.armed.is_none() {
+            st.armed = Some("its CLI never said which tools it has".into());
+        }
+        if st.only_answers && !st.unarmed {
+            // Nothing it wrote counts, only why it failed.
+            (st.answer, st.streamed, st.structured) = Default::default();
+        }
+        if st.armed.is_some() {
+            return Outcome { duration_ms, ..self.not_answer_only(p).unwrap_or_default() };
+        }
         let mut out = Outcome {
             answer: st.final_answer(),
             session: st.session_id.clone(),
@@ -721,6 +777,7 @@ impl Parser {
             duration_ms,
             failure: None,
             structured: st.structured.clone(),
+            unchecked: false,
             stderr_tail: tail(stderr_text, 4000),
         };
         if out.session.is_none() {
@@ -770,7 +827,14 @@ impl Parser {
             } else {
                 String::new()
             };
-            let haystack = format!("{msg}\n{}\n{stderr_text}\n{raw}", out.answer);
+            let haystack = if st.only_answers {
+                // A limit keeps the provider from everyone's work, so it is only one if the CLI says so: what the model
+                // wrote may be a stranger's words.
+                let said = st.err_text.iter().filter(|t| !st.streamed.contains(t.trim())).cloned().collect::<Vec<_>>().join(" ");
+                format!("{said}\n{stderr_text}")
+            } else {
+                format!("{msg}\n{}\n{stderr_text}\n{raw}", out.answer)
+            };
             let kind = match &p.limits {
                 Some(l) if matcher::is_limit(&l.patterns, &haystack) => FailKind::Limit {
                     reset: matcher::reset_time(l.reset.as_deref(), &haystack, Utc::now()),
@@ -985,9 +1049,8 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
         }
     }
     let stderr_text = tokio::time::timeout(Duration::from_secs(5), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
-    if let Some(why) = parser.armed() {
-        let message = format!("not_answer_only: {} was stopped, {why}; fix [answer] in its file", p.name);
-        return Outcome { duration_ms: started.elapsed().as_millis() as u64, ..Outcome::fail(FailKind::Config, message) };
+    if let Some(stopped) = parser.not_answer_only(&p) {
+        return Outcome { duration_ms: started.elapsed().as_millis() as u64, ..stopped };
     }
     let out = parser.finish(
         &p,

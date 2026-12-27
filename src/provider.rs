@@ -226,6 +226,9 @@ pub struct AnswerSec {
     pub run: Vec<String>,
     /// Beside `[env]`.
     pub env: BTreeMap<String, String>,
+    /// Environment that sends the CLI to `{check_url}` instead of its model: an Anthropic API of Relay's own on this PC,
+    /// which shows what the CLI adds to a prompt ([`crate::answer_check`]). Empty: not checked.
+    pub check: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -369,6 +372,9 @@ pub struct Provider {
     /// This is what [`Provider::answering`] made: a CLI that reports a tool or an MCP server is stopped.
     #[serde(skip)]
     pub only_answers: bool,
+    /// The version of the CLI that was checked for that; another one is stopped too.
+    #[serde(skip)]
+    pub checked_version: Option<String>,
     pub needs_input: Option<NeedsInputSec>,
     pub resume: Option<ArgsSec>,
     #[serde(rename = "continue")]
@@ -415,6 +421,7 @@ impl Default for Provider {
             permissions: None,
             answer: None,
             only_answers: false,
+            checked_version: None,
             needs_input: None,
             resume: None,
             continue_: None,
@@ -441,7 +448,7 @@ impl Default for Provider {
 pub const PLACEHOLDERS: &[&str] = &[
     "prompt", "prompt_file", "model", "cwd", "session", "path", "schema_file", "relay_mcp_config",
     "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name", "home", "agents",
-    "relay_mcp_url", "relay_key",
+    "relay_mcp_url", "relay_key", "check_url",
 ];
 
 impl Provider {

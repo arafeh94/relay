@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS calls(
   id INTEGER PRIMARY KEY, at TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, kind TEXT NOT NULL,
   task_id TEXT, duration_ms INTEGER NOT NULL, tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL,
   ok INTEGER NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS answer_checks(
+  provider TEXT PRIMARY KEY, what TEXT NOT NULL, version TEXT, at TEXT NOT NULL);
 "#;
 
 impl Db {

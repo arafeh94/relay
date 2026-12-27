@@ -186,8 +186,8 @@ your CLAUDE.md, memory, hooks or settings.
 It runs only where the provider's file has an `[answer]` section: a whole command of its own, used in place of `run`, so
 nothing added to `run` comes along. `providers` lists "answer" among the features of those that have it: `claude`,
 `claude-ollama` and plain Ollama models. Any other provider refuses with `no_answer_mode` before its CLI is started, a
-route skips it, and nothing falls back to another mode. If Claude Code still reports a tool or an MCP server when it
-starts, Relay stops it and gives no answer (`not_answer_only`).
+route skips it, and nothing falls back to another mode. The CLI has to report, when it starts, that it has no tool and no
+MCP server, as Claude Code does; if it doesn't, Relay stops it and gives no answer (`not_answer_only`).
 
 `relay install` keeps the provider files you have, but adds this section to those from before the mode, as long as they
 still run their CLI the way Relay's own file does. Nothing else in them changes, the file as it was stays next to it
@@ -197,8 +197,15 @@ Relay reads `attachments` itself and hands over text and pictures, so they work 
 `team`, `questions`, `isolate` and `job` are refused with this mode. The model can still be talked into a wrong or odd
 answer: treat what it writes as text, never as a command.
 
-Relay can't see a file that Claude Code itself adds to a prompt (`@path`; `[answer]` turns that off). After an update of
-Claude Code check that it still does: `cargo test -- --ignored live_claude_answer`.
+Relay can't see in a run what Claude Code itself adds to a prompt (a file named as `@path`, a CLAUDE.md), and an update
+could change that. So Relay checks it: before the mode is first used, and again after Claude Code, Relay or the provider's
+file changed, it runs the `[answer]` command once in a folder of traps, against a stand-in for the Anthropic API on this PC.
+That takes under a second and costs nothing. If more than the prompt is sent, the mode is refused with
+`answer_check_failed` and what was wrong; the other modes go on. `check` in `[answer]` says how the CLI is pointed to that
+stand-in; a section of your own without `check` isn't checked.
+
+What a failed question says is told only to its caller: Relay keeps "error" or "limit", never the text. Only a usage limit
+benches the provider, no other failure does. An answer that doesn't fit the `schema` is asked for once more, not twice.
 
 **A key for it:** `relay key add <name> --answer-only`. It may call `ask` in this mode (its default) and nothing else: no
 other tool or mode, no `/events` or `/admin`, and no attachment by `path`, which could name any file on this PC. It

@@ -109,6 +109,7 @@ pub struct App {
     /// The questions being answered, as a restart names them.
     pub asks: Mutex<HashMap<uuid::Uuid, String>>,
     auth_cache: Mutex<HashMap<String, (Instant, AuthStatus)>>,
+    pub answer_checks: crate::answer_check::Checks,
     pub shutdown: CancellationToken,
     pub port: Mutex<u16>,
     pub ext: crate::tasks::TaskState,
@@ -137,6 +138,7 @@ impl App {
             team_past: Mutex::new(HashMap::new()),
             asks: Mutex::new(HashMap::new()),
             auth_cache: Mutex::new(HashMap::new()),
+            answer_checks: Default::default(),
             shutdown: CancellationToken::new(),
             port: Mutex::new(0),
             ext: crate::tasks::TaskState::default(),
@@ -447,9 +449,25 @@ impl App {
             }
             let mut target = t.clone();
             if choice.mode == Some(Mode::Answer) {
-                target.provider = Arc::new(p.answering().ok_or("no_answer_mode")?);
+                let mut a = p.answering().ok_or("no_answer_mode")?;
+                match self.answer_checks.checked(self, &a, bm.as_str()).await {
+                    Ok(version) => a.checked_version = version,
+                    Err(e) => {
+                        if direct {
+                            return Err(e);
+                        }
+                        skipped.push(Skip { target: t.label(), reason: e });
+                        continue;
+                    }
+                }
+                target.provider = Arc::new(a);
             }
+            // The prompt may be a stranger's: what a failure says can hold it or the answer, so only its kind is kept.
+            let private = choice.mode == Some(Mode::Answer);
             let mut out = run_one(target, choice.clone()).await;
+            if out.unchecked {
+                self.answer_checks.forget(&p.name);
+            }
             let model_used = out.model.clone().or_else(|| t.model.clone()).or_else(|| p.default_model());
             let _ = self.db.log_call(&CallRow {
                 provider: p.name.clone(),
@@ -460,7 +478,7 @@ impl App {
                 tokens_in: out.tokens_in as i64,
                 tokens_out: out.tokens_out as i64,
                 ok: out.ok(),
-                error: out.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message)),
+                error: out.failure.as_ref().map(|f| if private { f.kind.name().into() } else { format!("{}: {}", f.kind.name(), f.message) }),
             });
             let Some(f) = out.failure.clone() else {
                 self.bench_ok(&p.name, &bm);
@@ -475,8 +493,14 @@ impl App {
                     out.failure = Some(crate::run::Failure { kind: FailKind::Auth, message: format!("not signed in{hint}: {}", f.message) });
                 }
             }
-            if matches!(kind, FailKind::Limit { .. } | FailKind::Timeout | FailKind::Error) {
-                self.bench_fail(&p.name, &bm, &kind, &f.message);
+            // Nor may a stranger's prompt that makes the model fail keep the provider from other work: only a limit does.
+            let benched = match &kind {
+                FailKind::Limit { .. } => true,
+                FailKind::Timeout | FailKind::Error => !private,
+                _ => false,
+            };
+            if benched {
+                self.bench_fail(&p.name, &bm, &kind, if private { "in mode \"answer\"" } else { &f.message });
             }
             let safe_kind = matches!(kind, FailKind::Unreachable | FailKind::Auth | FailKind::Limit { .. } | FailKind::Config);
             let before_tools = !out.tool_seen && (!p.output.tool.is_empty() || !out.any_output || safe_kind);

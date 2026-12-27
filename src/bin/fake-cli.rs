@@ -6,9 +6,13 @@
 //!   --stdin-jsonl           read stream-json user messages from stdin; exit on EOF
 //!   --model M, --resume S, --mode X   echoed back
 //!   --init-tool T, --init-mcp S   what it says it has when it starts (jsonl)
+//!   --no-init, --init-bare        it doesn't say it, or leaves out the lists; --init-version V
+//!   --reads-mentions, --reads-memory   puts a file named as @path, or the folder's CLAUDE.md, into the prompt
 //!   auth [out]              print {"loggedIn": ...}
 //!   models                  print a model list
 //! Prompt keywords: LIMIT, FAIL, SLOW, TOOL, TOOL_THEN_FAIL, EDIT:<file>,
+//! WRITE_THEN_FAIL writes the prompt as its answer, then fails without saying why.
+//! With CHECK_URL set it asks that (an Anthropic API) and gives its answer.
 //! ENV:<NAME>, ASK_PERMISSION, WAIT_STEER, AGENT, STUCK_HELPER, PIDFILE:<file>, ARGS, SCHEMA_BAD, SCHEMA_GOOD.
 
 use serde_json::{Value, json};
@@ -172,6 +176,16 @@ fn main() {
     if prompt.contains("SCHEMA_BAD") {
         answer = "not json at all".into();
     }
+    if let Ok(url) = std::env::var("CHECK_URL") {
+        let mut sent = prompt.clone();
+        if flag("--reads-memory") {
+            sent += &std::fs::read_to_string("CLAUDE.md").unwrap_or_default();
+        }
+        for f in prompt.split_whitespace().filter_map(|w| w.strip_prefix('@')).filter(|_| flag("--reads-mentions")) {
+            sent += &std::fs::read_to_string(f.trim_matches('"')).unwrap_or_default();
+        }
+        answer = api_call(&url, json!({"model": model, "tools": [], "messages": [{"role": "user", "content": sent}]}));
+    }
     let toolfail = prompt.contains("TOOL_THEN_FAIL") || flag("--force-toolfail");
     let mut tool = prompt.contains("TOOL") || toolfail;
     if let Some(i) = prompt.find("EDIT:") {
@@ -205,7 +219,17 @@ fn main() {
     // jsonl: Claude-like stream-json
     let servers: Vec<Value> = val("--init-mcp").map(|s| json!({"name": s, "status": "connected"})).into_iter().collect();
     let tools: Vec<String> = val("--init-tool").into_iter().collect();
-    out(json!({"type": "system", "subtype": "init", "session_id": session, "model": model, "tools": tools, "mcp_servers": servers}));
+    let mut init = json!({"type": "system", "subtype": "init", "session_id": session, "model": model, "tools": tools, "mcp_servers": servers});
+    if flag("--init-bare") {
+        init = json!({"type": "system", "subtype": "init", "session_id": session, "model": model});
+    }
+    // From a file, so that it changes as an update would change it.
+    if let Some(v) = val("--init-version") {
+        init["claude_code_version"] = json!(std::fs::read_to_string(v).unwrap_or_default());
+    }
+    if !flag("--no-init") {
+        out(init);
+    }
     out(json!({"type": "stream_event", "session_id": session, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "thinking about it. "}}}));
     if let Some(i) = own.find("HOLD:") {
         let n: u64 = own[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1);
@@ -259,6 +283,11 @@ fn main() {
             answer = format!("{answer} | steered: {}", text_of(&v));
         }
     }
+    if prompt.contains("WRITE_THEN_FAIL") {
+        out(json!({"type": "stream_event", "session_id": session, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": prompt}}}));
+        out(json!({"type": "result", "is_error": true, "session_id": session}));
+        return wait_eof(jsonl_in);
+    }
     if limit {
         out(json!({"type": "result", "is_error": true, "result": "Claude usage limit reached. Your limit resets in 2h.", "session_id": session}));
         return wait_eof(jsonl_in);
@@ -284,6 +313,15 @@ fn wait_eof(jsonl_in: bool) {
     }
     let stdin = std::io::stdin();
     for _ in stdin.lock().lines() {}
+}
+
+fn api_call(url: &str, body: Value) -> String {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let r = reqwest::Client::new().post(format!("{url}/v1/messages")).json(&body).send().await.expect("the API");
+        let v: Value = r.json().await.unwrap_or_default();
+        v["content"][0]["text"].as_str().unwrap_or("").to_string()
+    })
 }
 
 fn tool_text(v: &Value) -> String {

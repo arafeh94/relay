@@ -57,6 +57,45 @@ fn ollama(template: &str, name: &str, model: &str) -> Option<(String, String)> {
 #[path = "common/mod.rs"]
 mod common;
 
+/// The real Claude Code against Relay's own API (no model, no cost): the starter's [answer] passes the check that comes
+/// before mode "answer", and without one of its parts it doesn't.
+#[tokio::test]
+#[ignore]
+async fn live_claude_answer_check() {
+    let starter = |n: &str| relay::install::STARTERS.iter().chain(relay::install::TEMPLATES).find(|(f, _)| *f == n).unwrap().1;
+    let paths = Paths::at(common::tmpdir("live-check"));
+    let app = App::open(paths).unwrap();
+    let claude = starter("claude.toml");
+    let (head, answer) = claude.split_once("\n[answer]\n").unwrap();
+    let less = |cuts: &[(&str, &str)]| {
+        let a = cuts.iter().fold(answer.to_string(), |a, (what, with)| {
+            assert!(a.contains(what), "{what}");
+            a.replacen(what, with, 1)
+        });
+        format!("{head}\n[answer]\n{a}")
+    };
+    let no_mentions = ("CLAUDE_CODE_DISABLE_ATTACHMENTS = \"1\", CLAUDE_CODE_DISABLE_FILE_MENTIONS = \"1\", ", "");
+    let cases = [
+        ("claude", claude.to_string(), ""),
+        ("ollama", format!("endpoint = \"http://127.0.0.1:9\"\n{}", starter("claude-ollama.toml")).replace("[model]\n", "[model]\ndefault = \"qwen\"\n"), ""),
+        ("reads", less(&[no_mentions, ("{\"permissions\":{\"deny\":[\"Read\"]}}", "{}")]), "a file that the prompt only names"),
+        ("minded", less(&[("\"--safe-mode\", \"--setting-sources\", \"\", ", ""), ("CLAUDE_CODE_DISABLE_CLAUDE_MDS = \"1\", ", ""), ("CLAUDE_CODE_DISABLE_ATTACHMENTS = \"1\", ", "")]), "hooks of its folder"),
+        ("tooled", less(&[("\"--tools\", \"\", ", "")]), "tool"),
+    ];
+    for (name, text, why) in cases {
+        let (mut p, _) = relay::provider::parse_provider(&text, None).unwrap();
+        p.name = name.into();
+        let a = p.answering().unwrap();
+        let t = std::time::Instant::now();
+        let r = app.answer_checks.checked(&app, &a, &p.default_model().unwrap()).await;
+        println!("{name}: {r:?} in {:?}", t.elapsed());
+        match why {
+            "" => assert!(r.unwrap().is_some()),
+            _ => assert!(r.unwrap_err().contains(why), "{name}"),
+        }
+    }
+}
+
 /// Real Claude in mode "answer": a file the prompt names as @path, which Claude Code reads by itself unless told not to,
 /// doesn't reach the model. Run it after an update of Claude Code: Relay can't see this from the outside.
 #[tokio::test]
