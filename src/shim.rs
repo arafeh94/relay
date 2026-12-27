@@ -111,7 +111,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let conn = Conn {
-        client: reqwest::Client::new(),
+        client: crate::portowner::client(&url),
         url,
         key,
         session: Arc::new(Mutex::new(None)),
@@ -255,7 +255,7 @@ async fn forward_once(conn: &Conn, msg: &Value) -> Option<String> {
         Err(e) if !e.is_connect() && id.is_some() => return Some(e.to_string()),
         Err(e) => {
             if let Some(id) = id {
-                let _ = tx.send(rpc_error(&id, &format!("relay service unreachable: {e}")));
+                let _ = tx.send(rpc_error(&id, &format!("relay service unreachable: {}", crate::portowner::full(&e))));
             }
             return None;
         }

@@ -20,6 +20,7 @@ pub mod named;
 pub mod ollama;
 pub mod paths;
 pub mod perms;
+pub mod portowner;
 pub mod provider;
 pub mod run;
 pub mod secrets;

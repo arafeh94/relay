@@ -81,8 +81,11 @@ impl Client {
 
     pub async fn connect_to(base: &str, key: &str) -> Result<Client> {
         let handler = Handler::default();
-        let t = StreamableHttpClientTransport::from_config(StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(key.to_string()));
-        let svc = handler.clone().serve(t).await.with_context(|| format!("can't connect to Relay at {base}"))?;
+        let t = StreamableHttpClientTransport::with_client(crate::portowner::client(base), StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp")).auth_header(key.to_string()));
+        let svc = handler.clone().serve(t).await.map_err(|e| match crate::portowner::refused(base) {
+            Some(why) => anyhow::anyhow!("can't connect to Relay at {base}: {why}"),
+            None => anyhow::Error::new(e).context(format!("can't connect to Relay at {base}")),
+        })?;
         Ok(Client { svc, handler, home: None })
     }
 

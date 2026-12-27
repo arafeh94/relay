@@ -335,7 +335,7 @@ async fn main() -> Result<()> {
             let port = relay::shim::port(&paths);
             let base = format!("http://127.0.0.1:{port}");
             let key = std::fs::read_to_string(paths.stdio_key()).context("no stdio key (run: relay install)")?;
-            let client = reqwest::Client::new();
+            let client = relay::portowner::client(&base);
             if !relay::shim::healthy(&base).await {
                 println!("Relay isn't running; starting it");
             } else {
@@ -344,7 +344,8 @@ async fn main() -> Result<()> {
                         .post(format!("{base}/admin/restart{}", if force { "?force=1" } else { "" }))
                         .bearer_auth(key.trim())
                         .send()
-                        .await?;
+                        .await
+                        .map_err(|e| anyhow::anyhow!(relay::portowner::full(&e)))?;
                     let status = r.status();
                     let v: serde_json::Value = r.json().await.unwrap_or_default();
                     if status.is_success() {
