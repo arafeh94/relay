@@ -66,3 +66,46 @@ async fn shim_reconnects_after_service_restart() {
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_shim_waits_for_a_service_that_is_away() {
+    let dir = std::env::temp_dir().join(format!("relay-test-shim-{}", uuid::Uuid::new_v4().simple()));
+    let paths = relay::paths::Paths::at(&dir);
+    relay::install::init_data(&paths).unwrap();
+    let port = free_port();
+    let app = relay::app::App::open(paths.clone()).unwrap();
+    app.db.add_key("agent", "agent-key", "client", None).unwrap();
+    let (_, h1) = relay::server::start(app.clone(), port).await.unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_relay"))
+        .arg("stdio")
+        .env("RELAY_HOME", &dir)
+        .env("RELAY_AGENT_URL", format!("http://127.0.0.1:{port}/mcp"))
+        .env("RELAY_AGENT_KEY", "agent-key")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let _ = serde_json::from_str(&line).map(|v| tx.send(v));
+        }
+    });
+    let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}));
+    assert!(rx.recv_timeout(Duration::from_secs(20)).unwrap()["result"].is_object());
+    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    app.shutdown.cancel();
+    let _ = h1.await;
+
+    send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "whoami", "arguments": {}}}));
+    assert!(rx.recv_timeout(Duration::from_secs(3)).is_err(), "it holds on");
+    let app2 = relay::app::App::open(paths.clone()).unwrap();
+    let (_, _h2) = relay::server::start(app2.clone(), port).await.unwrap();
+    let r = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(r["result"]["content"][0]["text"].as_str().is_some_and(|t| t.contains("agent")), "{r}");
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+}

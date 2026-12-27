@@ -585,6 +585,11 @@ impl Parser {
 
     /// Feed one stdout line (with or without its newline). Returns true on the
     /// `done` event. `log`/`on_session` may be None (e.g. replaying old output).
+    /// Its CLI takes a line that stops one of its agents.
+    pub fn can_stop_agents(&mut self, yes: bool) {
+        self.st.agents.stoppable = yes;
+    }
+
     pub fn feed(&mut self, text: &str, log: Option<&LogSink>, on_session: Option<&Arc<dyn Fn(&str) + Send + Sync>>) -> bool {
         let emit = |stream: &str, t: &str| {
             if let Some(l) = log {
@@ -724,10 +729,17 @@ impl Parser {
                 }
             };
             msg = tail(msg.trim(), 1500);
-            let haystack = format!("{msg}\n{}\n{}\n{}", out.answer, stderr_text, self.raw_tail);
+            // The raw output only when nothing else was said, and never Claude Code's own "rate_limit_event" lines, which a
+            // run that is allowed has too.
+            let raw = if st.err_text.is_empty() && out.answer.is_empty() {
+                self.raw_tail.lines().filter(|l| !l.contains("rate_limit_event")).collect::<Vec<_>>().join("\n")
+            } else {
+                String::new()
+            };
+            let haystack = format!("{msg}\n{}\n{stderr_text}\n{raw}", out.answer);
             let kind = match &p.limits {
                 Some(l) if matcher::is_limit(&l.patterns, &haystack) => FailKind::Limit {
-                    reset: l.reset.as_deref().and_then(|r| matcher::parse_reset(r, &haystack, Utc::now())),
+                    reset: matcher::reset_time(l.reset.as_deref(), &haystack, Utc::now()),
                 },
                 _ => FailKind::Error,
             };
@@ -866,7 +878,7 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
     });
 
     let mut parser = Parser::new(&p, req.structured_spec.as_deref());
-    parser.st.agents.stoppable = stoppable;
+    parser.can_stop_agents(stoppable);
     let mut close_tx = Some(close_tx);
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();

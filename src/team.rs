@@ -509,7 +509,8 @@ pub fn turn_ended(app: &Arc<App>, row: &TaskRow, n: i64, state: &str, answer: Op
 /// meanwhile (then true). Under `turn_lock`, so a message finds the task either still busy or finished for good.
 pub fn settle(app: &Arc<App>, task: &str, state: &str) -> bool {
     let _g = app.ext.turn_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if state == "done" {
+    // The lead of an ask reads its messages in `assign`; after its answer there is nothing to wake it for.
+    if state == "done" && !crate::named::is_ask(task) {
         if let Ok(mut row) = get_row(app, task) {
             row.state = state.into();
             match wake_locked(app, &row, true) {
@@ -542,6 +543,9 @@ pub fn typed(app: &App, task: &str, client: &str, text: &str) -> Result<bool, St
 pub fn send(app: &Arc<App>, from: &Caller, to: &str, text: &str, wake: bool) -> Result<Delivery, String> {
     // The leader of an ask isn't a task: it reads its messages in `assign`.
     let lead = crate::named::is_ask(to) && crate::named::team_of(app, to).is_some();
+    if crate::named::is_ask(to) && !lead {
+        return Err("that ask is over".into());
+    }
     if !lead {
         get_row(app, to)?;
     }

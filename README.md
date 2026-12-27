@@ -263,6 +263,19 @@ provider and model (none given: the ask's), never with more rights than the ask'
 ask. The provider of the ask needs `[agents] team` ("named_agents" in its features; the Claude starter has it); the
 agents can run on any provider. Each can be stopped with `stop_agent`.
 
+### Asks that outlive a restart
+
+`ask` with `job: "<id of your own>"` runs as a task (`ask-<id>`, in the first event): a Relay restart, or losing the call,
+doesn't end it. `follow` with that id goes on with it from its start, asking again with the same id does the same, and
+`cancel` ends it. An agent's CLI reaches Relay through `relay stdio`, which waits while the service is away (up to 10
+minutes); Codex and OpenCode connect by themselves and may give up sooner. (Rust runtime)
+
+With `isolate: true` the named agents that edit each work in a copy of the folder, uncommitted work included, and Relay
+merges what they changed, one at a time. What can't be merged stays in the agent's copy, and its report says so. With
+`questions: true` an agent's permission questions come as events, to answer with `respond`; else they are refused.
+
+Finished tasks go after `keep_days` (relay.toml, default 30; 0 keeps them), never one with changes not merged yet.
+
 ### Agents working together
 
 A task can start others with `run_task`, on any provider. A task and everything started below it is one **job**, led by

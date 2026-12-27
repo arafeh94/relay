@@ -472,8 +472,8 @@ fn poll(c: Arc<Client>, tx: UnboundedSender<Ev>, task: String, cwd: String, mut 
                 let _ = tx.send(Ev::State { task: task.clone(), state: state.clone() });
                 if state == "needs_input" {
                     if let Ok(s) = c.call("task_status", json!({"task_id": task})).await {
-                        if let Some(q) = s["pending_question"].as_str() {
-                            let _ = tx.send(Ev::Question { task: task.clone(), q: q.to_string() });
+                        if let Some(q) = crate::client::question_of(&s) {
+                            let _ = tx.send(Ev::Question { task: task.clone(), q });
                         }
                     }
                 }
@@ -761,7 +761,7 @@ impl App {
             let msgs = c.call("transcript", json!({"task_id": task, "format": "json"})).await.map(|v| msgs_of(&v)).unwrap_or_default();
             let st = c.call("task_status", json!({"task_id": task})).await.unwrap_or(Value::Null);
             let state = st["state"].as_str().unwrap_or("done").to_string();
-            let question = st["pending_question"].as_str().map(String::from);
+            let question = crate::client::question_of(&st);
             let (mut live, mut log_next, mut ev_next) = (String::new(), 0, 0);
             if matches!(state.as_str(), "queued" | "running" | "needs_input") {
                 if let Ok((all, end)) = read_to_end(&c, &task, "text").await {

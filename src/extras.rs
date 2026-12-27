@@ -78,7 +78,7 @@ pub async fn tick(app: &Arc<App>) {
             }
         };
         let caller = s.caller.clone().map(|n| crate::server::Caller { name: format!("schedule:{} ({n})", s.id), kind: "client".into(), task_id: None });
-        let res = start_task(app, NewTask { args, caller, resume_session: None, adopted: false, parent_override: None, known: None }).await;
+        let res = start_task(app, NewTask { args, caller, resume_session: None, adopted: false, ..Default::default() }).await;
         let (task, err) = match res {
             Ok(v) => (v["task_id"].as_str().map(String::from), None),
             Err(e) => (None, Some(e)),

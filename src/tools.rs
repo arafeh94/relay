@@ -139,6 +139,31 @@ pub struct AskArgs {
     /// agent that worked in an earlier ask with the same id goes on knowing
     /// what it did, for 55 minutes and while there is room in its session.
     pub conversation: Option<String>,
+    /// You answer permission questions while it runs: with `stream` and
+    /// `events` each comes as {"question": {tool, input}, "task"} (and
+    /// "agent", when a named agent asks), answered with `respond` and that
+    /// task's id. Default false: what isn't allowed is refused.
+    pub questions: Option<bool>,
+    /// With `team`, in a git repo: agents that edit each work in their own
+    /// copy of the folder, uncommitted work included, and what they change is
+    /// merged back as each finishes. Default false: all in the same folder.
+    pub isolate: Option<bool>,
+    /// Run it as a job: a Relay restart, or losing this call, doesn't end it.
+    /// An id of your own for it (8 to 40 letters, digits and dashes, new each
+    /// time): "ask-<id>" is its task, the first event says so ({"job"}), and
+    /// `cancel` with that ends it. Asked again with the same id, it isn't
+    /// started twice: the call goes on with it, from its start, as `follow`
+    /// does. Not with `btw`.
+    pub job: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FollowArgs {
+    /// The `job` id an ask gave.
+    pub job: String,
+    /// As in `ask`.
+    pub stream: Option<bool>,
+    pub events: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -155,7 +180,7 @@ pub struct AgentStop {
 }
 
 /// The agents of one ask that can be stopped, known to `stop_agent` while they run; gone with the ask.
-struct Stops {
+pub struct Stops {
     app: Arc<App>,
     by: Option<String>,
     lines: tokio::sync::broadcast::Sender<String>,
@@ -163,7 +188,16 @@ struct Stops {
 }
 
 impl Stops {
-    fn on_agent(&self, event: &str) {
+    pub fn new(app: &Arc<App>, by: Option<String>) -> Stops {
+        Stops { app: app.clone(), by, lines: tokio::sync::broadcast::channel(16).0, ids: Default::default() }
+    }
+
+    /// What its CLI is told, to subscribe to.
+    pub fn lines(&self) -> tokio::sync::broadcast::Sender<String> {
+        self.lines.clone()
+    }
+
+    pub fn on_agent(&self, event: &str) {
         let Ok(ev) = serde_json::from_str::<Value>(event) else { return };
         // One of the ask's team is a task of its own, stopped as that.
         let Some(id) = ev["agent"].as_str().filter(|id| !crate::named::is_ask(id)) else { return };
@@ -191,14 +225,100 @@ fn here(p: &provider::Provider) -> bool {
 }
 
 /// More at once than this is no use to anyone.
-const MOST_AGENTS: u32 = 32;
+pub const MOST_AGENTS: u32 = 32;
+
+/// A question while it is being answered.
+struct Asking(Arc<App>, uuid::Uuid);
+
+impl Asking {
+    fn new(app: &Arc<App>, on: Option<&str>, by: Option<&str>) -> Asking {
+        let id = uuid::Uuid::new_v4();
+        app.asks.lock().unwrap().insert(id, format!("a question to {} from {}", on.unwrap_or("the default route"), by.unwrap_or("Relay itself")));
+        Asking(app.clone(), id)
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.asks.lock().unwrap().remove(&self.1);
+    }
+}
 
 /// A session id goes into a command line: only what the CLIs' ids are made of.
-fn session_ok(s: &str) -> bool {
+pub fn session_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
 }
 
+/// What an ask sends while it runs. stream=true: the answer's text as it arrives, as progress notifications (message =
+/// new text, progress = bytes so far). Asked for explicitly: some clients (rmcp) put a progress token on every call.
+/// What the agent does meanwhile comes the same way, one notification a step, its message marked with a leading U+001E
+/// ("\u{1e}Reading src/app.rs") at the text's position so far; with `events`, U+001D and JSON for the rest.
+struct Progress {
+    tell: run::LogSink,
+    /// Everything was sent, once `tell` is dropped.
+    done: tokio::task::JoinHandle<()>,
+}
+
+impl Progress {
+    fn new(stream: bool, events: bool, ctx: &RequestContext<RoleServer>) -> Option<Progress> {
+        let token = if stream { ctx.meta.get_progress_token() } else { None }?;
+        let peer = ctx.peer.clone();
+        let (step_peer, step_token) = (peer.clone(), token.clone());
+        let (b, done) = crate::stream::batcher(move |c: crate::stream::Chunk| {
+            let (peer, token) = (peer.clone(), token.clone());
+            async move {
+                let _ = peer.notify_progress(ProgressNotificationParam::new(token, c.next as f64).with_message(c.text)).await;
+            }
+        });
+        let count = crate::stream::Counter::new(b);
+        // The rest in the order it happened.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, String)>();
+        let marked = tokio::spawn(async move {
+            while let Some((at, msg)) = rx.recv().await {
+                let _ = step_peer.notify_progress(ProgressNotificationParam::new(step_token.clone(), at as f64).with_message(msg)).await;
+            }
+        });
+        let tell = Arc::new(move |stream: &str, text: &str| {
+            let msg = match stream {
+                "text" => return count.push(text),
+                "step" if events => format!("\u{1e}{text}"),
+                "step" | "agent-step" if !events => format!("\u{1e}{}", run::plain_step(text)),
+                "agent" if events => format!("\u{1d}{text}"),
+                "said" | "session" | "job" if events => format!("\u{1d}{}", json!({stream: text})),
+                _ => return,
+            };
+            let _ = tx.send((count.pos(), msg));
+        });
+        Some(Progress {
+            tell,
+            done: tokio::spawn(async move {
+                let _ = done.await;
+                let _ = marked.await;
+            }),
+        })
+    }
+}
+
 impl RelayServer {
+    fn has_agents(&self, provider: &str) -> bool {
+        self.app.config().providers.get(provider).is_some_and(|p| p.agents.is_some())
+    }
+
+    async fn follow_job(&self, id: &str, progress: Option<Progress>, gone: tokio_util::sync::CancellationToken, wanted: Option<u32>) -> Result<String, String> {
+        let mut v = match progress {
+            None => crate::jobs::follow(&self.app, id, gone, |_, _| {}).await?,
+            Some(p) => {
+                (p.tell)("job", id);
+                let tell = p.tell;
+                let r = crate::jobs::follow(&self.app, id, gone, move |k, t| tell(k, t)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), p.done).await;
+                r?
+            }
+        };
+        v["agents"] = json!(wanted.filter(|_| v["provider"].as_str().is_some_and(|p| self.has_agents(p))));
+        if v["error"].is_null() { to_json(v) } else { Err(to_json(v)?) }
+    }
+
     pub fn new(app: Arc<App>) -> Self {
         RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() + Self::team_router() + Self::named_router() }
     }
@@ -248,6 +368,7 @@ impl RelayServer {
 
     /// `ask`, with the answer's live text sent to `live.log` as it arrives, and stopped by `live.cancel`.
     pub async fn ask_with(&self, a: AskArgs, live: run::Live) -> Result<(ExecResult, Option<Value>), String> {
+        let _asking = Asking::new(&self.app, a.provider.as_deref().or(a.route.as_deref()), live.by.as_deref());
         let cfg = self.app.config();
         let mode = parse_mode(a.mode.as_deref())?;
         let cwd = match &a.cwd {
@@ -282,9 +403,9 @@ impl RelayServer {
         let agents = a.agents.map(|n| n.min(MOST_AGENTS));
         // Ends with this call, however it ends.
         let team = match a.team.clone().filter(|t| !t.is_empty() && !fork) {
-            Some(t) if t.len() > MOST_AGENTS as usize => return Err(format!("at most {MOST_AGENTS} agents")),
             Some(t) => {
-                let t = crate::named::Team::new(t, live.by.clone(), a.conversation.clone(), cwd.to_string_lossy().into(), mode, live.log.clone())?;
+                let t = crate::named::Setup { members: t, by: live.by.clone(), conversation: a.conversation.clone(), cwd: cwd.to_string_lossy().into(), mode, questions: a.questions == Some(true), copies: a.isolate == Some(true) }
+                    .team(&crate::named::new_id(), live.log.clone(), None)?;
                 Some(Arc::new(crate::named::Running::start(self.app.clone(), t)))
             }
             None => None,
@@ -431,54 +552,26 @@ impl RelayServer {
 
     #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given. Returns the answer, the model used, and which providers were skipped and why.")]
     async fn ask(&self, Parameters(a): Parameters<AskArgs>, Extension(parts): Extension<Parts>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
-        // stream=true: the answer's text as it arrives, as progress
-        // notifications (message = new text, progress = bytes so far). Asked
-        // for explicitly: some clients (rmcp) put a progress token on every call.
-        // What the agent does meanwhile comes the same way, one notification a
-        // step, its message marked with a leading U+001E ("\u{1e}Reading
-        // src/app.rs") at the text's position so far.
-        let token = if a.stream == Some(true) { ctx.meta.get_progress_token() } else { None };
-        let events = a.events == Some(true);
         let wanted = a.agents.map(|n| n.min(MOST_AGENTS));
+        let events = a.events == Some(true);
+        let progress = Progress::new(a.stream == Some(true), events, &ctx);
+        if let Some(job) = a.job.clone() {
+            let id = crate::jobs::start(&self.app, &job, a, caller(&parts)).await?;
+            return self.follow_job(&id, progress, ctx.ct.clone(), wanted).await;
+        }
         // The caller cancelled its call (or the connection it came on is gone): the CLI and all it started stop too.
         let live = run::Live { cancel: ctx.ct.clone(), by: caller(&parts).map(|c| c.name), ..Default::default() };
-        let (res, structured) = match token {
+        let (res, structured) = match progress {
             None => self.ask_with(a, live).await?,
-            Some(token) => {
-                let peer = ctx.peer.clone();
-                let (step_peer, step_token) = (peer.clone(), token.clone());
-                let (b, done) = crate::stream::batcher(move |c: crate::stream::Chunk| {
-                    let (peer, token) = (peer.clone(), token.clone());
-                    async move {
-                        let _ = peer.notify_progress(ProgressNotificationParam::new(token, c.next as f64).with_message(c.text)).await;
-                    }
-                });
-                let count = crate::stream::Counter::new(b);
-                let stops = Stops { app: self.app.clone(), by: caller(&parts).map(|c| c.name), lines: tokio::sync::broadcast::channel(16).0, ids: Default::default() };
-                let live = run::Live { lines: events.then(|| stops.lines.clone()), ..live };
+            Some(p) => {
+                let stops = Stops::new(&self.app, caller(&parts).map(|c| c.name));
+                let live = run::Live { lines: events.then(|| stops.lines()), ..live };
+                let (tell, done) = (p.tell, p.done);
                 let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
-                    let msg = match stream {
-                        "text" => {
-                            count.push(text);
-                            return;
-                        }
-                        "step" if events => format!("\u{1e}{text}"),
-                        "step" | "agent-step" if !events => format!("\u{1e}{}", run::plain_step(text)),
-                        "agent" if events => {
-                            stops.on_agent(text);
-                            format!("\u{1d}{text}")
-                        }
-                        "said" | "session" if events => format!("\u{1d}{}", json!({stream: text})),
-                        _ => return,
-                    };
-                    {
-                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                            let (peer, token, at) = (step_peer.clone(), step_token.clone(), count.pos());
-                            rt.spawn(async move {
-                                let _ = peer.notify_progress(ProgressNotificationParam::new(token, at as f64).with_message(msg)).await;
-                            });
-                        }
+                    if stream == "agent" && events {
+                        stops.on_agent(text);
                     }
+                    tell(stream, text)
                 });
                 let tell = log.clone();
                 let on_session: Option<Arc<dyn Fn(&str) + Send + Sync>> = events.then(|| Arc::new(move |s: &str| tell("session", s)) as _);
@@ -488,26 +581,19 @@ impl RelayServer {
                 r?
             }
         };
-        let o = &res.outcome;
-        let body = json!({
-            "answer": if structured.is_some() { Value::Null } else { json!(o.answer) },
-            "json": structured,
-            "provider": res.provider,
-            "model": res.model,
-            "mode": res.mode,
-            "tokens_in": o.tokens_in,
-            "tokens_out": o.tokens_out,
-            "tokens_cached": o.tokens_cached,
-            "calls": o.calls,
-            "context": o.context,
-            "session": o.session,
-            "agents": wanted.filter(|_| self.app.config().providers.get(&res.provider).is_some_and(|p| p.agents.is_some())),
-            "duration_ms": o.duration_ms,
-            "skipped": res.skipped,
-            "note": res.note,
-            "error": o.failure,
-        });
-        if o.ok() { to_json(body) } else { Err(to_json(body)?) }
+        let agents = wanted.filter(|_| self.has_agents(&res.provider));
+        let body = crate::jobs::body(&res, structured, agents);
+        if res.outcome.ok() { to_json(body) } else { Err(to_json(body)?) }
+    }
+
+    #[tool(description = "Follow an ask that runs as a `job`, from its start, and get its answer: after this call or Relay was cut off. Losing this call doesn't end the job; `cancel` does.")]
+    async fn follow(&self, Parameters(a): Parameters<FollowArgs>, Extension(parts): Extension<Parts>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
+        if caller(&parts).is_none_or(|c| c.task_id.is_some()) || !crate::named::is_ask(&a.job) {
+            return Err("only for who asked, with the ask's `job`".into());
+        }
+        let progress = Progress::new(a.stream == Some(true), a.events == Some(true), &ctx);
+        let wanted = crate::jobs::Led::load(&self.app, &a.job).agents;
+        self.follow_job(&a.job, progress, ctx.ct.clone(), wanted).await
     }
 
     #[tool(description = "Stop one agent of an `ask` that is running, by the `agent` id its events gave (`events: true`). Only those whose start came with `stop`; the other agents and the answer go on.")]

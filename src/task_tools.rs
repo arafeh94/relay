@@ -38,6 +38,7 @@ pub struct RunTaskArgs {
     pub notify: Option<bool>,
 }
 
+#[derive(Default)]
 pub struct NewTask {
     pub args: RunTaskArgs,
     pub caller: Option<Caller>,
@@ -48,6 +49,10 @@ pub struct NewTask {
     pub parent_override: Option<String>,
     /// Told its id before its first turn starts.
     pub known: Option<Box<dyn FnOnce(&str) + Send>>,
+    /// Its id, when the caller made it.
+    pub id: Option<String>,
+    /// Works in its own copy of `cwd` ([`crate::copies`]): the copy, and where to work in it.
+    pub copy: Option<(PathBuf, PathBuf)>,
 }
 
 fn short_id() -> String {
@@ -70,7 +75,7 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
         return Err(format!("no usable provider: {list}"));
     }
     let parent = nt.parent_override.clone().or_else(|| nt.caller.as_ref().and_then(|c| c.task_id.clone()));
-    let id = short_id();
+    let id = nt.id.clone().unwrap_or_else(short_id);
     // A child on a provider that can't run twice, whose ancestor holds it: refuse now.
     if let (Some(par), true) = (&parent, direct) {
         let p = &targets[0].provider;
@@ -116,6 +121,11 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
         row.branch = Some(wt.branch.clone());
         row.base_branch = Some(wt.base_branch.clone());
         row.repo = Some(wt.repo.to_string_lossy().into());
+    }
+    if let Some((copy, dir)) = &nt.copy {
+        row.cwd = dir.to_string_lossy().into();
+        row.worktree = Some(copy.to_string_lossy().into());
+        row.repo = changes::git_root(&cwd).map(|r| r.to_string_lossy().into());
     }
     app.db.task_insert(&row).map_err(|e| e.to_string())?;
     app.db.turn_insert(&id, 1, &a.prompt, "turn").map_err(|e| e.to_string())?;
@@ -201,6 +211,35 @@ pub fn changes_of(row: &TaskRow, turns: &[tasks::TurnRow], all: bool, diff: bool
     changes::compare(&before, &after, diff).map_err(|e| format!("{e:#}"))
 }
 
+fn inside(dir: &str, cwd: &str) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (dir, cwd) = (norm(dir), norm(cwd));
+    cwd == dir || cwd.starts_with(&(dir + "\\"))
+}
+
+/// Tasks that work in this one's worktree (a handoff goes on there).
+fn others_in(app: &App, row: &TaskRow, active: bool) -> Vec<TaskRow> {
+    let Some(wt) = &row.worktree else { return vec![] };
+    let all = app.db.task_list(None, 100_000).unwrap_or_default();
+    all.into_iter().filter(|t| t.id != row.id && inside(wt, &t.cwd) && (!active || ACTIVE.contains(&t.state.as_str()))).collect()
+}
+
+/// Its worktree can't go while another task still works in it.
+fn free_to_go(app: &App, row: &TaskRow) -> Result<(), String> {
+    match others_in(app, row, true).first() {
+        Some(t) => Err(format!("task {} is {} in the same folder; wait for it or cancel it first", t.id, t.state)),
+        None => Ok(()),
+    }
+}
+
+/// The worktree is gone: whoever worked in it goes on where it came from.
+fn worktree_gone(app: &App, row: &TaskRow) {
+    for t in others_in(app, row, false).iter().chain([row]) {
+        let _ = app.db.task_set(&t.id, "cwd", Some(&row.orig_cwd));
+    }
+    let _ = app.db.task_set(&row.id, "worktree", None);
+}
+
 fn cap(list: &[String]) -> Value {
     if list.len() > 50 {
         json!({"count": list.len(), "first": &list[..50]})
@@ -228,7 +267,8 @@ pub struct LogArgs {
     pub task_id: String,
     /// Cursor from the previous call (byte offset); 0 or omitted = from the start.
     pub since: Option<u64>,
-    /// "text" (default: the live output) or "events" (raw JSON lines from the CLI).
+    /// "text" (default: the live output), "work" (what it did and wrote, a JSON line `[kind, text]` each: "turn",
+    /// "step", "text", "said") or "events" (raw JSON lines from the CLI).
     pub stream: Option<String>,
 }
 
@@ -274,7 +314,7 @@ pub struct ApproveArgs {
 impl RelayServer {
     #[tool(description = "Start an agent task that can read and modify files in `cwd`. Returns task_id at once; follow with task_status / task_result (wait_s) / task_log.")]
     async fn run_task(&self, Parameters(a): Parameters<RunTaskArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
-        to_json(start_task(&self.app, NewTask { args: a, caller: caller(&parts), resume_session: None, adopted: false, parent_override: None, known: None }).await?)
+        to_json(start_task(&self.app, NewTask { args: a, caller: caller(&parts), resume_session: None, adopted: false, ..Default::default() }).await?)
     }
 
     #[tool(description = "State of a task (queued/running/needs_input/done/failed/cancelled), provider, model, elapsed, context meter, queue position, pending question, children.")]
@@ -348,6 +388,7 @@ impl RelayServer {
         let row = get_row(&self.app, &a.task_id)?;
         let file = match a.stream.as_deref() {
             Some("events") => "events.jsonl",
+            Some("work") => "work.jsonl",
             _ => "output.log",
         };
         let path = self.app.paths.task_dir(&row.id).join(file);
@@ -427,6 +468,9 @@ impl RelayServer {
     #[tool(description = "New turn in the same session (done/failed/cancelled tasks with a session id). Stays on the provider/model that actually ran.")]
     async fn continue_task(&self, Parameters(a): Parameters<ContinueArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
         let row = get_row(&self.app, &a.task_id)?;
+        if crate::named::is_ask(&row.id) {
+            return Err("that was an ask: carry it on with `ask` and its `session`".into());
+        }
         let prompt = crate::team::labelled(&self.app, caller(&parts).as_ref(), &row.id, a.prompt);
         let n = start_turn(&self.app, &row, prompt, "turn")?;
         to_json(json!({"task_id": row.id, "turn": n, "state": "queued"}))
@@ -478,17 +522,17 @@ impl RelayServer {
         let (Some(wt), Some(branch), Some(base), Some(repo)) = (row.worktree.clone(), row.branch.clone(), row.base_branch.clone(), row.repo.clone()) else {
             return Err("not an isolated task (or already merged/discarded)".into());
         };
+        free_to_go(&self.app, &row)?;
         let id = row.id.clone();
         let msg = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
             let m = changes::worktree_merge(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch, &base, &id)?;
-            changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch)?;
+            changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), Some(&branch))?;
             Ok(m)
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))?;
-        let _ = self.app.db.task_set(&row.id, "worktree", None);
-        let _ = self.app.db.task_set(&row.id, "cwd", Some(&row.orig_cwd));
+        worktree_gone(&self.app, &row);
         to_json(json!({"task_id": row.id, "result": msg, "worktree_removed": true}))
     }
 
@@ -501,12 +545,12 @@ impl RelayServer {
         let (Some(wt), Some(branch), Some(repo)) = (row.worktree.clone(), row.branch.clone(), row.repo.clone()) else {
             return Err("not an isolated task (or already merged/discarded)".into());
         };
-        tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch))
+        free_to_go(&self.app, &row)?;
+        tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), Some(&branch)))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("{e:#}"))?;
-        let _ = self.app.db.task_set(&row.id, "worktree", None);
-        let _ = self.app.db.task_set(&row.id, "cwd", Some(&row.orig_cwd));
+        worktree_gone(&self.app, &row);
         to_json(json!({"task_id": row.id, "discarded": true}))
     }
 
@@ -526,8 +570,13 @@ impl RelayServer {
         }
         let mut deleted = Vec::new();
         for r in all.iter().rev() {
-            if let (Some(wt), Some(branch), Some(repo)) = (r.worktree.clone(), r.branch.clone(), r.repo.clone()) {
-                let _ = tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch)).await;
+            if let (Some(wt), Some(repo)) = (r.worktree.clone(), r.repo.clone()) {
+                let branch = r.branch.clone();
+                // Left known when its folder can't go yet: nothing else would find it again.
+                tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), branch.as_deref()))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| format!("task {}: {e:#}", r.id))?;
             }
             self.app.db.task_delete(&r.id).map_err(|e| e.to_string())?;
             let _ = self.app.db.team_delete(&r.id);

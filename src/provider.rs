@@ -642,6 +642,8 @@ pub struct RelayToml {
     pub summary_route: String,
     /// How often messages between agents may start a turn in one job, per hour (two agents could go on forever).
     pub wakes_per_hour: u32,
+    /// Finished tasks are deleted after this many days without use; 0 keeps them for good.
+    pub keep_days: u32,
 }
 
 impl Default for RelayToml {
@@ -654,6 +656,7 @@ impl Default for RelayToml {
             notify: true,
             summary_route: "quick".into(),
             wakes_per_hour: 30,
+            keep_days: 30,
         }
     }
 }

@@ -388,3 +388,115 @@ async fn lowered_mode_is_reported_while_running() {
     let (_, log) = h.call("task_log", json!({"task_id": id})).await;
     assert!(log["text"].as_str().unwrap().contains("mode allow was requested; fj runs with auto (its max is auto)"), "{log}");
 }
+
+#[tokio::test]
+async fn two_questions_at_once_are_answered_one_after_the_other() {
+    let h = harness().await;
+    let id = start(&h, json!({"prompt": "ASK_BOTH", "cwd": cwd(), "provider": "fj"})).await;
+    let mut seen = vec![];
+    for _ in 0..2 {
+        let st = wait_state(&h, &id, &["needs_input"], 20).await;
+        seen.push(st["pending_question"]["tool"].as_str().unwrap().to_string());
+        assert!(h.call("respond", json!({"task_id": id, "answer": "allow"})).await.0);
+    }
+    seen.sort();
+    assert_eq!(seen, ["Bash", "Edit"]);
+    let (_, r) = h.call("task_result", json!({"task_id": id, "wait_s": 30})).await;
+    assert!(r["answer"].as_str().unwrap().contains("allow allow"), "{r}");
+}
+
+/// A repo with one commit.
+fn repo() -> String {
+    let repo = cwd();
+    let g = |args: &[&str]| relay::changes::git(std::path::Path::new(&repo), args).unwrap();
+    g(&["init", "-q", "-b", "main"]);
+    g(&["config", "user.name", "t"]);
+    g(&["config", "user.email", "t@t"]);
+    std::fs::write(format!("{repo}/a.txt"), "one\n").unwrap();
+    g(&["add", "."]);
+    g(&["commit", "-qm", "init"]);
+    repo
+}
+
+#[tokio::test]
+async fn a_merge_takes_commits_on_a_branch_the_agent_made_and_never_drops_any() {
+    let h = harness().await;
+    let repo = repo();
+    let isolated = async || {
+        let id = start(&h, json!({"prompt": "hi", "cwd": repo, "provider": "fj", "isolate": true})).await;
+        wait_state(&h, &id, &["done"], 30).await;
+        let (_, st) = h.call("task_status", json!({"task_id": id})).await;
+        let wt = std::path::PathBuf::from(st["cwd"].as_str().unwrap());
+        (id, wt)
+    };
+    let commit = |wt: &std::path::Path, f: &str| {
+        std::fs::write(wt.join(f), "x\n").unwrap();
+        relay::changes::git(wt, &["add", "."]).unwrap();
+        relay::changes::git(wt, &["commit", "-qm", f]).unwrap();
+    };
+    let (id, wt) = isolated().await;
+    relay::changes::git(&wt, &["switch", "-qc", "mine"]).unwrap();
+    commit(&wt, "new.txt");
+    let (ok, v) = h.call("task_merge", json!({"task_id": id})).await;
+    assert!(ok && std::path::Path::new(&format!("{repo}/new.txt")).exists(), "{v}");
+    // Two lines of work: it says so, and both are still there.
+    let (id, wt) = isolated().await;
+    relay::changes::git(&wt, &["switch", "-qc", "other"]).unwrap();
+    commit(&wt, "b.txt");
+    relay::changes::git(&wt, &["switch", "-q", &format!("relay/{id}")]).unwrap();
+    commit(&wt, "c.txt");
+    relay::changes::git(&wt, &["switch", "-q", "other"]).unwrap();
+    let (ok, v) = h.call("task_merge", json!({"task_id": id})).await;
+    assert!(!ok && v.as_str().unwrap().contains("left its branch") && wt.join("b.txt").exists(), "{v}");
+}
+
+#[tokio::test]
+async fn a_folder_another_task_works_in_stays() {
+    let h = harness().await;
+    let id = start(&h, json!({"prompt": "hi", "cwd": repo(), "provider": "fj", "isolate": true})).await;
+    wait_state(&h, &id, &["done"], 30).await;
+    let (_, st) = h.call("task_status", json!({"task_id": id})).await;
+    let next = start(&h, json!({"prompt": "SLOW", "cwd": st["cwd"], "provider": "fj"})).await;
+    wait_state(&h, &next, &["running"], 30).await;
+    for tool in ["task_merge", "task_discard"] {
+        let (ok, v) = h.call(tool, json!({"task_id": id})).await;
+        assert!(!ok && v.as_str().unwrap().contains(&next), "{tool}: {v}");
+    }
+    h.call("cancel", json!({"task_id": next})).await;
+    let (ok, v) = h.call("task_discard", json!({"task_id": id})).await;
+    assert!(ok, "{v}");
+    let (_, st) = h.call("task_status", json!({"task_id": next})).await;
+    assert!(std::path::Path::new(st["cwd"].as_str().unwrap()).is_dir(), "it goes on where the folder came from: {st}");
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_questions_too() {
+    let h = harness().await;
+    let q = h.call("ask", json!({"prompt": "SLEEP:3", "provider": "fj"}));
+    let restart = async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        reqwest::Client::new().post(format!("{}/admin/restart", h.base)).bearer_auth(&h.key).send().await.unwrap()
+    };
+    let ((ok, v), r) = tokio::join!(q, restart);
+    assert!(ok, "{v}");
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().contains("a question to fj from"));
+}
+
+#[test]
+fn a_snapshot_sees_staged_edited_and_new_files_but_no_ignored_ones() {
+    let repo = repo();
+    let p = std::path::Path::new(&repo);
+    let w = |f: &str, t: &str| std::fs::write(p.join(f), t).unwrap();
+    w(".gitignore", "skip.txt\n");
+    let before = relay::changes::snapshot(p).unwrap();
+    w("a.txt", "two\n"); // as long as before
+    w("new.txt", "x");
+    w("staged.txt", "x");
+    w("skip.txt", "x");
+    relay::changes::git(p, &["add", "staged.txt"]).unwrap();
+    let staged = relay::changes::git(p, &["status", "--porcelain"]).unwrap();
+    let c = relay::changes::compare(&before, &relay::changes::snapshot(p).unwrap(), true).unwrap();
+    assert_eq!((c.modified, c.added), (vec!["a.txt".to_string()], vec!["new.txt".to_string(), "staged.txt".into()]));
+    assert_eq!(relay::changes::git(p, &["status", "--porcelain"]).unwrap(), staged, "the repo's own index is untouched");
+}
