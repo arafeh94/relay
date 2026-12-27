@@ -73,7 +73,8 @@ pub async fn run(req: RunRequest, ctl: RunControl) -> Outcome {
     let mut out = Outcome { model: Some(model.clone()), ..Default::default() };
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
-    let deadline = tokio::time::sleep(req.timeout);
+    let used = if p.only_answers { started.elapsed() } else { Default::default() };
+    let deadline = tokio::time::sleep(req.timeout.saturating_sub(used));
     tokio::pin!(deadline);
     let mut answer = String::new();
     loop {

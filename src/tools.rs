@@ -621,7 +621,7 @@ impl RelayServer {
     #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given; mode \"answer\" for text you don't trust. Returns the answer, the model used, and which providers were skipped and why.")]
     async fn ask(&self, Parameters(a): Parameters<AskArgs>, Extension(parts): Extension<Parts>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
         let a = if caller(&parts).is_some_and(|c| c.only_answers()) { a.answer_only()? } else { a };
-        a.checked_mode()?;
+        let answer_only = a.checked_mode()? == Some(Mode::Answer);
         let wanted = a.agents.map(|n| n.min(MOST_AGENTS));
         let events = a.events == Some(true);
         let progress = Progress::new(a.stream == Some(true), events, &ctx);
@@ -629,8 +629,20 @@ impl RelayServer {
             let id = crate::jobs::start(&self.app, &job, a, caller(&parts)).await?;
             return self.follow_job(&id, progress, ctx.ct.clone(), wanted).await;
         }
-        // The caller cancelled its call (or the connection it came on is gone): the CLI and all it started stop too.
-        let live = run::Live { cancel: ctx.ct.clone(), by: caller(&parts).map(|c| c.name), ..Default::default() };
+        // The caller cancelled its call: the CLI and all it started stop too. In mode "answer" also when its connection is
+        // gone; in the other modes the work goes on.
+        let cancel = ctx.ct.child_token();
+        let _ended = cancel.clone().drop_guard();
+        if let Some(gone) = parts.extensions.get::<crate::server::CallerGone>().filter(|_| answer_only).cloned() {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = gone.0.cancelled() => cancel.cancel(),
+                    _ = cancel.cancelled() => {}
+                }
+            });
+        }
+        let live = run::Live { cancel, by: caller(&parts).map(|c| c.name), ..Default::default() };
         let (res, structured) = match progress {
             None => self.ask_with(a, live).await?,
             Some(p) => {

@@ -469,7 +469,7 @@ impl App {
                 self.answer_checks.forget(&p.name);
             }
             let model_used = out.model.clone().or_else(|| t.model.clone()).or_else(|| p.default_model());
-            let _ = self.db.log_call(&CallRow {
+            let mut row = CallRow {
                 provider: p.name.clone(),
                 model: model_used.clone().unwrap_or_default(),
                 kind: call_kind.into(),
@@ -478,13 +478,18 @@ impl App {
                 tokens_in: out.tokens_in as i64,
                 tokens_out: out.tokens_out as i64,
                 ok: out.ok(),
-                error: out.failure.as_ref().map(|f| if private { f.kind.name().into() } else { format!("{}: {}", f.kind.name(), f.message) }),
-            });
+                error: out.failure.as_ref().map(|f| format!("{}: {}", f.kind.name(), f.message)),
+            };
             let Some(f) = out.failure.clone() else {
+                let _ = self.db.log_call(&row);
                 self.bench_ok(&p.name, &bm);
                 return Ok(ExecResult { outcome: out, provider: p.name.clone(), model: model_used, mode: choice.mode, skipped, note });
             };
             let mut kind = f.kind.clone();
+            if private && kind != FailKind::Cancelled {
+                // What was remembered of its sign-in may be why.
+                self.auth_cache.lock().unwrap().remove(&p.name);
+            }
             if kind == FailKind::Error && p.auth.is_some() {
                 let a = self.auth_status(p, true).await;
                 if a.state == "signed_out" {
@@ -493,6 +498,18 @@ impl App {
                     out.failure = Some(crate::run::Failure { kind: FailKind::Auth, message: format!("not signed in{hint}: {}", f.message) });
                 }
             }
+            if private && kind == FailKind::Auth {
+                let hint = p.login_command();
+                let how = hint.as_ref().map(|h| format!(" (sign in with: {h})")).unwrap_or_default();
+                out.failure = Some(crate::run::Failure { kind: FailKind::Auth, message: format!("not signed in{how}") });
+                // Also when its own command still says it is: a sign-in that has expired or was taken back.
+                let s = AuthStatus { state: "signed_out".into(), detail: None, login_hint: hint };
+                self.auth_cache.lock().unwrap().insert(p.name.clone(), (Instant::now(), s));
+            }
+            if private {
+                row.error = Some(kind.name().into());
+            }
+            let _ = self.db.log_call(&row);
             // Nor may a stranger's prompt that makes the model fail keep the provider from other work: only a limit does.
             let benched = match &kind {
                 FailKind::Limit { .. } => true,

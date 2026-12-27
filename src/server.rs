@@ -4,17 +4,20 @@ use crate::app::App;
 use anyhow::{Context, Result};
 use axum::{
     Router,
+    body::Body,
     extract::{Request, State},
     http::StatusCode,
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
+use futures::StreamExt;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 /// Who is calling, from the bearer key.
 #[derive(Debug, Clone)]
@@ -34,6 +37,28 @@ impl Caller {
     pub fn only_answers(&self) -> bool {
         self.kind == ANSWER_KEY
     }
+}
+
+/// Cancelled when nobody waits for this request's reply any more: the connection is gone, or the reply was read to its end.
+#[derive(Clone)]
+pub struct CallerGone(pub CancellationToken);
+
+/// In a session rmcp lets a call go on when its connection drops (the client may come back for the reply). A call that
+/// shouldn't can look at [`CallerGone`].
+async fn watch_caller(mut req: Request, next: Next) -> Response {
+    let gone = CancellationToken::new();
+    req.extensions_mut().insert(CallerGone(gone.clone()));
+    // Dropped with this future while there is no reply yet, and after that with the reply's body.
+    let guard = gone.drop_guard();
+    let (head, body) = next.run(req).await.into_parts();
+    let streams = head.headers.get("content-type").is_some_and(|t| t.as_bytes().starts_with(b"text/event-stream"));
+    if !streams {
+        return Response::from_parts(head, body);
+    }
+    let body = body.into_data_stream().inspect(move |_| {
+        let _ = &guard;
+    });
+    Response::from_parts(head, Body::from_stream(body))
 }
 
 fn bearer(req: &Request) -> Option<String> {
@@ -87,7 +112,7 @@ pub fn router(app: Arc<App>, extra_hosts: Vec<String>) -> Router {
     let service: StreamableHttpService<crate::tools::RelayServer, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(crate::tools::RelayServer::new(app2.clone())), Arc::new(sessions), cfg);
     let cb = CallbackHosts(Arc::new(extra_hosts));
-    let mcp = Router::new().nest_service("/mcp", service).layer(middleware::from_fn(delete_no_content));
+    let mcp = Router::new().nest_service("/mcp", service).layer(middleware::from_fn(delete_no_content)).layer(middleware::from_fn(watch_caller));
     let protected = Router::new()
         .merge(mcp)
         .merge(crate::events::routes(app.clone()))

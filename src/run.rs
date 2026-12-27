@@ -793,6 +793,7 @@ impl Parser {
         }
         if let Some(kind) = end {
             let msg = match kind {
+                FailKind::Timeout if p.only_answers => format!("took longer than {}s", p.timeout_s),
                 FailKind::Timeout => format!("no output for {}s", timeout.as_secs()),
                 FailKind::Error => "the agent host stopped unexpectedly".to_string(),
                 _ => "cancelled".to_string(),
@@ -828,14 +829,16 @@ impl Parser {
                 String::new()
             };
             let haystack = if st.only_answers {
-                // A limit keeps the provider from everyone's work, so it is only one if the CLI says so: what the model
-                // wrote may be a stranger's words.
+                // A limit keeps the provider from everyone's work, so it is only one if the CLI says so, and so is being
+                // signed out: what the model wrote may be a stranger's words.
                 let said = st.err_text.iter().filter(|t| !st.streamed.contains(t.trim())).cloned().collect::<Vec<_>>().join(" ");
                 format!("{said}\n{stderr_text}")
             } else {
                 format!("{msg}\n{}\n{stderr_text}\n{raw}", out.answer)
             };
+            let signed_out = p.answer.as_ref().filter(|_| st.only_answers).is_some_and(|a| matcher::is_limit(&a.signed_out, &haystack));
             let kind = match &p.limits {
+                _ if signed_out => FailKind::Auth,
                 Some(l) if matcher::is_limit(&l.patterns, &haystack) => FailKind::Limit {
                     reset: matcher::reset_time(l.reset.as_deref(), &haystack, Utc::now()),
                 },
@@ -1008,7 +1011,9 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
             _ = &mut deadline => {
                 let extra = ctl.extend.as_ref().map(|r| *r.borrow()).unwrap_or_default();
                 let now = tokio::time::Instant::now();
-                match time_left(now - run_start, now - last_out, req.timeout, extra) {
+                // In mode "answer" the time is for all of it, however busy the model is.
+                let quiet = if p.only_answers { now - run_start } else { now - last_out };
+                match time_left(now - run_start, quiet, req.timeout, extra) {
                     Ok(left) => {
                         deadline.as_mut().reset(now + left);
                         continue;

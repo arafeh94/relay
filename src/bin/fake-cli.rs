@@ -11,6 +11,7 @@
 //!   auth [out]              print {"loggedIn": ...}
 //!   models                  print a model list
 //! Prompt keywords: LIMIT, FAIL, SLOW, TOOL, TOOL_THEN_FAIL, EDIT:<file>,
+//! NO_LOGIN fails as Claude Code does when it isn't signed in. With FAKE_AUTH_OUT set, `auth` says so once that file exists.
 //! WRITE_THEN_FAIL writes the prompt as its answer, then fails without saying why.
 //! With CHECK_URL set it asks that (an Anthropic API) and gives its answer.
 //! ENV:<NAME>, ASK_PERMISSION, WAIT_STEER, AGENT, STUCK_HELPER, PIDFILE:<file>, ARGS, SCHEMA_BAD, SCHEMA_GOOD.
@@ -40,7 +41,7 @@ fn main() {
         }
     }
     if args.first().map(String::as_str) == Some("auth") {
-        let signed = args.get(1).map(String::as_str) != Some("out") && std::env::var("FAKE_AUTH").as_deref() != Ok("out");
+        let signed = args.get(1).map(String::as_str) != Some("out") && std::env::var("FAKE_AUTH").as_deref() != Ok("out") && !std::env::var("FAKE_AUTH_OUT").is_ok_and(|f| std::path::Path::new(&f).exists());
         out(json!({"loggedIn": signed}));
         return;
     }
@@ -282,6 +283,10 @@ fn main() {
             let v: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
             answer = format!("{answer} | steered: {}", text_of(&v));
         }
+    }
+    if prompt.contains("NO_LOGIN") {
+        out(json!({"type": "result", "is_error": true, "result": "Not logged in \u{b7} Please run /login", "session_id": session}));
+        return wait_eof(jsonl_in);
     }
     if prompt.contains("WRITE_THEN_FAIL") {
         out(json!({"type": "stream_event", "session_id": session, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": prompt}}}));

@@ -117,6 +117,100 @@ async fn a_cli_that_does_not_say_what_it_has_is_stopped() {
     assert!(v["error"]["message"].as_str().unwrap().contains("which tools"), "{v}");
 }
 
+/// The process whose id is in `f`, once it is there, and until it is gone: how long that took.
+async fn gone(f: &std::path::Path) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    let pid = std::fs::read_to_string(f).unwrap();
+    while std::process::Command::new("tasklist").args(["/fi", &format!("PID eq {pid}"), "/nh"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("fake-cli")) {
+        assert!(start.elapsed().as_secs() < 10, "{pid} still runs");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    start.elapsed()
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn it_stops_when_the_caller_is_gone() {
+    let (h, _) = harness().await;
+    let http = reqwest::Client::new();
+    let post = |session: Option<&str>, body: Value| {
+        let mut r = http.post(format!("{}/mcp", h.base)).bearer_auth(&h.key).header("accept", "application/json, text/event-stream").json(&body);
+        if let Some(s) = session {
+            r = r.header("mcp-session-id", s).header("mcp-protocol-version", "2025-06-18");
+        }
+        r.send()
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}});
+    let r = post(None, init).await.unwrap();
+    let session = r.headers()["mcp-session-id"].to_str().unwrap().to_string();
+    let _ = r.text().await;
+    let _ = post(Some(&session), json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+    let dir = tmpdir("gone");
+    let ask = |n: i64, mode: &str| json!({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "ask", "arguments": {"prompt": format!("PIDFILE:{}", dir.join(n.to_string()).display()), "provider": "safe", "mode": mode}}});
+    let started = |n: i64| {
+        let f = dir.join(n.to_string());
+        async move {
+            while std::fs::read_to_string(&f).unwrap_or_default().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            f
+        }
+    };
+    let (answer, work) = (post(Some(&session), ask(2, "answer")).await.unwrap(), post(Some(&session), ask(3, "auto")).await.unwrap());
+    let (f, other) = (started(2).await, started(3).await);
+    drop((answer, work));
+    println!("gone after {:?}", gone(&f).await);
+    // The other modes go on, as ever: their caller may come back.
+    let pid = std::fs::read_to_string(&other).unwrap();
+    let list = std::process::Command::new("tasklist").args(["/fi", &format!("PID eq {pid}"), "/nh"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&list.stdout).contains("fake-cli"));
+    let _ = post(Some(&session), json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}})).await;
+    gone(&other).await;
+    assert_eq!(rows(&h, "SELECT error FROM calls WHERE ok = 0 ORDER BY id LIMIT 1"), ["cancelled"]);
+    assert!(rows(&h, "SELECT reason FROM bench").is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_has_its_own_time_in_all() {
+    let log = tmpdir("answer").join("calls.log");
+    let h = H::start(&[("quick", answering("quick", &[], &log).replace("[answer]\n", "[answer]\ntimeout_s = 2\n"))], "").await;
+    // It keeps writing: that doesn't give it more time here.
+    let start = std::time::Instant::now();
+    let (ok, v) = h.call("ask", json!({"prompt": "DRIP:300", "provider": "quick", "mode": "answer"})).await;
+    assert!(!ok && v["error"]["kind"] == "timeout" && v["error"]["message"] == "took longer than 2s", "{v}");
+    assert!(start.elapsed().as_secs_f32() < 5.0);
+    assert!(rows(&h, "SELECT reason FROM bench").is_empty());
+}
+
+#[tokio::test]
+async fn signed_out_is_said_and_remembered() {
+    let log = tmpdir("answer").join("calls.log");
+    let out = log.with_file_name("out");
+    let p = answering("safe", &[], &log).replacen("[env]\n", &format!("[env]\nFAKE_AUTH_OUT = '{}'\n", out.display()), 1).replace("[answer]\n", "[answer]\nsigned_out = [\"not logged in\"]\n");
+    let h = H::start(&[("safe", p)], "").await;
+    let state = || async { h.call("providers", json!({})).await.1["providers"][0]["auth"]["state"].as_str().unwrap().to_string() };
+    let ask = |t: &'static str| h.call("ask", json!({"prompt": t, "provider": "safe", "mode": "answer"}));
+    let said = "not signed in (sign in with: fake login)";
+    assert_eq!(state().await, "signed_in");
+    std::fs::write(&out, "").unwrap();
+    let (ok, v) = ask("FAIL").await;
+    assert!(!ok && v["error"]["kind"] == "auth" && v["error"]["message"] == said, "{v}");
+    assert_eq!(state().await, "signed_out");
+
+    // Its own command still says yes, but the CLI says no.
+    std::fs::remove_file(&out).unwrap();
+    assert_eq!(ask("FAIL").await.1["error"]["kind"], "error");
+    assert_eq!(state().await, "signed_in");
+    let (_, v) = ask("NO_LOGIN").await;
+    assert!(v["error"]["kind"] == "auth" && v["error"]["message"] == said, "{v}");
+    assert_eq!(state().await, "signed_out");
+    // Not when only the model wrote it.
+    assert_eq!(ask("WRITE_THEN_FAIL not logged in").await.1["error"]["kind"], "error");
+    assert_eq!(state().await, "signed_in");
+    assert_eq!(rows(&h, "SELECT error FROM calls"), ["auth", "error", "auth", "error"]);
+    assert!(rows(&h, "SELECT reason FROM bench").is_empty());
+}
+
 fn rows(h: &H, q: &str) -> Vec<String> {
     h.app.db.with(|c| c.prepare(q)?.query_map([], |r| r.get(0))?.collect()).unwrap()
 }

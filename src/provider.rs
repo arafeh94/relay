@@ -219,7 +219,7 @@ impl PermSec {
 
 /// `[answer]`: how the CLI runs for `ask`'s mode "answer", where the prompt may hold a stranger's text. A whole command
 /// instead of more arguments, so nothing that `run` turns on (an MCP server, say) comes along.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AnswerSec {
     /// In place of the provider's `run`; it must leave the model no tools, MCP servers, files or user instructions.
@@ -229,6 +229,18 @@ pub struct AnswerSec {
     /// Environment that sends the CLI to `{check_url}` instead of its model: an Anthropic API of Relay's own on this PC,
     /// which shows what the CLI adds to a prompt ([`crate::answer_check`]). Empty: not checked.
     pub check: BTreeMap<String, String>,
+    /// How long an answer may take in all, a second try for a schema included. Whoever asks doesn't wait for long.
+    pub timeout_s: u64,
+    /// What the CLI says (regexes) when it isn't signed in, whatever its `[auth]` command says.
+    pub signed_out: Vec<String>,
+}
+
+pub const ANSWER_TIMEOUT_S: u64 = 120;
+
+impl Default for AnswerSec {
+    fn default() -> Self {
+        AnswerSec { run: vec![], env: Default::default(), check: Default::default(), timeout_s: ANSWER_TIMEOUT_S, signed_out: vec![] }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -490,11 +502,13 @@ impl Provider {
     /// act with. None: it has no such mode.
     pub fn answering(&self) -> Option<Provider> {
         if self.is_builtin_runner() {
-            return Some(self.clone()); // plain chat, no tools
+            // Plain chat, no tools.
+            return Some(Provider { only_answers: true, timeout_s: self.timeout_s.min(ANSWER_TIMEOUT_S), ..self.clone() });
         }
         let sec = self.answer.as_ref()?;
         let mut p = self.clone();
         p.run = sec.run.clone();
+        p.timeout_s = sec.timeout_s;
         p.env.extend(sec.env.clone());
         p.only_answers = true;
         (p.permissions, p.needs_input, p.resume, p.continue_, p.btw, p.steer, p.agents, p.team) = Default::default();
@@ -666,7 +680,8 @@ fn validate(p: &Provider, text: &str, file_stem: Option<&str>) -> Result<()> {
         .iter()
         .flat_map(|l| l.patterns.iter().chain(l.reset.iter()))
         .chain(p.models.iter().flat_map(|m| m.free.iter().chain(m.exclude.iter())))
-        .chain(p.output.session_regex.iter());
+        .chain(p.output.session_regex.iter())
+        .chain(p.answer.iter().flat_map(|a| a.signed_out.iter()));
     for r in regexes {
         regex::RegexBuilder::new(r)
             .case_insensitive(true)

@@ -307,7 +307,10 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 impl RelayServer {
     /// One call; with a schema, validate and retry up to 2 times (once in mode "answer") with the error.
     pub async fn schema_loop(&self, t: &Target, choice: &ModeChoice, prompt: &str, cwd: PathBuf, prep: &Prepared, live: crate::run::Live) -> Outcome {
-        let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), None, prep, live.clone()).await;
+        // In mode "answer" the time is for all of it.
+        let until = t.provider.only_answers.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(t.provider.timeout_s));
+        let left = || until.map(|u| u.saturating_duration_since(tokio::time::Instant::now()));
+        let mut out = self.one_shot(t, choice, prompt.to_string(), cwd.clone(), left(), prep, live.clone()).await;
         let Some(schema) = &prep.schema else { return out };
         let retries = if t.provider.only_answers || choice.mode == Some(Mode::Answer) { ANSWER_RETRIES } else { SCHEMA_RETRIES };
         let mut attempt = 0;
@@ -342,7 +345,7 @@ impl RelayServer {
             );
             let (tin, tout) = (out.tokens_in, out.tokens_out);
             let (calls, cached) = (out.calls, out.tokens_cached);
-            out = self.one_shot(t, choice, retry, cwd.clone(), None, prep, live.clone()).await;
+            out = self.one_shot(t, choice, retry, cwd.clone(), left(), prep, live.clone()).await;
             out.tokens_in += tin;
             out.tokens_out += tout;
             out.calls = add(out.calls, calls);

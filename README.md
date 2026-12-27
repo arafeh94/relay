@@ -204,6 +204,10 @@ That takes under a second and costs nothing. If more than the prompt is sent, th
 `answer_check_failed` and what was wrong; the other modes go on. `check` in `[answer]` says how the CLI is pointed to that
 stand-in; a section of your own without `check` isn't checked.
 
+An answer has 120 seconds in all (`timeout_s` in `[answer]`), and it stops at once, with its CLI, when the caller cancels
+or its connection is gone. When the CLI isn't signed in the error is of the kind `auth` ("not signed in (sign in with: ...)"), and
+`providers` says so too from then on.
+
 What a failed question says is told only to its caller: Relay keeps "error" or "limit", never the text. Only a usage limit
 benches the provider, no other failure does. An answer that doesn't fit the `schema` is asked for once more, not twice.
 
