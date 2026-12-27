@@ -336,7 +336,8 @@ impl Team {
         let (own, model) = self.own.lock().unwrap().clone();
         let mut s = String::from(
             "[Relay: you lead a team. Give its agents parts of the work with the tool `mcp__relay__assign` (parts given together \
-             are worked on at the same time; it waits, and returns their reports). They don't see this conversation. The agents:\n",
+             are worked on at the same time; it waits, and returns their reports). They start knowing nothing and don't see this conversation: write what you already \
+             found (files, lines, conclusions) into each part. The agents:\n",
         );
         for m in &self.members {
             let on = match (&m.provider, &m.model) {
@@ -381,7 +382,9 @@ impl Team {
             None => "Change only files your part is about: others work in the same folder. ".into(),
             Some(dir) => format!(
                 "Your folder, {dir}, is your own copy of {}: work only in it, also when you are given a path in the other. What you \
-                 change is merged when you are done; don't commit or switch branches. Change only files your part is about. ",
+                 change is merged when you are done; don't commit or switch branches. Change only files your part is about. It has only \
+                 the files git tracks: no .env, installed packages or build output. If a check needs those or a service that \
+                 isn't running, don't build a way around it: say in your report what couldn't be checked. ",
                 self.cwd
             ),
         };
