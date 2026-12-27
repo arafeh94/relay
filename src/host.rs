@@ -205,12 +205,22 @@ pub fn host_main(dir: &Path) -> Result<()> {
                 return;
             }
             let steer = dir2.join("steer.jsonl");
+            // Lines for the CLI itself, as they are (stopping one of its own agents).
+            let raw = dir2.join("lines.jsonl");
+            let mut raw_at = 0u64;
             let mut offset = 0u64;
             // How many the CLI was given: Relay keeps the rest for the next turn.
             let mut read = 0usize;
             let _ = std::fs::write(dir2.join("steer.read"), "0");
             loop {
                 std::thread::sleep(Duration::from_millis(100));
+                let more = read_from(&raw, &mut raw_at);
+                if !more.is_empty() {
+                    if stdin.write_all(&more).is_err() {
+                        return;
+                    }
+                    let _ = stdin.flush();
+                }
                 if let Ok(mut f) = std::fs::File::open(&steer) {
                     let _ = f.seek(SeekFrom::Start(offset));
                     let mut s = String::new();
@@ -353,6 +363,17 @@ pub fn load_meta(dir: &Path) -> Option<RunMeta> {
     serde_json::from_str(&std::fs::read_to_string(dir.join("run.json")).ok()?).ok()
 }
 
+/// How much of a hosted run's output (stdout, stderr) Relay has passed on.
+pub fn seen(dir: &Path) -> (u64, u64) {
+    let len = |f: &str| std::fs::metadata(dir.join(f)).map(|m| m.len()).unwrap_or(0);
+    let kept = std::fs::read_to_string(dir.join("seen")).ok().and_then(|s| {
+        let (a, b) = s.split_once(' ')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    });
+    // A run from before that was kept: all that is there.
+    kept.unwrap_or_else(|| (len("stdout.log"), len("stderr.log")))
+}
+
 /// Is a hosted run still going (or finished but not yet collected)?
 pub fn resumable(dir: &Path) -> bool {
     if !dir.join("run.json").exists() {
@@ -390,6 +411,8 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
     let mut last_alive_check = Instant::now();
     let log: Option<LogSink> = ctl.log.clone();
     let mut steer = ctl.steer.take();
+    let mut lines = ctl.lines.as_ref().map(|l| l.subscribe());
+    parser.can_stop_agents(lines.is_some() && p.prompt == PromptMode::StdinJsonl);
     let host_pid = read_pid(&dir.join("host.pid"));
     let exit: Option<Value> = loop {
         let exited = dir.join("exit.json").exists();
@@ -398,6 +421,7 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
         if !bytes.is_empty() {
             last_out = Instant::now();
             pending.extend_from_slice(&bytes);
+            let kept = line_end;
             while let Some(i) = pending.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = pending.drain(..=i).collect();
                 line_end += line.len() as u64;
@@ -408,6 +432,9 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
                 if parser.feed(&text, lg, on_s) {
                     touch(&dir.join("close-stdin"));
                 }
+            }
+            if line_end > kept.max(replay.0) {
+                let _ = std::fs::write(dir.join("seen"), format!("{line_end} {err_off}"));
             }
         }
         // stderr
@@ -439,6 +466,11 @@ pub async fn collect(dir: &Path, p: &Arc<Provider>, vars: &Vars, meta: &RunMeta,
                 parser.feed(&text, log.as_ref(), ctl.on_session.as_ref());
             }
             break std::fs::read_to_string(dir.join("exit.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
+        }
+        if let Some(rx) = lines.as_mut() {
+            while let Ok(l) = rx.try_recv() {
+                append(&dir.join("lines.jsonl"), l.as_bytes());
+            }
         }
         // steering
         if let Some(rx) = steer.as_mut() {

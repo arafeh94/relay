@@ -3,7 +3,9 @@
 pub mod agents;
 pub mod app;
 pub mod changes;
+pub mod cleanup;
 pub mod client;
+pub mod copies;
 pub mod db;
 pub mod events;
 pub mod extras;
@@ -11,6 +13,7 @@ pub mod features;
 pub mod fieldpath;
 pub mod host;
 pub mod install;
+pub mod jobs;
 pub mod matcher;
 pub mod models;
 pub mod named;

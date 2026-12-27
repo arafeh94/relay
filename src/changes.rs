@@ -55,7 +55,7 @@ pub fn git_root(dir: &Path) -> Option<PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).ok().map(|s| PathBuf::from(s.trim()))
 }
 
-fn git_tree(root: &Path) -> Result<String> {
+pub fn git_tree(root: &Path) -> Result<String> {
     let idx = std::env::temp_dir().join(format!("relay-index-{}", uuid::Uuid::new_v4().simple()));
     let idx_s = idx.to_string_lossy().to_string();
     let env = [("GIT_INDEX_FILE", idx_s.as_str())];
@@ -196,12 +196,18 @@ pub fn worktree_add(cwd: &Path, dest: &Path, id: &str) -> Result<(Worktree, Path
     let branch = format!("relay/{id}");
     let dest_s = dest.to_string_lossy().to_string();
     git(&root, &["worktree", "add", &dest_s, "-b", &branch])?;
-    let canon_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+    let run_dir = run_dir(&root, cwd, dest);
+    Ok((Worktree { path: dest.to_path_buf(), branch, base_branch, repo: root }, run_dir))
+}
+
+/// The sub-folder of the worktree at `dest` that `cwd` is of the repo at `root`.
+pub fn run_dir(root: &Path, cwd: &Path, dest: &Path) -> PathBuf {
+    let canon_root = std::fs::canonicalize(root).unwrap_or(root.to_path_buf());
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or(cwd.to_path_buf());
     let rel = canon_cwd.strip_prefix(&canon_root).map(Path::to_path_buf).unwrap_or_default();
-    let run_dir = dest.join(rel);
-    let _ = std::fs::create_dir_all(&run_dir);
-    Ok((Worktree { path: dest.to_path_buf(), branch, base_branch, repo: root }, run_dir))
+    let dir = dest.join(rel);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// Commit the worktree's changes and merge its branch into the base branch.
@@ -249,7 +255,7 @@ pub fn worktree_merge(repo: &Path, wt: &Path, branch: &str, base: &str, id: &str
     }
 }
 
-pub fn worktree_discard(repo: &Path, wt: &Path, branch: &str) -> Result<()> {
+pub fn worktree_discard(repo: &Path, wt: &Path, branch: Option<&str>) -> Result<()> {
     let wt_s = wt.to_string_lossy().to_string();
     if wt.exists() {
         if let Err(e) = git(repo, &["worktree", "remove", "--force", &wt_s]) {
@@ -262,6 +268,8 @@ pub fn worktree_discard(repo: &Path, wt: &Path, branch: &str) -> Result<()> {
     } else {
         let _ = git(repo, &["worktree", "prune"]);
     }
-    let _ = git(repo, &["branch", "-D", branch]);
+    if let Some(b) = branch {
+        let _ = git(repo, &["branch", "-D", b]);
+    }
     Ok(())
 }

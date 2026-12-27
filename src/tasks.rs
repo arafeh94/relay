@@ -419,7 +419,7 @@ impl App {
     /// same provider runs in it instead (no parent-waits-on-child deadlock).
     pub async fn acquire(self: &Arc<Self>, p: &Provider, task: &str, cancel: &CancellationToken) -> Result<Slot, String> {
         // The agents of an ask run at once, as many as the person chose.
-        if p.parallel && crate::named::team_of(self, task).is_some() {
+        if crate::named::is_ask(task) || p.parallel && crate::named::team_of(self, task).is_some() {
             return Ok(Slot { app: self.clone(), provider: p.name.clone(), task: task.into(), borrowed: true });
         }
         if let Some(a) = self.ancestor_holding(task, &p.name) {
@@ -530,6 +530,7 @@ pub async fn run_turn(app: Arc<App>, task: String, n: i64, prompt: String, plan:
     let cwd = PathBuf::from(&row.cwd);
     let _ = app.db.turn_set(&task, n, "started", Some(&crate::db::now()));
     append(&dir.join("output.log"), &format!("\n=== turn {n} ===\n"));
+    crate::jobs::note(&app, &task, "turn", &n.to_string());
 
     let before = {
         let c = cwd.clone();
@@ -603,6 +604,9 @@ Reply again with only the corrected JSON value."));
                 }
             }
             let _ = app.db.turn_finish(&task, n, st, &r.outcome, &r.provider, r.model.as_deref(), &r.skipped, structured.as_deref());
+            if crate::named::is_ask(&task) {
+                crate::jobs::ended(&app, &task, &res, structured.and_then(|s| serde_json::from_str(&s).ok()));
+            }
             let _ = app.db.task_set(&task, "provider", Some(&r.provider));
             let _ = app.db.task_set(&task, "model", r.model.as_deref());
             let _ = app.db.task_set(&task, "mode", r.mode.map(|m| m.as_str()));
@@ -616,10 +620,14 @@ Reply again with only the corrected JSON value."));
             let cancelled = app.ext.get_live(&task).is_some_and(|l| l.cancel.is_cancelled());
             let st = if cancelled { "cancelled" } else { "failed" };
             let _ = app.db.turn_finish(&task, n, st, &o, "", None, &[], None);
+            if crate::named::is_ask(&task) {
+                crate::jobs::ended(&app, &task, &res, None);
+            }
             (st, Some(e.clone()))
         }
     };
     let _ = app.db.task_set(&task, "error", error.as_deref());
+    crate::cleanup::turn_over(&app, &task, n);
     // Follow-up turns that finish the task themselves.
     if let Some(msg) = retry_with {
         if let Ok(Some(mut r)) = app.db.task_get(&task) {
@@ -628,6 +636,9 @@ Reply again with only the corrected JSON value."));
                 return;
             }
         }
+    }
+    if crate::named::is_ask(&task) {
+        crate::named::over(&app, &task);
     }
     crate::team::turn_ended(&app, &row, n, state, res.as_ref().ok().map(|r| r.outcome.answer.as_str()));
     if state == "done" && crate::sessions::maybe_auto_compact(&app, &task).await {
@@ -669,8 +680,20 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
     });
     let out_lock = Mutex::new(());
     let step = crate::named::follow(app, task);
+    let work = app.clone();
+    let id = task.to_string();
+    // The agents its CLI starts itself can be stopped one by one.
+    let caller = app.db.task_get(task).ok().flatten().and_then(|r| r.caller);
+    let stops = (crate::named::is_ask(task) && crate::named::team_of(app, task).is_none()).then(|| crate::tools::Stops::new(app, caller));
+    let lines = stops.as_ref().map(|s| s.lines());
     let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
         let text = redact(text);
+        if matches!(stream, "text" | "step" | "agent-step" | "agent" | "said") {
+            crate::jobs::note(&work, &id, stream, &text);
+        }
+        if let ("agent", Some(s)) = (stream, &stops) {
+            s.on_agent(&text);
+        }
         let out = match stream {
             "event" => return append(&ev_log, &format!("{text}\n")),
             "stderr" => text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>(),
@@ -692,7 +715,7 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
     RunControl {
         cancel: live.cancel.child_token(),
         steer,
-        lines: None,
+        lines,
         log: Some(log),
         on_pid: Some(Box::new(move |pid| {
             *live2.pid.lock().unwrap() = Some(pid);
@@ -702,6 +725,7 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
             let (app, task) = (app.clone(), task.to_string());
             Arc::new(move |s: &str| {
                 let _ = app.db.task_set(&task, "session", Some(s));
+                crate::jobs::note(&app, &task, "session", s);
             })
         }),
     }
@@ -739,10 +763,7 @@ async fn reattach_turn(app: Arc<App>, row: TaskRow, n: i64, host: PathBuf) {
     };
     let dir = app.paths.task_dir(&task);
     let ctl = task_control(&app, &task, &p, &live, &dir, steer_rx);
-    let replay = (
-        std::fs::metadata(host.join("stdout.log")).map(|m| m.len()).unwrap_or(0),
-        std::fs::metadata(host.join("stderr.log")).map(|m| m.len()).unwrap_or(0),
-    );
+    let replay = crate::host::seen(&host);
     let cwd = PathBuf::from(&meta.cwd);
     let vars = run::base_vars(&p, meta.model.as_deref(), &cwd);
     let out = crate::host::collect(&host, &p, &vars, &meta, ctl, replay).await;
@@ -868,7 +889,32 @@ async fn run_one(
     let mut section = choice.args.clone();
     let mut vars: Vec<(String, String)> = vec![("task".into(), task.clone())];
     let mut env = std::collections::BTreeMap::new();
-    if p.needs_input.is_some() || p.team.is_some() {
+    // An ask that is a job: what `ask_with` adds for one that isn't.
+    let led = crate::named::is_ask(&task).then(|| crate::jobs::Led::load(&app, &task));
+    let team = led.as_ref().and_then(|_| crate::named::team_of(&app, &task)).filter(|_| p.agents.as_ref().is_some_and(|s| !s.team.is_empty()));
+    if let Some(led) = &led {
+        let asks = p.needs_input.as_ref().filter(|_| led.questions);
+        if team.is_some() || asks.is_some() {
+            match write_mcp_config(&app, &p, &task, &dir) {
+                Ok((f, url, key)) => vars.extend([("relay_mcp_config".to_string(), f.to_string_lossy().into()), ("relay_mcp_url".into(), url), ("relay_key".into(), key)]),
+                Err(e) => return Outcome::fail(FailKind::Config, format!("can't write the job's MCP config: {e:#}")),
+            }
+        }
+        section.extend(asks.iter().flat_map(|ni| ni.args.iter().cloned()));
+        match (&team, &p.agents, led.agents) {
+            (Some(team), Some(sec), _) => {
+                team.runs_on(&p.name, t.model.clone().or_else(|| p.default_model()).as_deref());
+                env = sec.apply(1, false).1;
+                section.extend(sec.off.iter().chain(&sec.team).cloned());
+            }
+            (None, Some(sec), Some(n)) => {
+                let (args, e) = sec.apply(n.min(crate::tools::MOST_AGENTS), choice.mode == Some(Mode::Readonly));
+                section.extend(args);
+                env = e;
+            }
+            _ => {}
+        }
+    } else if p.needs_input.is_some() || p.team.is_some() {
         match write_mcp_config(&app, &p, &task, &dir) {
             Ok((f, url, key)) => {
                 vars.push(("relay_mcp_config".into(), f.to_string_lossy().into()));
@@ -914,6 +960,7 @@ async fn run_one(
         }
     }
     let prompt = match app.db.task_get(&task).ok().flatten() {
+        _ if led.is_some() => team.map(|t| t.brief(&app)).unwrap_or_default() + &prompt,
         Some(row) if n == 1 => crate::team::with_first_messages(&app, &row, &p, crate::team::intro(&app, &row, &p, &prompt)),
         _ => prompt,
     };
@@ -984,6 +1031,11 @@ pub fn notice(app: &App, task: &str, state: &str, answer: Option<String>, error:
 
 /// Mark tasks left active by a previous run as failed (their processes died with it).
 pub async fn on_start(app: &Arc<App>) {
+    // The teams of jobs first: their agents, picked up below, belong to them.
+    let jobs: Vec<TaskRow> = ACTIVE.iter().flat_map(|s| app.db.task_list(Some(s), 10_000).unwrap_or_default()).filter(|r| crate::named::is_ask(&r.id)).collect();
+    for r in &jobs {
+        crate::named::back(app, &r.id);
+    }
     for st in ACTIVE {
         let Ok(rows) = app.db.task_list(Some(st), 10_000) else { continue };
         for r in rows {
@@ -994,8 +1046,8 @@ pub async fn on_start(app: &Arc<App>) {
                 continue;
             };
             let host = app.paths.task_dir(&r.id).join(format!("turn-{}", last.n)).join("host");
-            // One of an ask's agents: the ask ended with the old Relay, so this ends too.
-            if r.parent.as_deref().is_some_and(crate::named::is_ask) {
+            // One of an ask's agents, and not of a job's: the ask ended with the old Relay, so this ends too.
+            if r.parent.as_deref().is_some_and(crate::named::is_ask) && crate::named::team_of(app, &r.id).is_none() {
                 app.ext.live(&r.id).cancel.cancel();
                 if !crate::host::resumable(&host) {
                     let _ = app.db.turn_set(&r.id, last.n, "state", Some("cancelled"));
@@ -1022,6 +1074,12 @@ pub async fn on_start(app: &Arc<App>) {
             }
         }
     }
+    // A job whose lead is gone is over, agents and all.
+    for r in jobs.iter().filter(|r| app.db.task_get(&r.id).ok().flatten().is_none_or(|r| !ACTIVE.contains(&r.state.as_str()))) {
+        crate::named::over(app, &r.id);
+    }
+    crate::named::back_to_work(app);
+    crate::cleanup::start(app.clone());
     crate::extras::start_scheduler(app.clone());
 }
 
@@ -1044,8 +1102,9 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
         let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "allow (team tool)", "relay");
         return json!({"behavior": "allow", "updatedInput": input});
     }
-    // One of an ask's agents: nobody is there to answer.
-    if crate::named::team_of(app, task).is_some() {
+    // Part of an ask whose caller doesn't answer.
+    let part = crate::named::questions(app, task);
+    if part == Some(false) {
         let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "deny (nobody to ask)", "relay");
         return json!({"behavior": "deny", "message": "Not allowed, and nobody can be asked. Do without it, and say in your report what you couldn't do."});
     }
@@ -1060,6 +1119,9 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
     }
     let (tx, rx) = oneshot::channel();
     let question = json!({"tool": tool, "input": input, "asked_at": crate::db::now()});
+    if part.is_some() {
+        crate::named::tell_question(app, task, Some(&json!({"tool": tool, "input": question["input"]})));
+    }
     app.ext.pending.lock().unwrap().insert(task.to_string(), Pending { question, tx });
     app.set_state(task, "needs_input");
     let preview: String = format!("{tool}: {input_s}").chars().take(160).collect();
@@ -1076,6 +1138,9 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
     live.extend.send_modify(|d| *d += started.elapsed());
     let (ans, by, done) = answer.unwrap_or_else(|| ("deny".into(), format!("timeout after {timeout}s"), None));
     let _ = app.db.decision_log(task, Some(tool), Some(&input_s), &ans, &by);
+    if part.is_some() {
+        crate::named::tell_question(app, task, None);
+    }
     if app.db.task_get(task).ok().flatten().is_some_and(|r| r.state == "needs_input") {
         app.set_state(task, "running");
     }

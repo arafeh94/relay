@@ -585,6 +585,11 @@ impl Parser {
 
     /// Feed one stdout line (with or without its newline). Returns true on the
     /// `done` event. `log`/`on_session` may be None (e.g. replaying old output).
+    /// Its CLI takes a line that stops one of its agents.
+    pub fn can_stop_agents(&mut self, yes: bool) {
+        self.st.agents.stoppable = yes;
+    }
+
     pub fn feed(&mut self, text: &str, log: Option<&LogSink>, on_session: Option<&Arc<dyn Fn(&str) + Send + Sync>>) -> bool {
         let emit = |stream: &str, t: &str| {
             if let Some(l) = log {
@@ -873,7 +878,7 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
     });
 
     let mut parser = Parser::new(&p, req.structured_spec.as_deref());
-    parser.st.agents.stoppable = stoppable;
+    parser.can_stop_agents(stoppable);
     let mut close_tx = Some(close_tx);
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();

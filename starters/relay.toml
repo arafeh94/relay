@@ -3,4 +3,5 @@ default_route = "quick"
 needs_input_timeout_s = 600
 auto_compact_pct = 80
 notify = true
+keep_days = 30
 summary_route = "quick"
