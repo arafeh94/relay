@@ -1,5 +1,9 @@
 //! `relay stdio`: a thin stdio MCP shim that forwards every JSON-RPC message
 //! to the service over HTTP (and starts the service if it isn't running).
+//!
+//! An agent's CLI started by Relay runs it too (RELAY_AGENT_URL and _KEY say
+//! where and as whom): then it never starts the service, but waits for it when
+//! it's away, so the agent doesn't notice a restart.
 
 use crate::paths::Paths;
 use anyhow::{Context, Result, bail};
@@ -84,23 +88,37 @@ struct Conn {
     /// The client's initialize request, replayed when the service forgot the session.
     init: Arc<Mutex<Option<Value>>>,
     tx: mpsc::UnboundedSender<String>,
+    /// How long to wait for a service that's away.
+    patience: Duration,
 }
 
+/// How long an agent waits for the service to be back.
+const AWAY: Duration = Duration::from_secs(600);
+
 pub async fn run(paths: Paths) -> Result<()> {
-    let base = format!("http://127.0.0.1:{}", port(&paths));
-    let key = std::fs::read_to_string(paths.stdio_key())
-        .map(|s| s.trim().to_string())
-        .with_context(|| format!("no stdio key at {} (run: relay install)", paths.stdio_key().display()))?;
-    ensure_service(&base).await?;
+    let of_agent = std::env::var("RELAY_AGENT_URL").ok().zip(std::env::var("RELAY_AGENT_KEY").ok()).filter(|(u, k)| !u.is_empty() && !k.is_empty());
+    let patience = if of_agent.is_some() { AWAY } else { Duration::ZERO };
+    let (url, key) = match of_agent {
+        Some(a) => a,
+        None => {
+            let base = format!("http://127.0.0.1:{}", port(&paths));
+            let key = std::fs::read_to_string(paths.stdio_key())
+                .map(|s| s.trim().to_string())
+                .with_context(|| format!("no stdio key at {} (run: relay install)", paths.stdio_key().display()))?;
+            ensure_service(&base).await?;
+            (format!("{base}/mcp"), key)
+        }
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let conn = Conn {
         client: reqwest::Client::new(),
-        url: format!("{base}/mcp"),
+        url,
         key,
         session: Arc::new(Mutex::new(None)),
         proto: Arc::new(Mutex::new(None)),
         init: Arc::new(Mutex::new(None)),
         tx,
+        patience,
     };
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
@@ -184,41 +202,82 @@ async fn reconnect(conn: &Conn) -> bool {
     true
 }
 
+/// As `post`, waiting for a service that isn't there. A message that may have arrived isn't sent twice.
+async fn post_patiently(conn: &Conn, msg: &Value) -> reqwest::Result<reqwest::Response> {
+    let until = tokio::time::Instant::now() + conn.patience;
+    loop {
+        match post(conn, msg).await {
+            Err(e) if e.is_connect() && tokio::time::Instant::now() < until => tokio::time::sleep(Duration::from_millis(500)).await,
+            r => return r,
+        }
+    }
+}
+
+/// What to send when the service went away before it answered `msg`; None: it can't be sent again.
+fn once_more(msg: &Value) -> Option<Value> {
+    if msg.get("method")?.as_str()? != "tools/call" {
+        return Some(msg.clone());
+    }
+    let mut again = msg.clone();
+    match msg.pointer("/params/name")?.as_str()? {
+        // The parts are handed out: without any, it waits for their reports.
+        "assign" => again["params"]["arguments"] = json!({}),
+        "approve" | "team" | "whoami" => {}
+        _ => return None,
+    }
+    Some(again)
+}
+
 async fn forward(conn: &Conn, msg: Value) {
+    let mut msg = msg;
+    while let Some(lost) = forward_once(conn, &msg).await {
+        // The service went away while it worked on this one.
+        match once_more(&msg).filter(|_| !conn.patience.is_zero()) {
+            Some(again) => msg = again,
+            None => {
+                if let Some(id) = msg.get("id") {
+                    let _ = conn.tx.send(rpc_error(id, &format!("the connection to Relay was lost before it answered ({lost}); this may or may not have been done")));
+                }
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Some(why): the connection was lost before the answer was in.
+async fn forward_once(conn: &Conn, msg: &Value) -> Option<String> {
     let id = msg.get("id").cloned();
     let tx = &conn.tx;
     let is_init = msg.get("method").and_then(|m| m.as_str()) == Some("initialize");
-    let mut resp = match post(conn, &msg).await {
+    let mut resp = match post_patiently(conn, msg).await {
         Ok(r) => r,
+        Err(e) if !e.is_connect() && id.is_some() => return Some(e.to_string()),
         Err(e) => {
             if let Some(id) = id {
                 let _ = tx.send(rpc_error(&id, &format!("relay service unreachable: {e}")));
             }
-            return;
+            return None;
         }
     };
     if resp.status().as_u16() == 404 && !is_init && reconnect(conn).await {
-        match post(conn, &msg).await {
+        match post(conn, msg).await {
             Ok(r) => resp = r,
-            Err(e) => {
-                if let Some(id) = id {
-                    let _ = tx.send(rpc_error(&id, &format!("relay service unreachable: {e}")));
-                }
-                return;
-            }
+            Err(e) if id.is_some() => return Some(e.to_string()),
+            Err(_) => return None,
         }
     }
     let status = resp.status();
     let ctype = resp.headers().get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
     if status.as_u16() == 202 {
-        return;
+        return None;
     }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         if let Some(id) = id {
             let _ = tx.send(rpc_error(&id, &format!("relay: HTTP {status}: {}", body.trim())));
         }
-        return;
+        return None;
     }
     let proto = &conn.proto;
     let note_version = |v: &Value| {
@@ -233,6 +292,7 @@ async fn forward(conn: &Conn, msg: Value) {
         // network chunks (streamed non-ASCII text) stays intact.
         let mut buf: Vec<u8> = Vec::new();
         let mut data = String::new();
+        let mut answered = false;
         while let Some(Ok(chunk)) = stream.next().await {
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
@@ -242,6 +302,7 @@ async fn forward(conn: &Conn, msg: Value) {
                     if !data.is_empty() {
                         if let Ok(v) = serde_json::from_str::<Value>(&data) {
                             note_version(&v);
+                            answered |= id.is_some() && v.get("id") == id.as_ref();
                         }
                         let _ = tx.send(std::mem::take(&mut data));
                     }
@@ -253,17 +314,23 @@ async fn forward(conn: &Conn, msg: Value) {
                 }
             }
         }
-        if !data.is_empty() {
+        // Cut off inside a message: what came of it is no JSON.
+        if let Ok(v) = serde_json::from_str::<Value>(&data) {
+            answered |= id.is_some() && v.get("id") == id.as_ref();
             let _ = tx.send(data);
+        }
+        if id.is_some() && !answered {
+            return Some("the stream ended".into());
         }
     } else {
         let body = resp.text().await.unwrap_or_default();
         if body.trim().is_empty() {
-            return;
+            return None;
         }
         if let Ok(v) = serde_json::from_str::<Value>(&body) {
             note_version(&v);
             let _ = tx.send(v.to_string());
         }
     }
+    None
 }

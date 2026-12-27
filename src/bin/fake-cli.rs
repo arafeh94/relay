@@ -298,8 +298,8 @@ fn tool_text(v: &Value) -> String {
 fn mcp_call(config: &str, tool: &str, args: Value) -> Result<Value, String> {
     let cfg: Value = serde_json::from_str(&std::fs::read_to_string(config).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let srv = &cfg["mcpServers"]["relay"];
-    let url = srv["url"].as_str().ok_or("no url")?.to_string();
-    let auth = srv["headers"]["Authorization"].as_str().ok_or("no auth")?.to_string();
+    let (url, key) = relay::client::of_config(srv).ok_or("no url or key")?;
+    let auth = format!("Bearer {key}");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async move {
         let c = reqwest::Client::new();

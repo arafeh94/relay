@@ -17,6 +17,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Where an agent's connection file (`relay-mcp.json`) reaches Relay, and its key.
+pub fn of_config(srv: &Value) -> Option<(String, String)> {
+    let (url, key) = match srv["env"]["RELAY_AGENT_URL"].as_str() {
+        Some(u) => (u, srv["env"]["RELAY_AGENT_KEY"].as_str()?),
+        None => (srv["url"].as_str()?, srv["headers"]["Authorization"].as_str()?.trim_start_matches("Bearer ")),
+    };
+    Some((url.into(), key.into()))
+}
+
 /// Forwards `ask` stream text (progress notification messages) to whoever listens.
 #[derive(Clone, Default)]
 pub struct Handler {
@@ -59,8 +68,8 @@ impl Client {
         let text = std::fs::read_to_string(file).with_context(|| format!("can't read {} (it is there only while the agent's turn runs)", file.display()))?;
         let v: Value = serde_json::from_str(&text)?;
         let srv = &v["mcpServers"]["relay"];
-        let (Some(url), Some(auth)) = (srv["url"].as_str(), srv["headers"]["Authorization"].as_str()) else { bail!("{} is not an agent's file", file.display()) };
-        Self::connect_to(url.trim_end_matches("/mcp"), auth.trim_start_matches("Bearer ")).await
+        let Some((url, key)) = of_config(srv) else { bail!("{} is not an agent's file", file.display()) };
+        Self::connect_to(url.trim_end_matches("/mcp"), &key).await
     }
 
     /// Note a task this terminal started.

@@ -510,7 +510,14 @@ pub fn write_mcp_config(app: &App, p: &Provider, task: &str, dir: &std::path::Pa
     let port = *app.port.lock().unwrap();
     let base = p.relay_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
     let url = format!("{}/mcp", base.trim_end_matches('/'));
-    let cfg = json!({"mcpServers": {"relay": {"type": "http", "url": url, "headers": {"Authorization": format!("Bearer {key}")}}}});
+    // Through `relay stdio`: it holds on while the service restarts, where a CLI's own connection gives up after
+    // a few tries. A CLI elsewhere (relay_url: WSL, a container) can't run it.
+    let relay = if p.relay_url.is_none() {
+        json!({"type": "stdio", "command": crate::host::relay_exe(), "args": ["stdio"], "env": {"RELAY_AGENT_URL": url, "RELAY_AGENT_KEY": key}})
+    } else {
+        json!({"type": "http", "url": url, "headers": {"Authorization": format!("Bearer {key}")}})
+    };
+    let cfg = json!({"mcpServers": {"relay": relay}});
     let f = dir.join("relay-mcp.json");
     std::fs::write(&f, serde_json::to_string_pretty(&cfg)?)?;
     Ok((f, url, key))
