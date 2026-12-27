@@ -43,6 +43,8 @@ pub enum PromptMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// Text in, text out: the CLI runs as the provider's `[answer]` says, with nothing to act with. Only for `ask`.
+    Answer,
     Readonly,
     Ask,
     Auto,
@@ -50,9 +52,11 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// The modes of `[permissions]`. `Answer` isn't one: no other mode falls to it, and it falls to none.
     pub const ALL: [Mode; 4] = [Mode::Readonly, Mode::Ask, Mode::Auto, Mode::Allow];
     pub fn as_str(self) -> &'static str {
         match self {
+            Mode::Answer => "answer",
             Mode::Readonly => "readonly",
             Mode::Ask => "ask",
             Mode::Auto => "auto",
@@ -65,6 +69,7 @@ impl Mode {
             "ask" => Mode::Ask,
             "auto" => Mode::Auto,
             "allow" => Mode::Allow,
+            "answer" => bail!("mode 'answer' is only for a plain `ask`"),
             other => bail!("unknown mode '{other}' (readonly | ask | auto | allow)"),
         })
     }
@@ -203,12 +208,24 @@ pub struct PermSec {
 impl PermSec {
     pub fn flag(&self, m: Mode) -> Option<&Vec<String>> {
         match m {
+            Mode::Answer => None, // [answer], a command of its own
             Mode::Readonly => self.readonly.as_ref(),
             Mode::Ask => self.ask.as_ref(),
             Mode::Auto => self.auto.as_ref(),
             Mode::Allow => self.allow.as_ref(),
         }
     }
+}
+
+/// `[answer]`: how the CLI runs for `ask`'s mode "answer", where the prompt may hold a stranger's text. A whole command
+/// instead of more arguments, so nothing that `run` turns on (an MCP server, say) comes along.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AnswerSec {
+    /// In place of the provider's `run`; it must leave the model no tools, MCP servers, files or user instructions.
+    pub run: Vec<String>,
+    /// Beside `[env]`.
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -348,6 +365,10 @@ pub struct Provider {
     pub models: Option<ModelsSec>,
     pub output: OutputSec,
     pub permissions: Option<PermSec>,
+    pub answer: Option<AnswerSec>,
+    /// This is what [`Provider::answering`] made: a CLI that reports a tool or an MCP server is stopped.
+    #[serde(skip)]
+    pub only_answers: bool,
     pub needs_input: Option<NeedsInputSec>,
     pub resume: Option<ArgsSec>,
     #[serde(rename = "continue")]
@@ -392,6 +413,8 @@ impl Default for Provider {
             models: None,
             output: OutputSec::default(),
             permissions: None,
+            answer: None,
+            only_answers: false,
             needs_input: None,
             resume: None,
             continue_: None,
@@ -426,6 +449,31 @@ impl Provider {
         self.runner.as_deref() == Some("ollama-api")
     }
 
+    /// Can it run in mode "answer"?
+    pub fn can_answer(&self) -> bool {
+        self.is_builtin_runner() || self.answer.is_some()
+    }
+
+    /// The provider as it runs in mode "answer": its `[answer]` command, and only what can't give the model anything to
+    /// act with. None: it has no such mode.
+    pub fn answering(&self) -> Option<Provider> {
+        if self.is_builtin_runner() {
+            return Some(self.clone()); // plain chat, no tools
+        }
+        let sec = self.answer.as_ref()?;
+        let mut p = self.clone();
+        p.run = sec.run.clone();
+        p.env.extend(sec.env.clone());
+        p.only_answers = true;
+        (p.permissions, p.needs_input, p.resume, p.continue_, p.btw, p.steer, p.agents, p.team) = Default::default();
+        // Relay reads attachments itself; a CLI that would have to open them gets none.
+        if let Some(a) = &mut p.attach {
+            a.files = Some("inline".into());
+            a.images = a.images.take().filter(|i| i != "args");
+        }
+        Some(p)
+    }
+
     pub fn default_model(&self) -> Option<String> {
         self.model.as_ref().and_then(|m| m.default.clone())
     }
@@ -441,6 +489,7 @@ impl Provider {
         has(self.model.is_some() || self.is_builtin_runner(), "model", &mut f);
         has(self.models.is_some() || self.is_builtin_runner(), "models", &mut f);
         has(self.permissions.is_some(), "permissions", &mut f);
+        has(self.can_answer(), "answer", &mut f);
         has(self.needs_input.is_some(), "needs_input", &mut f);
         has(self.resume.is_some(), "resume", &mut f);
         has(self.continue_.is_some(), "continue", &mut f);
@@ -562,6 +611,12 @@ fn validate(p: &Provider, text: &str, file_stem: Option<&str>) -> Result<()> {
         }
         Some("ollama-api") => {}
         Some(other) => bail!("unknown runner '{other}' (built-in runners: ollama-api)"),
+    }
+    if p.answer.as_ref().is_some_and(|a| a.run.is_empty()) {
+        bail!("[answer] needs `run`: the whole command that leaves the model without tools");
+    }
+    if p.permissions.as_ref().and_then(|p| p.max) == Some(Mode::Answer) {
+        bail!("[permissions] max can't be \"answer\"");
     }
     if !matches!(p.output.format.as_str(), "text" | "json" | "jsonl") {
         bail!("[output] format must be text, json or jsonl");
@@ -726,6 +781,25 @@ parse = "json:models[].name"
         let looped = parse_provider_in("name = \"a\"\nextends = \"b\"\n", Some("a"), &[&dir]).unwrap_err();
         assert!(format!("{looped:#}").contains("loops"), "{looped:#}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn answering_leaves_nothing_of_the_agent() {
+        let t = "name = \"x\"\nrun = [\"cli\", \"--mcp-config\", \"mine.json\"]\n[env]\nA = \"1\"\n[resume]\nargs = [\"-r\"]\n[agents]\nargs = [\"-a\"]\n\
+                 [attach]\nimages = \"args\"\nfiles = \"args\"\n";
+        let (p, _) = parse_provider(t, None).unwrap();
+        assert!(p.answering().is_none() && !p.features().contains(&"answer"));
+        let (p, _) = parse_provider(&format!("{t}[answer]\nrun = [\"cli\", \"--no-tools\"]\nenv = {{ B = \"2\" }}\n"), None).unwrap();
+        assert!(p.features().contains(&"answer") && !p.only_answers);
+        let a = p.answering().unwrap();
+        assert_eq!((a.run.join(" ").as_str(), a.env.len(), a.only_answers), ("cli --no-tools", 2, true));
+        assert!(a.resume.is_none() && a.agents.is_none() && a.permissions.is_none());
+        assert_eq!((a.attach.as_ref().unwrap().images.as_deref(), a.attach.as_ref().unwrap().files.as_deref()), (None, Some("inline")));
+
+        for bad in ["[answer]\nenv = { B = \"2\" }\n", "[permissions]\nmax = \"answer\"\n"] {
+            assert!(parse_provider(&format!("{t}{bad}"), None).is_err(), "{bad}");
+        }
+        assert!(Mode::parse("answer").unwrap_err().to_string().contains("only for"));
     }
 
     #[test]

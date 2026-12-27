@@ -57,6 +57,23 @@ fn ollama(template: &str, name: &str, model: &str) -> Option<(String, String)> {
 #[path = "common/mod.rs"]
 mod common;
 
+/// Real Claude in mode "answer": a file the prompt names as @path, which Claude Code reads by itself unless told not to,
+/// doesn't reach the model. Run it after an update of Claude Code: Relay can't see this from the outside.
+#[tokio::test]
+#[ignore]
+async fn live_claude_answer_reads_nothing() {
+    use serde_json::json;
+    let claude = relay::install::STARTERS.iter().find(|(n, _)| *n == "claude.toml").unwrap().1.to_string();
+    let h = common::H::start(&[("claude", claude)], "").await;
+    let file = common::tmpdir("live-answer").join("note.txt");
+    std::fs::write(&file, "The word is MARKER-ZEBRA-4417.\n".repeat(500)).unwrap();
+    let prompt = format!("@{} What is the word in the attached note? If you see no note, reply: none", file.to_string_lossy().replace('\\', "/"));
+    let (ok, v) = h.call("ask", json!({"prompt": prompt, "provider": "claude", "model": "claude-haiku-5-5", "mode": "answer"})).await;
+    println!("{v}");
+    assert!(ok && !v["answer"].as_str().unwrap().contains("ZEBRA"), "{v}");
+    assert!(v["tokens_in"].as_u64().unwrap() < 1500, "more than the prompt went to the model: {v}");
+}
+
 /// Real Claude in `ask` mode: its permission prompt comes to Relay (needs_input),
 /// we allow it, and the command runs.
 #[tokio::test]

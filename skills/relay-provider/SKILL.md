@@ -71,6 +71,8 @@ version = ["my-cli", "--version"]
               done = "type=result"            # stdin-jsonl: Relay closes stdin on this event
 [permissions] max = "auto"                    # ceiling: ask | auto | allow
               readonly = [...]  ask = [...]  auto = [...]  allow = [...]
+[answer]      run = [...]                     # whole command for ask's mode "answer": no tools, MCP servers, files or
+              env = { ... }                   # user instructions. Leave out unless the CLI can really do that (check it)
 [needs_input] mode = "permission-prompt-tool"
               args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
 [resume]      args = ["--resume", "{session}"]

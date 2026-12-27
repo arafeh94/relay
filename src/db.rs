@@ -26,7 +26,7 @@ pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
 #[derive(Debug, Clone)]
 pub struct KeyRow {
     pub name: String,
-    pub kind: String, // client | task
+    pub kind: String, // client | answer (may only ask in mode "answer") | task
     pub task_id: Option<String>,
 }
 
@@ -119,13 +119,13 @@ impl Db {
     }
     pub fn list_keys(&self) -> Result<Vec<(String, String, String)>> {
         self.with(|c| {
-            let mut s = c.prepare("SELECT name, kind, created FROM keys WHERE revoked = 0 AND kind = 'client' ORDER BY id")?;
+            let mut s = c.prepare("SELECT name, kind, created FROM keys WHERE revoked = 0 AND kind != 'task' ORDER BY id")?;
             let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect()
         })
     }
     pub fn revoke_client_key(&self, name: &str) -> Result<usize> {
-        self.with(|c| c.execute("UPDATE keys SET revoked = 1 WHERE name = ?1 AND kind = 'client'", params![name]))
+        self.with(|c| c.execute("UPDATE keys SET revoked = 1 WHERE name = ?1 AND kind != 'task'", params![name]))
     }
 
     // ---- bench ----

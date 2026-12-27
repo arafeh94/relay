@@ -5,6 +5,7 @@
 //!   --stdin                 read the prompt from stdin (plain text)
 //!   --stdin-jsonl           read stream-json user messages from stdin; exit on EOF
 //!   --model M, --resume S, --mode X   echoed back
+//!   --init-tool T, --init-mcp S   what it says it has when it starts (jsonl)
 //!   auth [out]              print {"loggedIn": ...}
 //!   models                  print a model list
 //! Prompt keywords: LIMIT, FAIL, SLOW, TOOL, TOOL_THEN_FAIL, EDIT:<file>,
@@ -202,7 +203,9 @@ fn main() {
     }
 
     // jsonl: Claude-like stream-json
-    out(json!({"type": "system", "subtype": "init", "session_id": session, "model": model}));
+    let servers: Vec<Value> = val("--init-mcp").map(|s| json!({"name": s, "status": "connected"})).into_iter().collect();
+    let tools: Vec<String> = val("--init-tool").into_iter().collect();
+    out(json!({"type": "system", "subtype": "init", "session_id": session, "model": model, "tools": tools, "mcp_servers": servers}));
     out(json!({"type": "stream_event", "session_id": session, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "thinking about it. "}}}));
     if let Some(i) = own.find("HOLD:") {
         let n: u64 = own[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(1);

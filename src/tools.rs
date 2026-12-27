@@ -102,7 +102,11 @@ pub struct AskArgs {
     pub route: Option<String>,
     /// Working directory (default: an empty scratch folder).
     pub cwd: Option<String>,
-    /// readonly | ask | auto | allow. Default: the provider's auto, else allow.
+    /// answer | readonly | ask | auto | allow. Default: the provider's auto,
+    /// else allow. "answer" is for text you don't trust: the model has no
+    /// tools, files, MCP servers or user instructions and can only write text
+    /// back. Needs a provider with the feature "answer"; without `cwd`,
+    /// `session`, `btw`, `agents`, `team`, `questions`, `isolate` and `job`.
     pub mode: Option<String>,
     /// Images or files to include.
     pub attachments: Option<Vec<Attachment>>,
@@ -155,6 +159,43 @@ pub struct AskArgs {
     /// started twice: the call goes on with it, from its start, as `follow`
     /// does. Not with `btw`.
     pub job: Option<String>,
+}
+
+impl AskArgs {
+    /// Its mode; for "answer", also that nothing else in it would give the model more than its prompt.
+    fn checked_mode(&self) -> Result<Option<Mode>, String> {
+        if !self.mode.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case(Mode::Answer.as_str())) {
+            return parse_mode(self.mode.as_deref());
+        }
+        let yes = |b: Option<bool>| b == Some(true);
+        let more = [
+            ("cwd", self.cwd.is_some()),
+            ("session", self.session.is_some()),
+            ("btw", self.btw.is_some()),
+            ("agents", self.agents.is_some_and(|n| n > 0)),
+            ("team", self.team.as_ref().is_some_and(|t| !t.is_empty())),
+            ("questions", yes(self.questions)),
+            ("isolate", yes(self.isolate)),
+            ("job", self.job.is_some()),
+        ];
+        match more.iter().find(|(_, given)| *given) {
+            Some((name, _)) => Err(format!("mode \"answer\" can't be used with `{name}`")),
+            None => Ok(Some(Mode::Answer)),
+        }
+    }
+
+    /// What a key that may only ask in mode "answer" can ask: that mode is its default and its only one, and the files
+    /// an attachment names on this PC aren't its to read.
+    fn answer_only(mut self) -> Result<AskArgs, String> {
+        self.mode.get_or_insert_with(|| Mode::Answer.as_str().into());
+        if self.checked_mode()? != Some(Mode::Answer) {
+            return Err("this key may only ask in mode \"answer\"".into());
+        }
+        if self.attachments.as_ref().is_some_and(|a| !a.is_empty()) {
+            return Err("this key can't attach files of this PC".into());
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -300,6 +341,15 @@ impl Progress {
 }
 
 impl RelayServer {
+    /// The only tools this caller has; None: all of them.
+    fn only(&self, ctx: &RequestContext<RoleServer>) -> Option<&'static [&'static str]> {
+        if self.key_only_answers(ctx) { Some(&["ask"]) } else { crate::named::tools_for(&self.app, ctx.extensions.get::<Parts>()) }
+    }
+
+    fn key_only_answers(&self, ctx: &RequestContext<RoleServer>) -> bool {
+        ctx.extensions.get::<Parts>().and_then(caller).is_some_and(|c| c.only_answers())
+    }
+
     fn has_agents(&self, provider: &str) -> bool {
         self.app.config().providers.get(provider).is_some_and(|p| p.agents.is_some())
     }
@@ -370,7 +420,7 @@ impl RelayServer {
     pub async fn ask_with(&self, a: AskArgs, live: run::Live) -> Result<(ExecResult, Option<Value>), String> {
         let _asking = Asking::new(&self.app, a.provider.as_deref().or(a.route.as_deref()), live.by.as_deref());
         let cfg = self.app.config();
-        let mode = parse_mode(a.mode.as_deref())?;
+        let mode = a.checked_mode()?;
         let cwd = match &a.cwd {
             Some(c) => {
                 let p = std::path::PathBuf::from(c);
@@ -396,7 +446,11 @@ impl RelayServer {
         }
         let prep = crate::features::Prepared::new(a.attachments.clone().unwrap_or_default(), a.schema.clone())?;
         let (targets, skips, direct) = self.app.targets(&cfg, a.provider.as_deref(), a.model.as_deref(), a.route.as_deref()).await?;
-        let prompt = a.prompt.clone();
+        let mut prompt = a.prompt.clone();
+        // Not a command to the CLI, whatever the text begins with.
+        if mode == Some(Mode::Answer) && prompt.starts_with('/') {
+            prompt.insert(0, '\n');
+        }
         let this = self.clone();
         let prep = Arc::new(prep);
         let prep2 = prep.clone();
@@ -550,8 +604,10 @@ impl RelayServer {
         to_json(futures::future::join_all(futs).await)
     }
 
-    #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given. Returns the answer, the model used, and which providers were skipped and why.")]
+    #[tool(description = "One-shot question to a provider or route, with fallback. Runs in the default mode (provider's auto, else allow) unless `mode` is given; mode \"answer\" for text you don't trust. Returns the answer, the model used, and which providers were skipped and why.")]
     async fn ask(&self, Parameters(a): Parameters<AskArgs>, Extension(parts): Extension<Parts>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
+        let a = if caller(&parts).is_some_and(|c| c.only_answers()) { a.answer_only()? } else { a };
+        a.checked_mode()?;
         let wanted = a.agents.map(|n| n.min(MOST_AGENTS));
         let events = a.events == Some(true);
         let progress = Progress::new(a.stream == Some(true), events, &ctx);
@@ -647,15 +703,16 @@ impl RelayServer {
 impl ServerHandler for RelayServer {
     /// The agents of an ask, and the model that leads them, get only what is for them: every tool costs them context.
     async fn list_tools(&self, _: Option<rmcp::model::PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        let only = crate::named::tools_for(&self.app, ctx.extensions.get::<Parts>());
+        let only = self.only(&ctx);
         let mut tools = self.tool_router.list_all();
         tools.retain(|t| only.map_or(t.name != "assign", |o| o.contains(&t.name.as_ref())));
         Ok(rmcp::model::ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(&self, req: rmcp::model::CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        if crate::named::tools_for(&self.app, ctx.extensions.get::<Parts>()).is_some_and(|o| !o.contains(&req.name.as_ref())) {
-            return Err(rmcp::ErrorData::invalid_params(format!("{} is not for an agent of an ask", req.name), None));
+        if self.only(&ctx).is_some_and(|o| !o.contains(&req.name.as_ref())) {
+            let whom = if self.key_only_answers(&ctx) { "this key: it may only ask" } else { "an agent of an ask" };
+            return Err(rmcp::ErrorData::invalid_params(format!("{} is not for {whom}", req.name), None));
         }
         self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(self, req, ctx)).await
     }

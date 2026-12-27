@@ -14,7 +14,11 @@ pub struct ModeChoice {
 ///   a provider with no permission system just runs.
 /// - A requested mode: min(requested, max), then the next stricter flag the
 ///   provider has; never a looser one.
+/// - "answer" is a command of its own (`[answer]`), with no other mode in its place.
 pub fn resolve(p: &Provider, requested: Option<Mode>) -> Result<ModeChoice, String> {
+    if requested == Some(Mode::Answer) {
+        return if p.can_answer() { Ok(ModeChoice { mode: requested, args: vec![] }) } else { Err(format!("no_answer_mode: {} has no [answer] section", p.name)) };
+    }
     if p.is_builtin_runner() {
         // No tools: every mode is satisfied.
         return Ok(ModeChoice { mode: requested, args: vec![] });
@@ -78,8 +82,22 @@ mod tests {
     }
 
     #[test]
+    fn answer_is_never_another_mode() {
+        let mut p = prov(Some(PermSec { max: Some(Mode::Allow), readonly: v("ro"), ask: v("ask"), auto: v("auto"), allow: v("allow") }));
+        assert!(resolve(&p, Some(Mode::Answer)).unwrap_err().starts_with("no_answer_mode: p"));
+        assert!(resolve(&prov(None), Some(Mode::Answer)).is_err());
+        p.answer = Some(crate::provider::AnswerSec { run: vec!["x".into()], ..Default::default() });
+        assert_eq!(resolve(&p, Some(Mode::Answer)).unwrap(), ModeChoice { mode: Some(Mode::Answer), args: vec![] });
+        // The other modes are as they were, also where one is missing.
+        assert_eq!(resolve(&p, None).unwrap().args, vec!["auto"]);
+        p.permissions.as_mut().unwrap().readonly = None;
+        assert!(resolve(&p, Some(Mode::Readonly)).unwrap_err().starts_with("no_readonly_mode"));
+    }
+
+    #[test]
     fn builtin_runner_fits_every_mode() {
         let p = Provider { name: "o".into(), runner: Some("ollama-api".into()), ..Default::default() };
         assert!(resolve(&p, Some(Mode::Readonly)).is_ok());
+        assert!(resolve(&p, Some(Mode::Answer)).is_ok());
     }
 }

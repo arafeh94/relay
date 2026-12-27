@@ -126,7 +126,7 @@ Relay only listens on this PC, and only while it runs (it starts at login;
 | Way | How | Key |
 |---|---|---|
 | stdio | starts `%LOCALAPPDATA%\Relay\bin\relay.cmd stdio` | none needed: it reads `stdio.key`. All stdio clients show as `stdio` (`whoami`) |
-| HTTP | `http://127.0.0.1:4791/mcp` with `Authorization: Bearer <key>` | its own: `relay mcp-config --name <n>` (prints the config) or `relay key add <n>`; `relay key list`, `relay key remove <n>` |
+| HTTP | `http://127.0.0.1:4791/mcp` with `Authorization: Bearer <key>` | its own: `relay mcp-config --name <n>` (prints the config) or `relay key add <n>` (`--answer-only`: see [Answer only](#answer-only)); `relay key list`, `relay key remove <n>` |
 
 **Claude Code** already has Relay in every project (`install` adds it at user
 scope).
@@ -176,6 +176,31 @@ asyncio.run(main())
 
 Without a key, start `relay.cmd stdio` with the library's stdio client
 instead. To hear when a task ends without polling, read `GET /events` (below).
+
+## Answer only
+
+`ask` with `mode: "answer"` is for a prompt that holds text you don't trust, like a message somebody sent. The model gets
+the prompt and writes text back; it has no tools, files, MCP servers, connectors, web, agents or skills, and doesn't see
+your CLAUDE.md, memory, hooks or settings.
+
+It runs only where the provider's file has an `[answer]` section: a whole command of its own, used in place of `run`, so
+nothing added to `run` comes along. `providers` lists "answer" among the features of those that have it: `claude`,
+`claude-ollama` and plain Ollama models. Any other provider refuses with `no_answer_mode` before its CLI is started, a
+route skips it, and nothing falls back to another mode. If Claude Code still reports a tool or an MCP server when it
+starts, Relay stops it and gives no answer (`not_answer_only`).
+
+`relay install` keeps the provider files you have: a `claude.toml` from before this mode needs the `[answer]` section
+from [`starters/claude.toml`](starters/claude.toml) added by hand.
+
+Relay reads `attachments` itself and hands over text and pictures, so they work too. `cwd`, `session`, `btw`, `agents`,
+`team`, `questions`, `isolate` and `job` are refused with this mode. The model can still be talked into a wrong or odd
+answer: treat what it writes as text, never as a command.
+
+Relay can't see a file that Claude Code itself adds to a prompt (`@path`; `[answer]` turns that off). After an update of
+Claude Code check that it still does: `cargo test -- --ignored live_claude_answer`.
+
+**A key for it:** `relay key add <name> --answer-only`. It may call `ask` in this mode (its default) and nothing else: no
+other tool or mode, no `/events` or `/admin`, and no `attachments`, which would name any file on this PC.
 
 ## Carrying on an ask
 
@@ -346,7 +371,8 @@ Routes (`routes.toml`) are fallback chains: `provider[:model-glob]`.
 
 ```
 relay serve | stdio | install | uninstall [--purge] | restart [--wait|--force]
-relay key add|list|remove <name>      relay secret set <target>
+relay key add|list|remove <name>      relay key add <name> --answer-only
+relay secret set <target>
 relay test <provider>                 relay mcp-config
 relay --version                       # "relay 0.2.0 (rust)"
 ```

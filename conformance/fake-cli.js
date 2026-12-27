@@ -336,7 +336,7 @@ async function main() {
       /* drain until stdin closes */
     }
   };
-  out({ model, session_id: session, subtype: 'init', type: 'system' });
+  out({ mcp_servers: [], model, session_id: session, subtype: 'init', tools: val('--init-tool') ? [val('--init-tool')] : [], type: 'system' });
   out({ event: { delta: { text: 'thinking about it. ', type: 'text_delta' }, type: 'content_block_delta' }, session_id: session, type: 'stream_event' });
   const hold = numAfter(own, 'HOLD:');
   if (hold !== null) await sleep(hold * 1000);

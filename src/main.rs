@@ -29,7 +29,7 @@ struct TargetArgs {
     /// Named fallback chain from routes.toml
     #[arg(short, long, conflicts_with = "provider")]
     route: Option<String>,
-    /// readonly | ask | auto | allow
+    /// readonly | ask | auto | allow; for `ask` also answer (no tools at all)
     #[arg(long)]
     mode: Option<String>,
 }
@@ -240,7 +240,12 @@ enum TeamCmd {
 #[derive(Subcommand)]
 enum KeyCmd {
     /// Create a client key (printed once)
-    Add { name: String },
+    Add {
+        name: String,
+        /// It may only `ask` in mode "answer" (no tools, no files): for apps that pass on other people's text
+        #[arg(long)]
+        answer_only: bool,
+    },
     /// List client keys
     List,
     /// Revoke a client key by name
@@ -421,15 +426,15 @@ async fn main() -> Result<()> {
             paths.ensure()?;
             let db = relay::db::Db::open(&paths.db())?;
             match cmd {
-                KeyCmd::Add { name } => {
+                KeyCmd::Add { name, answer_only } => {
                     let key = relay::install::new_key();
-                    db.add_key(&name, &key, "client", None)?;
+                    db.add_key(&name, &key, if answer_only { relay::server::ANSWER_KEY } else { "client" }, None)?;
                     println!("{key}");
                     eprintln!("(shown once; use it as: Authorization: Bearer <key>)");
                 }
                 KeyCmd::List => {
-                    for (n, _, created) in db.list_keys()? {
-                        println!("{n}\t{created}");
+                    for (n, kind, created) in db.list_keys()? {
+                        println!("{n}\t{created}{}", if kind == relay::server::ANSWER_KEY { "\tanswer only" } else { "" });
                     }
                 }
                 KeyCmd::Remove { name } => println!("revoked {}", db.revoke_client_key(&name)?),

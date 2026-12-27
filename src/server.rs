@@ -20,8 +20,17 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct Caller {
     pub name: String,
-    pub kind: String, // client | task
+    pub kind: String, // client | answer | task
     pub task_id: Option<String>,
+}
+
+/// The kind of a key made with `relay key add --answer-only`: `ask` in mode "answer", nothing else.
+pub const ANSWER_KEY: &str = "answer";
+
+impl Caller {
+    pub fn only_answers(&self) -> bool {
+        self.kind == ANSWER_KEY
+    }
 }
 
 fn bearer(req: &Request) -> Option<String> {
@@ -51,6 +60,10 @@ async fn auth(State((app, cb)): State<(Arc<App>, CallbackHosts)>, mut req: Reque
     let host_only = host.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or(host.clone());
     if cb.0.iter().any(|h| *h == host_only || *h == host) && row.kind != "task" {
         return (StatusCode::FORBIDDEN, "only per-task keys are accepted on a relay_url address").into_response();
+    }
+    // Named, not the ones left out: a new address is closed to these keys too.
+    if row.kind == ANSWER_KEY && req.uri().path().trim_end_matches('/') != "/mcp" {
+        return (StatusCode::FORBIDDEN, "this key may only ask (mode \"answer\")").into_response();
     }
     req.extensions_mut().insert(Caller { name: row.name, kind: row.kind, task_id: row.task_id });
     next.run(req).await

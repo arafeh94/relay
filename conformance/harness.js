@@ -246,8 +246,8 @@ export function runCli(home, args, { env = {}, input, timeout = 60_000 } = {}) {
 }
 
 /** `relay key add <name>`: the key is the first line on stdout. */
-export function addKey(home, name = 'test') {
-  const r = runCli(home, ['key', 'add', name]);
+export function addKey(home, name = 'test', flags = []) {
+  const r = runCli(home, ['key', 'add', name, ...flags]);
   const key = r.stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
   if (r.status !== 0 || !key) throw new Error(`key add failed (${r.status}): ${r.stderr}`);
   return key;

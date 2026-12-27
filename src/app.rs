@@ -419,6 +419,17 @@ impl App {
         for t in &targets {
             let p = &t.provider;
             let bm = t.bench_model();
+            // First of all: a provider without the asked mode isn't started for anything.
+            let choice = match perms::resolve(p, mode) {
+                Ok(c) => c,
+                Err(e) => {
+                    if direct {
+                        return Err(e);
+                    }
+                    skipped.push(Skip { target: t.label(), reason: e });
+                    continue;
+                }
+            };
             if let Some(b) = self.bench_active(&p.name, &bm) {
                 if direct {
                     note = Some(format!("{} was benched until {} ({}); ran anyway because it was named", t.label(), b.until, b.reason));
@@ -434,17 +445,11 @@ impl App {
                 skipped.push(Skip { target: t.label(), reason: format!("unreachable: {reason}") });
                 continue;
             }
-            let choice = match perms::resolve(p, mode) {
-                Ok(c) => c,
-                Err(e) => {
-                    if direct {
-                        return Err(e);
-                    }
-                    skipped.push(Skip { target: t.label(), reason: e });
-                    continue;
-                }
-            };
-            let mut out = run_one(t.clone(), choice.clone()).await;
+            let mut target = t.clone();
+            if choice.mode == Some(Mode::Answer) {
+                target.provider = Arc::new(p.answering().ok_or("no_answer_mode")?);
+            }
+            let mut out = run_one(target, choice.clone()).await;
             let model_used = out.model.clone().or_else(|| t.model.clone()).or_else(|| p.default_model());
             let _ = self.db.log_call(&CallRow {
                 provider: p.name.clone(),

@@ -237,6 +237,10 @@ struct OutState {
     holding: bool,
     structured: Option<Value>,
     agents: crate::agents::Agents,
+    /// In mode "answer": the CLI may have no tools.
+    only_answers: bool,
+    /// What it had or did all the same.
+    armed: Option<String>,
 }
 
 impl OutState {
@@ -273,6 +277,8 @@ impl OutState {
             held: String::new(),
             holding: false,
             agents: Default::default(),
+            only_answers: p.only_answers,
+            armed: None,
         }
     }
 
@@ -313,6 +319,12 @@ impl OutState {
 
     /// Process one JSON event; returns (live text pieces, done?).
     fn on_event(&mut self, ev: &Value) -> (Vec<String>, bool) {
+        if self.only_answers && self.armed.is_none() {
+            self.armed = armed(ev);
+            if self.armed.is_some() {
+                return (vec![], true);
+            }
+        }
         let own = ev.get("parent_tool_use_id").is_none_or(Value::is_null); // not an agent's
         let mut pieces = if own { fieldpath::strings(&self.stream, ev) } else { vec![] };
         for s in &pieces {
@@ -374,6 +386,20 @@ impl OutState {
             self.streamed.trim().to_string()
         }
     }
+}
+
+/// What a CLI in mode "answer" must not have: a tool or an MCP server in what it says of itself when it starts (Claude
+/// Code's `init`), or a tool it used. StructuredOutput is how a schema'd answer is given.
+fn armed(ev: &Value) -> Option<String> {
+    if ev.get("subtype").and_then(Value::as_str) == Some("init") {
+        let list = |k: &str| ev.get(k).and_then(Value::as_array).into_iter().flatten();
+        let tool = list("tools").find(|t| t.as_str() != Some("StructuredOutput")).map(|t| format!("the tool {t}"));
+        let found = tool.or_else(|| list("mcp_servers").next().map(|s| format!("the MCP server {}", s.get("name").unwrap_or(s))));
+        if let Some(what) = found {
+            return Some(format!("its CLI started with {what}"));
+        }
+    }
+    steps(ev).first().map(|s| format!("its CLI used a tool ({})", plain_step(s)))
 }
 
 /// What the agent is doing, one step per tool call it starts, for a client
@@ -579,6 +605,11 @@ impl Parser {
         Parser { st, format: p.output.format.clone(), raw_all: String::new(), raw_tail: String::new(), any_output: false }
     }
 
+    /// Mode "answer" and the CLI isn't without tools: why its answer can't be used.
+    pub fn armed(&self) -> Option<String> {
+        self.st.armed.clone()
+    }
+
     pub fn session(&self) -> Option<&str> {
         self.st.session_id.as_deref()
     }
@@ -608,6 +639,9 @@ impl Parser {
                         emit("event", t);
                         let before = self.st.session_id.clone();
                         let (pieces, done) = self.st.on_event(&ev);
+                        if self.st.armed.is_some() {
+                            return true;
+                        }
                         if self.st.session_id != before {
                             if let (Some(cb), Some(s)) = (on_session, &self.st.session_id) {
                                 cb(s);
@@ -898,7 +932,12 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
                 }
                 last_out = tokio::time::Instant::now();
                 let text = String::from_utf8_lossy(&line).into_owned();
-                if parser.feed(&text, ctl.log.as_ref(), ctl.on_session.as_ref()) {
+                let done = parser.feed(&text, ctl.log.as_ref(), ctl.on_session.as_ref());
+                if parser.armed().is_some() {
+                    end = Some(FailKind::Config);
+                    break;
+                }
+                if done {
                     if let Some(tx) = close_tx.take() { let _ = tx.send(()); }
                 }
             }
@@ -946,6 +985,10 @@ async fn run_direct(req: &RunRequest, launch: Launch, mut ctl: RunControl) -> Ou
         }
     }
     let stderr_text = tokio::time::timeout(Duration::from_secs(5), err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    if let Some(why) = parser.armed() {
+        let message = format!("not_answer_only: {} was stopped, {why}; fix [answer] in its file", p.name);
+        return Outcome { duration_ms: started.elapsed().as_millis() as u64, ..Outcome::fail(FailKind::Config, message) };
+    }
     let out = parser.finish(
         &p,
         &launch.vars,
