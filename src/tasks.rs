@@ -268,6 +268,8 @@ pub struct Live {
     /// Provider whose queue slot this task holds right now.
     pub slot: Mutex<Option<String>>,
     pub allow_rules: Mutex<HashSet<String>>,
+    /// Held while a permission question is open: an agent may ask several at once, and a person answers one at a time.
+    asking: tokio::sync::Mutex<()>,
 }
 
 impl Live {
@@ -280,6 +282,7 @@ impl Live {
             extend: watch::channel(Duration::ZERO).0,
             slot: Mutex::new(None),
             allow_rules: Mutex::new(HashSet::new()),
+            asking: Default::default(),
         }
     }
 }
@@ -564,6 +567,8 @@ pub async fn finish_turn(app: Arc<App>, task: String, n: i64, row: TaskRow, res:
     }
     let _ = app.db.revoke_task_keys(&task);
     let _ = std::fs::remove_file(app.paths.task_dir(&task).join("relay-mcp.json"));
+    // A question whose agent is gone has nobody left to answer to.
+    app.ext.pending.lock().unwrap().remove(&task);
     if let Some(l) = app.ext.get_live(&task) {
         *l.steer_tx.lock().unwrap() = None;
         *l.pid.lock().unwrap() = None;
@@ -1044,6 +1049,15 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
         let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "deny (nobody to ask)", "relay");
         return json!({"behavior": "deny", "message": "Not allowed, and nobody can be asked. Do without it, and say in your report what you couldn't do."});
     }
+    let _one = tokio::select! {
+        g = live.asking.lock() => g,
+        _ = live.cancel.cancelled() => return json!({"behavior": "deny", "message": "The task was cancelled."}),
+    };
+    // The question before this one may have been answered "always".
+    if live.allow_rules.lock().unwrap().contains(tool) {
+        let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "allow (allow_session rule)", "relay");
+        return json!({"behavior": "allow", "updatedInput": input});
+    }
     let (tx, rx) = oneshot::channel();
     let question = json!({"tool": tool, "input": input, "asked_at": crate::db::now()});
     app.ext.pending.lock().unwrap().insert(task.to_string(), Pending { question, tx });
@@ -1062,7 +1076,7 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
     live.extend.send_modify(|d| *d += started.elapsed());
     let (ans, by, done) = answer.unwrap_or_else(|| ("deny".into(), format!("timeout after {timeout}s"), None));
     let _ = app.db.decision_log(task, Some(tool), Some(&input_s), &ans, &by);
-    if !live.cancel.is_cancelled() {
+    if app.db.task_get(task).ok().flatten().is_some_and(|r| r.state == "needs_input") {
         app.set_state(task, "running");
     }
     if let Some(done) = done {

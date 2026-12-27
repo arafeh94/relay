@@ -111,6 +111,17 @@ fn main() {
             None => " permission: no mcp config".into(),
         };
     }
+    // Several at once, as a model that calls tools in parallel.
+    if prompt.contains("ASK_BOTH") {
+        let one = |c: &'static str| {
+            let f = mcp.clone().expect("mcp config");
+            std::thread::spawn(move || mcp_call(&f, "approve", json!({"tool_name": c, "input": {"command": c}})))
+        };
+        for t in [one("Bash"), one("Edit")] {
+            let v = t.join().unwrap().map(|v| tool_text(&v)).unwrap_or_default();
+            mcp_note += &format!(" {}", serde_json::from_str::<Value>(&v).unwrap_or(Value::Null)["behavior"].as_str().unwrap_or("?"));
+        }
+    }
     if let Some(i) = prompt.find("CHILD:") {
         let spec: String = prompt[i + 6..].chars().take_while(|c| !c.is_whitespace()).collect();
         let (prov, child_prompt) = spec.split_once('/').unwrap_or((spec.as_str(), "SLEEP:20"));

@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const MAX_FILES: usize = 20_000;
+/// Outside git: a home or temp folder has far more, and listing them says nothing about the task.
+const MAX_FILES: usize = 3_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -57,15 +58,27 @@ pub fn git_root(dir: &Path) -> Option<PathBuf> {
 fn git_tree(root: &Path) -> Result<String> {
     let idx = std::env::temp_dir().join(format!("relay-index-{}", uuid::Uuid::new_v4().simple()));
     let idx_s = idx.to_string_lossy().to_string();
-    // Start from HEAD's index (fast) when there is a HEAD.
-    let has_head = git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok();
-    if has_head {
-        let _ = git_env(root, &["read-tree", "HEAD"], &[("GIT_INDEX_FILE", &idx_s)]);
+    let env = [("GIT_INDEX_FILE", idx_s.as_str())];
+    let write = || git_env(root, &["add", "-A", "."], &env).and_then(|_| git_env(root, &["write-tree"], &env));
+    // A copy of the repo's own index knows each file's size and time: only what changed is read.
+    let mut r = copy_index(root, &idx).and_then(|_| write());
+    if r.is_err() {
+        // None yet, or one git won't take: from HEAD's, reading every file.
+        let _ = std::fs::remove_file(&idx);
+        let _ = git_env(root, &["read-tree", "HEAD"], &env);
+        r = write();
     }
-    let r = git_env(root, &["add", "-A", "."], &[("GIT_INDEX_FILE", &idx_s)])
-        .and_then(|_| git_env(root, &["write-tree"], &[("GIT_INDEX_FILE", &idx_s)]));
     let _ = std::fs::remove_file(&idx);
     Ok(r?.trim().to_string())
+}
+
+/// With its time: git trusts an entry only when the index is newer than the file.
+fn copy_index(root: &Path, to: &Path) -> Result<()> {
+    let from = root.join(git(root, &["rev-parse", "--git-path", "index"])?.trim());
+    let time = std::fs::metadata(&from)?.modified()?;
+    std::fs::copy(&from, to)?;
+    std::fs::OpenOptions::new().write(true).open(to)?.set_modified(time)?;
+    Ok(())
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, (u64, i64)>) -> bool {
@@ -112,7 +125,7 @@ pub fn compare(before: &Snapshot, after: &Snapshot, want_diff: bool) -> Result<C
         (Snapshot::Git { root, tree: a }, Snapshot::Git { tree: b, .. }) => {
             let root = Path::new(root);
             let mut ch = Changes::default();
-            for line in git(root, &["diff", "--name-status", "--no-renames", a, b])?.lines() {
+            for line in git(root, &["-c", "core.quotePath=false", "diff", "--name-status", "--no-renames", a, b])?.lines() {
                 let mut it = line.splitn(2, '\t');
                 let (st, path) = (it.next().unwrap_or(""), it.next().unwrap_or("").to_string());
                 match st.chars().next() {
@@ -123,7 +136,11 @@ pub fn compare(before: &Snapshot, after: &Snapshot, want_diff: bool) -> Result<C
             }
             if want_diff {
                 let d = git(root, &["diff", "--no-renames", a, b])?;
-                ch.diff = Some(if d.len() > 200_000 { format!("{}\n... (diff truncated)", &d[..200_000]) } else { d });
+                let mut end = d.len().min(200_000);
+                while !d.is_char_boundary(end) {
+                    end -= 1;
+                }
+                ch.diff = Some(if end < d.len() { format!("{}\n... (diff truncated)", &d[..end]) } else { d });
             }
             Ok(ch)
         }
@@ -191,6 +208,21 @@ pub fn worktree_add(cwd: &Path, dest: &Path, id: &str) -> Result<(Worktree, Path
 /// Never forces: fails on conflicts, a dirty main tree, or another branch checked out.
 pub fn worktree_merge(repo: &Path, wt: &Path, branch: &str, base: &str, id: &str) -> Result<String> {
     if wt.exists() {
+        // Commits made anywhere else would be missed here, and gone with the folder.
+        let on = git(wt, &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_string();
+        // On a branch of its own that has all of ours: ours just moves along.
+        let ahead = on != branch && git(wt, &["merge-base", "--is-ancestor", branch, "HEAD"]).is_ok();
+        if ahead {
+            git(wt, &["switch", "-C", branch])?;
+        } else if on != branch {
+            let at = git(wt, &["rev-parse", "--short", "HEAD"])?.trim().to_string();
+            bail!(
+                "the task left its branch: {} is on {} at {at}, which doesn't have all of {branch}. Merge the two there, \
+                 then merge the task again: nothing was changed",
+                wt.display(),
+                if on == "HEAD" { "no branch".to_string() } else { format!("'{on}'") }
+            );
+        }
         git(wt, &["add", "-A"])?;
         if !git(wt, &["status", "--porcelain"])?.trim().is_empty() {
             git(wt, &["-c", "user.name=Relay", "-c", "user.email=relay@localhost", "commit", "-q", "-m", &format!("relay task {id}")])?;
@@ -220,7 +252,13 @@ pub fn worktree_merge(repo: &Path, wt: &Path, branch: &str, base: &str, id: &str
 pub fn worktree_discard(repo: &Path, wt: &Path, branch: &str) -> Result<()> {
     let wt_s = wt.to_string_lossy().to_string();
     if wt.exists() {
-        git(repo, &["worktree", "remove", "--force", &wt_s])?;
+        if let Err(e) = git(repo, &["worktree", "remove", "--force", &wt_s]) {
+            // A program holds a file in it: git may have let go of the folder already, so asking it again can't work.
+            if wt.exists() {
+                std::fs::remove_dir_all(wt).with_context(|| format!("{e}; close what uses {wt_s} and try again"))?;
+            }
+            let _ = git(repo, &["worktree", "prune"]);
+        }
     } else {
         let _ = git(repo, &["worktree", "prune"]);
     }

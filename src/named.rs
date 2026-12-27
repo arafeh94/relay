@@ -90,6 +90,7 @@ struct Part {
     state: State,
     report: String,
     started: Instant,
+    ended: Option<Instant>,
     /// The leader has read how it ended.
     told: bool,
 }
@@ -156,15 +157,23 @@ impl Team {
         Some((self.by.clone(), self.conversation.clone()?, m.name.to_lowercase()))
     }
 
-    /// The task a member had in an earlier ask of this conversation, if it can go on in it.
-    fn past(&self, app: &App, m: &Member) -> Option<TaskRow> {
+    /// The task a member had in an earlier ask of this conversation, if it can go on in it. `take`: it is this ask's now,
+    /// so another one that runs meanwhile doesn't get it too.
+    fn past(&self, app: &App, m: &Member, take: bool) -> Option<TaskRow> {
         let task = {
-            let all = app.team_past.lock().unwrap();
-            let p = all.get(&self.known(m)?)?;
-            (p.at.elapsed() < KEEP && p.kind == self.kind(m)).then(|| p.task.clone())?
+            let mut all = app.team_past.lock().unwrap();
+            let k = self.known(m)?;
+            let p = all.get(&k)?;
+            let task = (p.at.elapsed() < KEEP && p.kind == self.kind(m)).then(|| p.task.clone())?;
+            if take {
+                all.remove(&k);
+            }
+            task
         };
         let row = get_row(app, &task).ok().filter(|r| r.session.is_some() && !ACTIVE.contains(&r.state.as_str()))?;
-        let full = app.db.turns(&task).ok()?.iter().rev().find_map(|t| t.context).is_some_and(|c| c as i64 >= FULL);
+        let window = row.provider.as_deref().and_then(|p| app.config().provider(p).ok()).and_then(|p| p.context_window(row.model.as_deref()));
+        let most = window.map_or(FULL, |w| FULL.min(w as i64 * 6 / 10));
+        let full = app.db.turns(&task).ok()?.iter().rev().find_map(|t| t.context).is_some_and(|c| c as i64 >= most);
         (!full).then_some(row)
     }
 
@@ -174,7 +183,12 @@ impl Team {
         all.retain(|_, p| p.at.elapsed() < KEEP);
         for p in self.parts.lock().unwrap().iter() {
             if let (Some(k), Some(task)) = (self.known(&self.members[p.member]), &p.task) {
-                all.insert(k, Past { task: task.clone(), kind: p.kind.clone(), at: Instant::now() });
+                // What made it fail may be its session (too long, gone): it would fail again.
+                if p.state == State::Failed {
+                    all.remove(&k);
+                } else {
+                    all.insert(k, Past { task: task.clone(), kind: p.kind.clone(), at: p.ended.unwrap_or_else(Instant::now) });
+                }
             }
         }
     }
@@ -230,7 +244,7 @@ impl Team {
         let ms = {
             let mut parts = self.parts.lock().unwrap();
             let Some(p) = parts.iter_mut().find(|p| p.event == event && p.state == State::Working) else { return false };
-            (p.state, p.report) = (state, report.into());
+            (p.state, p.report, p.ended) = (state, report.into(), Some(Instant::now()));
             p.started.elapsed().as_millis() as u64
         };
         let shown = cut(report, SHOWN);
@@ -253,7 +267,7 @@ impl Team {
             };
             let about = m.about.as_deref().map(|a| format!(": {}", a.trim())).unwrap_or_default();
             let reads = if self.mode_for(m) == Some(Mode::Readonly) { " Only reads." } else { "" };
-            let knows = if self.past(app, m).is_some() { " Still knows its earlier work for you." } else { "" };
+            let knows = if self.past(app, m, false).is_some() { " Still knows its earlier work for you." } else { "" };
             s += &format!("- {}, {}{about}{reads}{knows} ({on})\n", m.name, m.role);
         }
         s + "Give a part to the one whose role fits it; you needn't use them all.]\n\n"
@@ -490,22 +504,25 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
     let (provider, model) = team.runs(m);
     let event = format!("{}-{}", team.id, team.parts.lock().unwrap().len() + 1);
     let title = cut(x.title.lines().next().unwrap_or(""), 80);
-    let before = team.task_of(i);
-    team.parts.lock().unwrap().push(Part { event: event.clone(), member: i, title: title.clone(), task: None, kind: team.kind(m), state: State::Working, report: String::new(), started: Instant::now(), told: false });
+    // Not on in a session that failed: that may be why.
+    let failed = team.parts.lock().unwrap().iter().rev().find(|p| p.member == i).is_some_and(|p| p.state == State::Failed);
+    let before = team.task_of(i).filter(|_| !failed);
+    team.parts.lock().unwrap().push(Part { event: event.clone(), member: i, title: title.clone(), task: None, kind: team.kind(m), state: State::Working, report: String::new(), started: Instant::now(), ended: None, told: false });
     team.tell(json!({"agent": event, "state": "running", "title": title, "name": m.name, "role": m.role, "provider": provider, "model": model, "stop": event}));
     // In its session when it has one: it knows what it did.
     let again = before.and_then(|t| get_row(app, &t).ok()).filter(|r| r.session.is_some() && !ACTIVE.contains(&r.state.as_str()));
     // Else in the one from an earlier ask of the conversation, which now works for this one.
     let (again, note) = match again {
         Some(r) => (Some(r), ""),
-        None => (team.past(app, m), " Files may have changed since your last one: read one again before you edit or quote it."),
+        None if failed => (None, ""),
+        None => (team.past(app, m, true), " Files may have changed since your last one: read one again before you edit or quote it."),
     };
     if let Some(r) = again.as_ref().filter(|r| r.parent.as_deref() != Some(&team.id)) {
         let _ = app.db.task_set(&r.id, "parent", Some(&team.id));
         team.know(&event, &r.id);
     }
     let went = match again.map(|r| (r.id.clone(), start_turn(app, &r, format!("[Relay: the lead has another part for you.{note}]\n\n{}", x.task), "turn"))) {
-        Some((id, Ok(_))) => Ok(id),
+        Some((id, Ok(n))) => Ok((id, n)),
         _ => {
             let args = RunTaskArgs {
                 prompt: x.task,
@@ -522,10 +539,10 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
             let known = move |id: &str| team2.know(&event2, id);
             start_task(app, NewTask { args, caller: Some(by), resume_session: None, adopted: false, parent_override: None, known: Some(Box::new(known)) })
                 .await
-                .and_then(|v| v["task_id"].as_str().map(String::from).ok_or_else(|| "no task".into()))
+                .and_then(|v| v["task_id"].as_str().map(|t| (t.to_string(), 1)).ok_or_else(|| "no task".into()))
         }
     };
-    let task = match went {
+    let (task, turn) = match went {
         Ok(t) => t,
         Err(e) => {
             team.end(&event, State::Failed, &e, None);
@@ -550,10 +567,14 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), changed.changed()).await;
         };
-        let last = app.db.turns(&task).unwrap_or_default().into_iter().rfind(|t| t.kind != "compact");
-        let tokens = last.as_ref().map(|t| (t.tokens_in + t.tokens_out).max(0) as u64);
+        // Its part's turn, and those a message started after it: what it answered there comes after the report, not in its place.
+        let mut turns = app.db.turns(&task).unwrap_or_default();
+        turns.retain(|t| t.n >= turn && t.kind != "compact");
+        let tokens = Some(turns.iter().map(|t| (t.tokens_in + t.tokens_out).max(0) as u64).sum());
+        let said: Vec<String> = turns.into_iter().filter_map(|t| t.answer).filter(|a| !a.trim().is_empty()).collect();
+        let said = said.join("\n\nLater, after a message:\n\n");
         match row.state.as_str() {
-            "done" => team.end(&event, State::Done, last.and_then(|t| t.answer).as_deref().unwrap_or("(it said nothing)"), tokens),
+            "done" => team.end(&event, State::Done, if said.is_empty() { "(it said nothing)" } else { &said }, tokens),
             "cancelled" => team.end(&event, State::Stopped, "", tokens),
             _ => team.end(&event, State::Failed, row.error.as_deref().unwrap_or("unknown error"), tokens),
         };

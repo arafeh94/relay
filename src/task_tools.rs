@@ -201,6 +201,35 @@ pub fn changes_of(row: &TaskRow, turns: &[tasks::TurnRow], all: bool, diff: bool
     changes::compare(&before, &after, diff).map_err(|e| format!("{e:#}"))
 }
 
+fn inside(dir: &str, cwd: &str) -> bool {
+    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (dir, cwd) = (norm(dir), norm(cwd));
+    cwd == dir || cwd.starts_with(&(dir + "\\"))
+}
+
+/// Tasks that work in this one's worktree (a handoff goes on there).
+fn others_in(app: &App, row: &TaskRow, active: bool) -> Vec<TaskRow> {
+    let Some(wt) = &row.worktree else { return vec![] };
+    let all = app.db.task_list(None, 100_000).unwrap_or_default();
+    all.into_iter().filter(|t| t.id != row.id && inside(wt, &t.cwd) && (!active || ACTIVE.contains(&t.state.as_str()))).collect()
+}
+
+/// Its worktree can't go while another task still works in it.
+fn free_to_go(app: &App, row: &TaskRow) -> Result<(), String> {
+    match others_in(app, row, true).first() {
+        Some(t) => Err(format!("task {} is {} in the same folder; wait for it or cancel it first", t.id, t.state)),
+        None => Ok(()),
+    }
+}
+
+/// The worktree is gone: whoever worked in it goes on where it came from.
+fn worktree_gone(app: &App, row: &TaskRow) {
+    for t in others_in(app, row, false).iter().chain([row]) {
+        let _ = app.db.task_set(&t.id, "cwd", Some(&row.orig_cwd));
+    }
+    let _ = app.db.task_set(&row.id, "worktree", None);
+}
+
 fn cap(list: &[String]) -> Value {
     if list.len() > 50 {
         json!({"count": list.len(), "first": &list[..50]})
@@ -478,6 +507,7 @@ impl RelayServer {
         let (Some(wt), Some(branch), Some(base), Some(repo)) = (row.worktree.clone(), row.branch.clone(), row.base_branch.clone(), row.repo.clone()) else {
             return Err("not an isolated task (or already merged/discarded)".into());
         };
+        free_to_go(&self.app, &row)?;
         let id = row.id.clone();
         let msg = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
             let m = changes::worktree_merge(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch, &base, &id)?;
@@ -487,8 +517,7 @@ impl RelayServer {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))?;
-        let _ = self.app.db.task_set(&row.id, "worktree", None);
-        let _ = self.app.db.task_set(&row.id, "cwd", Some(&row.orig_cwd));
+        worktree_gone(&self.app, &row);
         to_json(json!({"task_id": row.id, "result": msg, "worktree_removed": true}))
     }
 
@@ -501,12 +530,12 @@ impl RelayServer {
         let (Some(wt), Some(branch), Some(repo)) = (row.worktree.clone(), row.branch.clone(), row.repo.clone()) else {
             return Err("not an isolated task (or already merged/discarded)".into());
         };
+        free_to_go(&self.app, &row)?;
         tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("{e:#}"))?;
-        let _ = self.app.db.task_set(&row.id, "worktree", None);
-        let _ = self.app.db.task_set(&row.id, "cwd", Some(&row.orig_cwd));
+        worktree_gone(&self.app, &row);
         to_json(json!({"task_id": row.id, "discarded": true}))
     }
 
@@ -527,7 +556,11 @@ impl RelayServer {
         let mut deleted = Vec::new();
         for r in all.iter().rev() {
             if let (Some(wt), Some(branch), Some(repo)) = (r.worktree.clone(), r.branch.clone(), r.repo.clone()) {
-                let _ = tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch)).await;
+                // Left known when its folder can't go yet: nothing else would find it again.
+                tokio::task::spawn_blocking(move || changes::worktree_discard(std::path::Path::new(&repo), std::path::Path::new(&wt), &branch))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| format!("task {}: {e:#}", r.id))?;
             }
             self.app.db.task_delete(&r.id).map_err(|e| e.to_string())?;
             let _ = self.app.db.team_delete(&r.id);

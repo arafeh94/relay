@@ -193,6 +193,23 @@ fn here(p: &provider::Provider) -> bool {
 /// More at once than this is no use to anyone.
 const MOST_AGENTS: u32 = 32;
 
+/// A question while it is being answered.
+struct Asking(Arc<App>, uuid::Uuid);
+
+impl Asking {
+    fn new(app: &Arc<App>, on: Option<&str>, by: Option<&str>) -> Asking {
+        let id = uuid::Uuid::new_v4();
+        app.asks.lock().unwrap().insert(id, format!("a question to {} from {}", on.unwrap_or("the default route"), by.unwrap_or("Relay itself")));
+        Asking(app.clone(), id)
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.0.asks.lock().unwrap().remove(&self.1);
+    }
+}
+
 /// A session id goes into a command line: only what the CLIs' ids are made of.
 fn session_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
@@ -248,6 +265,7 @@ impl RelayServer {
 
     /// `ask`, with the answer's live text sent to `live.log` as it arrives, and stopped by `live.cancel`.
     pub async fn ask_with(&self, a: AskArgs, live: run::Live) -> Result<(ExecResult, Option<Value>), String> {
+        let _asking = Asking::new(&self.app, a.provider.as_deref().or(a.route.as_deref()), live.by.as_deref());
         let cfg = self.app.config();
         let mode = parse_mode(a.mode.as_deref())?;
         let cwd = match &a.cwd {

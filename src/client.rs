@@ -313,11 +313,11 @@ pub fn fmt_status(v: &Value) -> String {
     kv("turns", v["turns"].as_i64().map(|t| t.to_string()).unwrap_or_default());
     kv("queue", v["queue_position"].as_i64().map(|q| format!("#{q}")).unwrap_or_default());
     if let Some(c) = v["context"].as_object() {
-        if let Some(p) = c.get("percent").and_then(|p| p.as_f64()) {
+        if let Some(p) = c.get("pct").and_then(|p| p.as_f64()) {
             kv("context", format!("{p:.0}%"));
         }
     }
-    kv("question", v["pending_question"].as_str().map(|q| one_line(q, 100)).unwrap_or_default());
+    kv("question", question_of(v).unwrap_or_default());
     kv("error", v["error"].as_str().map(|e| one_line(e, 100)).unwrap_or_default());
     let kids: Vec<String> = v["children"].as_array().into_iter().flatten().map(|c| format!("{} ({})", s(&c["task_id"]), s(&c["state"]))).collect();
     kv("children", kids.join(", "));
@@ -356,7 +356,7 @@ pub fn footer(v: &Value) -> String {
         }
     }
     for sk in v["skipped"].as_array().into_iter().flatten() {
-        let who = sk["provider"].as_str().or(sk.as_str()).unwrap_or("?");
+        let who = sk["target"].as_str().or(sk.as_str()).unwrap_or("?");
         parts.push(format!("skipped {who}"));
     }
     parts.join(" · ")
@@ -558,7 +558,7 @@ async fn finish(c: &Client, id: &str, shown: &str, as_json: bool) -> Result<()> 
     if !answer.trim().is_empty() && !shown.contains(answer.trim()) {
         println!("{}{}", if shown.is_empty() || shown.ends_with("\n\n") { "" } else { "\n" }, answer.trim_end());
     }
-    if let Some(q) = v["pending_question"].as_str() {
+    if let Some(q) = question_of(&v) {
         println!("needs input: {q}");
     }
     if let Some(e) = v["error"].as_str() {
@@ -571,6 +571,16 @@ async fn finish(c: &Client, id: &str, shown: &str, as_json: bool) -> Result<()> 
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// What a task asks to be allowed, in a line: "Bash: npm test".
+pub fn question_of(v: &Value) -> Option<String> {
+    let q = &v["pending_question"];
+    let tool = q["tool"].as_str()?;
+    let input = &q["input"];
+    let said = ["command", "file_path", "path", "url", "query"].iter().find_map(|k| input[*k].as_str()).map(String::from);
+    let said = said.unwrap_or_else(|| if input.is_null() { String::new() } else { input.to_string() });
+    Some(if said.is_empty() { tool.to_string() } else { format!("{tool}: {}", one_line(&said, 400)) })
 }
 
 /// `relay result`: the answer of a task, optionally waiting for it.
@@ -588,7 +598,7 @@ pub async fn result(c: &Client, id: &str, wait: Option<u64>, as_json: bool) -> R
     if !answer.is_empty() {
         println!("{}", answer.trim_end());
     }
-    if let Some(q) = v["pending_question"].as_str() {
+    if let Some(q) = question_of(&v) {
         println!("needs input: {q}");
     }
     if let Some(e) = v["error"].as_str() {
@@ -674,10 +684,20 @@ mod tests {
     #[test]
     fn footer_and_answer() {
         let v = json!({"answer": "hi", "provider": "claude", "model": "sonnet", "duration_ms": 1234, "tokens_in": 10, "tokens_out": 3,
-                       "changes": {"added": ["a"], "modified": [], "deleted": []}, "skipped": [{"provider": "deepcode"}]});
+                       "changes": {"added": ["a"], "modified": [], "deleted": []}, "skipped": [{"target": "deepcode", "reason": "x"}]});
         assert_eq!(answer_text(&v), "hi");
         assert_eq!(footer(&v), "claude · sonnet · 1.2s · 10 in / 3 out · files +1 ~0 -0 · skipped deepcode");
         assert_eq!(answer_text(&json!({"answer": null, "json": {"a": 1}})), "{\n  \"a\": 1\n}");
+    }
+
+    #[test]
+    fn a_permission_question_says_what_for() {
+        let q = |v: Value| question_of(&json!({"pending_question": v}));
+        assert_eq!(q(json!({"tool": "Bash", "input": {"command": "rm -r build", "description": "x"}})).unwrap(), "Bash: rm -r build");
+        assert_eq!(q(json!({"tool": "Edit", "input": {"old": "a"}})).unwrap(), "Edit: {\"old\":\"a\"}");
+        assert_eq!(q(Value::Null), None);
+        let t = fmt_status(&json!({"task_id": "t", "state": "needs_input", "context": {"pct": 41.6}, "pending_question": {"tool": "Bash", "input": {"command": "npm test"}}}));
+        assert!(t.contains("Bash: npm test") && t.contains("42%"), "{t}");
     }
 
     #[test]

@@ -30,7 +30,7 @@ const LEAD: &str = "[agents]\nargs = [\"--own\"]\noff = [\"--own-off\"]\nteam = 
 const NI: &str = "[needs_input]\nmode = \"permission-prompt-tool\"\nargs = [\"--mcp-config\", \"{relay_mcp_config}\"]\n";
 
 async fn harness() -> H {
-    H::start(&[("lead", json_provider("lead", &[], LEAD)), ("one", json_provider("one", &[], NI).replace("concurrency = 2", "concurrency = 1")), ("two", json_provider("two", &[], NI))], "").await
+    H::start(&[("lead", json_provider("lead", &[], LEAD)), ("one", json_provider("one", &[], NI).replace("concurrency = 2", "concurrency = 1")), ("two", json_provider("two", &[], NI)), ("text", text_provider("text", &[], "[resume]\nargs = [\"--resume\", \"{session}\"]\n").replace("[limits]", "[output]\nsession_regex = 'session (\\S+)'\n[limits]"))], "").await
 }
 
 fn mcp(tool: &str, args: Value) -> String {
@@ -231,4 +231,42 @@ async fn a_cancelled_ask_takes_its_agents_along() {
     assert!(alive());
     call.cancel(Some("stop".into())).await.expect("cancelled");
     assert!(wait_for(|| (!alive()).then_some(())).await.is_some(), "Omar still runs after the ask was cancelled");
+}
+
+#[tokio::test]
+async fn a_message_answered_after_the_part_doesnt_replace_its_report() {
+    let h = harness().await;
+    let rec = Rec::default();
+    // Omar's message is waiting when Maya's part ends: she answers it in a turn of its own.
+    let parts = [("Maya", "SLEEP:4\nthe report".to_string()), ("Omar", mcp("message", json!({"to": "Maya", "text": "a question"})) + "x")];
+    let (ok, v) = ask(&h, &rec, assign(&[("Maya", &parts[0].1), ("Omar", &parts[1].1)]) + "x", json!({"team": [
+        {"name": "Maya", "role": "r", "provider": "text"}, {"name": "Omar", "role": "d", "provider": "two"}]})).await;
+    let a = v["answer"].as_str().unwrap();
+    let (report, later) = (a.find("the report"), a.find("Later, after a message:"));
+    assert!(ok && report.is_some() && later > report, "{a}");
+}
+
+#[tokio::test]
+async fn one_that_failed_starts_over() {
+    let h = harness().await;
+    let rec = Rec::default();
+    let more = json!({"conversation": "t", "cwd": tmpdir("conv")});
+    let (_, v) = ask(&h, &rec, assign(&[("Omar", "FAIL")]) + &assign(&[("Omar", "ARGS")]) + "x", more.clone()).await;
+    let a = v["answer"].as_str().unwrap();
+    assert!(a.contains("It failed") && !a.contains("--resume"), "{a}");
+    ask(&h, &rec, assign(&[("Omar", "FAIL")]) + "x", more.clone()).await;
+    let (_, v) = ask(&h, &rec, assign(&[("Omar", "ARGS")]) + "x", more).await;
+    assert!(!v["answer"].as_str().unwrap().contains("--resume"), "{v}");
+}
+
+#[tokio::test]
+async fn two_asks_at_once_dont_share_an_agent() {
+    let h = harness().await;
+    let (a, b) = (Rec::default(), Rec::default());
+    let more = json!({"conversation": "t", "cwd": tmpdir("conv")});
+    ask(&h, &a, assign(&[("Omar", "x")]) + "x", more.clone()).await;
+    let p = || assign(&[("Omar", "SLEEP:3 ARGS")]) + "x";
+    let ((_, x), (_, y)) = tokio::join!(ask(&h, &a, p(), more.clone()), ask(&h, &b, p(), more));
+    let on = [x, y].iter().filter(|v| v["answer"].as_str().unwrap().contains("--resume")).count();
+    assert_eq!(on, 1);
 }

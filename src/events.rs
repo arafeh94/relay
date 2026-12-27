@@ -86,6 +86,8 @@ async fn restart(
         .iter()
         .flat_map(|s| app.db.task_list(Some(s), 1000).unwrap_or_default())
         .map(|t| format!("{} ({}, {})", t.id, t.state, t.provider.unwrap_or_default()))
+        // They run inside Relay itself: a restart ends them, a task's agent it doesn't.
+        .chain(app.asks.lock().unwrap().values().cloned())
         .collect();
     if !active.is_empty() && q.get("force").map(String::as_str) != Some("1") {
         return (axum::http::StatusCode::CONFLICT, axum::Json(serde_json::json!({"restarted": false, "active_tasks": active}))).into_response();
