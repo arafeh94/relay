@@ -266,7 +266,7 @@ impl App {
         let Some(a) = &p.auth else {
             return AuthStatus { state: "not_applicable".into(), detail: None, login_hint: None };
         };
-        let hint = a.login_hint.clone();
+        let hint = p.login_command();
         let st = |ok: bool, detail: Option<String>| AuthStatus {
             state: if ok { "signed_in" } else { "signed_out" }.into(),
             detail,

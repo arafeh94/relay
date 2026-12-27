@@ -449,6 +449,31 @@ impl Provider {
         self.runner.as_deref() == Some("ollama-api")
     }
 
+    /// The command that signs this provider in, to paste into any shell. A profile's own folder ([env]'s *_CONFIG_DIR or
+    /// *_HOME) goes with it, or it would sign in the main account; nothing else of [env], which can hold secrets.
+    pub fn login_command(&self) -> Option<String> {
+        let hint = self.auth.as_ref()?.login_hint.clone()?;
+        let vars = crate::template::Vars::new(&BTreeMap::new());
+        let folders: Vec<(&String, String)> = self
+            .env
+            .iter()
+            .filter(|(k, v)| (k.ends_with("_CONFIG_DIR") || k.ends_with("_HOME")) && !v.starts_with("cred:") && !hint.contains(k.as_str()))
+            .filter_map(|(k, v)| Some((k, vars.subst(v).ok()?)))
+            .collect();
+        if folders.is_empty() {
+            return Some(hint);
+        }
+        if !cfg!(windows) {
+            return Some(folders.iter().map(|(k, v)| format!("{k}='{v}' ")).collect::<String>() + &hint);
+        }
+        // Through cmd, so the setting ends with the command: left in a PowerShell window, it would switch later commands too.
+        let set: Vec<String> = folders.iter().map(|(k, v)| format!("set {k}={}", v.replace('/', "\\"))).collect();
+        if set.iter().any(|s| s.contains(['"', '&', '|', '<', '>', '^', '%', '$', '`'])) {
+            return Some(format!("{hint} (after: {})", set.join(", ")));
+        }
+        Some(format!("cmd /c \"{}&& {hint}\"", set.join("&& ")))
+    }
+
     /// Can it run in mode "answer"?
     pub fn can_answer(&self) -> bool {
         self.is_builtin_runner() || self.answer.is_some()
@@ -800,6 +825,17 @@ parse = "json:models[].name"
             assert!(parse_provider(&format!("{t}{bad}"), None).is_err(), "{bad}");
         }
         assert!(Mode::parse("answer").unwrap_err().to_string().contains("only for"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_profile_signs_in_to_its_own_folder() {
+        let p = |env: &str, hint: &str| parse_provider(&format!("name = \"x\"\nrun = [\"claude\"]\n[env]\n{env}\n[auth]\nok = \"exit0\"\nrun = [\"claude\"]\nlogin_hint = \"{hint}\"\n"), None).unwrap().0.login_command().unwrap();
+        assert_eq!(p("OTHER = \"1\"\nX_HOME = \"cred:x/y\"", "claude auth login"), "claude auth login", "no secrets");
+        assert_eq!(p("CLAUDE_CONFIG_DIR = \"C:/Users/a b/.claude-work\"", "claude auth login"), "cmd /c \"set CLAUDE_CONFIG_DIR=C:\\Users\\a b\\.claude-work&& claude auth login\"");
+        assert!(!p("CLAUDE_CONFIG_DIR = \"{home}/.claude-work\"", "claude auth login").contains('{'));
+        assert_eq!(p("CODEX_HOME = \"C:/a&b\"", "codex login"), "codex login (after: set CODEX_HOME=C:\\a&b)");
+        assert_eq!(p("CODEX_HOME = \"C:/a\"", "see CODEX_HOME"), "see CODEX_HOME");
     }
 
     #[test]
