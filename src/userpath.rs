@@ -58,6 +58,37 @@ fn read() -> Result<Option<(String, String)>> {
     Ok(parse_query(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// The folders on PATH as a terminal opened now has it: what was installed since Relay started may be in a new one.
+pub fn now() -> Vec<std::path::PathBuf> {
+    if !cfg!(windows) {
+        return vec![];
+    }
+    let mut out = vec![];
+    for key in [r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment", ENV_KEY] {
+        let mut cmd = std::process::Command::new("reg");
+        cmd.args(["query", key, "/v", "Path"]);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, crate::spawn::CREATE_NO_WINDOW);
+        let Some((_, value)) = cmd.output().ok().and_then(|o| parse_query(&String::from_utf8_lossy(&o.stdout))) else { continue };
+        out.extend(value.split(';').map(|e| expanded(e.trim().trim_matches('"'))).filter(|e| !e.is_empty()).map(std::path::PathBuf::from));
+    }
+    out
+}
+
+/// `%NAME%` replaced by the environment's value; one that isn't set stays.
+fn expanded(entry: &str) -> String {
+    let mut parts = entry.split('%');
+    let mut out = parts.next().unwrap_or("").to_string();
+    while let Some(name) = parts.next() {
+        match (std::env::var(name), parts.next()) {
+            (Ok(v), Some(rest)) => out += &(v + rest),
+            (Err(_), Some(rest)) => out += &format!("%{name}%{rest}"),
+            (_, None) => out += &format!("%{name}"),
+        }
+    }
+    out
+}
+
 fn write(ty: &str, value: &str) -> Result<()> {
     let out = std::process::Command::new("reg")
         .args(["add", ENV_KEY, "/v", "Path", "/t", ty, "/d", value, "/f"])
@@ -109,6 +140,14 @@ pub fn remove(dir: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entries_are_expanded() {
+        let root = std::env::var("PATH").unwrap();
+        assert_eq!(expanded(r"%PATH%\x"), format!(r"{root}\x"));
+        assert_eq!(expanded(r"C:\a;%NOT_SET_9%\b"), r"C:\a;%NOT_SET_9%\b");
+        assert_eq!(expanded("50%"), "50%");
+    }
 
     const BIN: &str = r"C:\Users\A\AppData\Local\Relay\bin";
 

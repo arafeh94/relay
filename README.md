@@ -263,6 +263,12 @@ notice can arrive just before the last `text`: on it, read
 `task_log since=<cursor>` once more. Plain `GET /events` sends task notices
 only, as before.
 
+## Installed and removed CLIs
+
+While it runs, Relay looks once a minute, and on `models` with `refresh: true` (so on `/model` in the chat screen), for
+the CLIs it has starters for: one installed meanwhile is turned on. A provider whose CLI is gone is left out of `models`
+and listed under `not_installed` in `providers`; its file stays, so it is back as it was when the CLI is. (Rust runtime)
+
 ## Agents
 
 `ask` with `agents: N` lets the model hand parts of the work to at most N agents at once; `0` lets it start none, and

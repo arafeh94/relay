@@ -70,6 +70,37 @@ fn place_provider(paths: &Paths, name: &str, text: &str, cli_found: &dyn Fn(&str
     Ok(false)
 }
 
+/// Turn on the providers that waited for a CLI which is there now, while Relay runs. Only those waiting in the
+/// templates: a provider file the user deleted stays deleted. Returns the ones turned on.
+pub fn scan(paths: &Paths) -> Vec<String> {
+    if let Ok(mut d) = crate::spawn::NEW_DIRS.write() {
+        *d = crate::userpath::now();
+    }
+    scan_with(paths, &|cli| crate::spawn::resolve(cli).is_ok())
+}
+
+pub fn scan_with(paths: &Paths, cli_found: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut on = Vec::new();
+    for (name, text) in STARTERS {
+        let waits = paths.templates().join(name).exists() && !paths.providers().join(name).exists();
+        if waits && cli_found(&provider_cli(text).unwrap_or_default()) && place_provider(paths, name, text, cli_found, &mut vec![]).unwrap_or(false) {
+            on.push(name.trim_end_matches(".toml").to_string());
+        }
+    }
+    // Claude Code's other profiles waited with it.
+    if on.iter().any(|n| n == "claude") {
+        for e in std::fs::read_dir(paths.templates()).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("found by `relay install`"));
+            let live = paths.providers().join(&name);
+            if ours && !live.exists() && std::fs::rename(e.path(), live).is_ok() {
+                on.push(name.trim_end_matches(".toml").to_string());
+            }
+        }
+    }
+    on
+}
+
 /// Claude Code profiles in the user's home: `.claude-<x>` folders that hold a
 /// Claude config. Names that a shipped provider uses are left out.
 pub fn claude_profiles(home: &Path) -> Vec<String> {
@@ -409,6 +440,22 @@ mod tests {
         std::fs::write(&cmd, "@\"C:\\node.exe\" \"x\\relay.js\" %*\r\n").unwrap();
         remove_relay_cmd(&paths);
         assert!(cmd.exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_scan_turns_on_what_was_installed_meanwhile() {
+        let (home, data) = (fake_home(), tmp("data"));
+        let paths = Paths::at(&data);
+        init_data_with(&paths, &home, &|c| c == "opencode").unwrap();
+        let live = |n: &str| paths.providers().join(format!("{n}.toml"));
+        assert!(scan_with(&paths, &|c| c == "opencode").is_empty(), "nothing new");
+        // Codex and Claude Code are installed; the user deleted OpenCode's file.
+        std::fs::remove_file(live("opencode")).unwrap();
+        let on = scan_with(&paths, &|c| ["opencode", "codex", "claude"].contains(&c));
+        assert!(["codex", "claude", "claude-work", "claude-ultra"].iter().all(|n| on.contains(&n.to_string()) && live(n).is_file()), "{on:?}");
+        assert!(!live("opencode").exists(), "deleted stays deleted");
+        let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&data);
     }
 

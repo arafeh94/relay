@@ -136,6 +136,16 @@ impl App {
     }
 
     /// Config is read fresh on every call (files are small), so hand edits apply at once.
+    /// Looks for CLIs installed since the last look ([`crate::install::scan`]).
+    pub async fn scan(&self) {
+        let paths = self.paths.clone();
+        if let Ok(on) = tokio::task::spawn_blocking(move || crate::install::scan(&paths)).await {
+            for name in on {
+                tracing::info!("{name}: its CLI is installed now, provider turned on");
+            }
+        }
+    }
+
     pub fn config(&self) -> Config {
         let relay = std::fs::read_to_string(self.paths.relay_toml())
             .ok()

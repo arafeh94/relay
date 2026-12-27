@@ -899,6 +899,13 @@ impl App {
         match ev {
             Ev::Providers(v) => {
                 let (ps, routes) = parse_providers(&v);
+                // An open list keeps its row: one may have come or gone above it.
+                let at = |sel: usize| self.providers.get(sel).and_then(|p| ps.iter().position(|n| n.name == p.name)).unwrap_or(0);
+                match &mut self.overlay {
+                    Overlay::Provider(v) => v.sel = at(v.sel),
+                    Overlay::New(n) => n.provider = at(n.provider),
+                    _ => {}
+                }
                 self.providers = ps;
                 self.routes = routes;
                 if self.default_provider.is_none() {
@@ -1157,7 +1164,23 @@ impl App {
                 Err(e) => self.error(e),
             },
             Ev::Models(p, list) => {
+                // The model under the cursor stays under it when the list changes.
+                let known = self.models.get(&p).cloned().unwrap_or_default();
+                let keep = |i: usize| known.get(i).and_then(|m| list.iter().position(|n| n == m)).unwrap_or(0);
+                let mut first = false;
+                match &mut self.overlay {
+                    Overlay::Provider(ProviderView { sel, model, .. }) | Overlay::New(NewView { provider: sel, model, .. })
+                        if self.providers.get(*sel).is_some_and(|x| x.name == p) =>
+                    {
+                        *model = keep(*model);
+                        first = known.is_empty();
+                    }
+                    _ => {}
+                }
                 self.models.insert(p, list);
+                if first {
+                    self.align_model();
+                }
             }
             Ev::Resumable(cwd, provider, list) => {
                 if let Overlay::New(n) = &mut self.overlay {
@@ -1213,6 +1236,22 @@ impl App {
         let sel = self.providers.iter().position(|p| p.name == cur).unwrap_or(0);
         self.overlay = Overlay::Provider(ProviderView { sel, model: 0, test: None });
         self.load_models_for_sel();
+    }
+
+    /// Asks Relay again for the providers and every model, also of CLIs installed meanwhile: the list on screen changes
+    /// when they come.
+    fn refresh_models(&mut self) {
+        let (c, tx) = (self.client.clone(), self.tx.clone());
+        spawn(async move {
+            let Ok(all) = c.call("models", json!({"refresh": true})).await else { return };
+            if let Ok(v) = c.call("providers", json!({})).await {
+                let _ = tx.send(Ev::Providers(v));
+            }
+            for p in all.as_array().into_iter().flatten() {
+                let list = p["models"].as_array().into_iter().flatten().filter_map(|m| m["model"].as_str().map(String::from)).collect();
+                let _ = tx.send(Ev::Models(p["provider"].as_str().unwrap_or("").into(), list));
+            }
+        });
     }
 
     fn load_models_for_sel(&mut self) {
@@ -1416,7 +1455,10 @@ impl App {
         match cmd {
             "/new" => self.open_new(false),
             "/resume" => self.open_new(true),
-            "/provider" | "/model" => self.open_provider(),
+            "/provider" | "/model" => {
+                self.open_provider();
+                self.refresh_models();
+            }
             "/git" => self.open_git(false),
             "/tasks" => self.open_tasks(),
             "/help" => self.overlay = Overlay::Help,

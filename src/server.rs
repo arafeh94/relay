@@ -150,6 +150,16 @@ pub async fn start(app: Arc<App>, port: u16) -> Result<(SocketAddr, tokio::task:
             }
         });
     }
+    // A CLI installed while Relay runs is a provider within a minute (and at once when the models are refreshed).
+    let (scanning, stop) = (app.clone(), app.shutdown.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => scanning.scan().await,
+                _ = stop.cancelled() => break,
+            }
+        }
+    });
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).with_graceful_shutdown(shutdown.cancelled_owned()).await;
     });

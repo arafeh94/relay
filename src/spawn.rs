@@ -16,10 +16,19 @@ pub struct Resolved {
 
 const EXTS: &[&str] = &["exe", "cmd", "bat", "com", "js"];
 
+/// Folders put on PATH since Relay started ([`crate::userpath::now`]): searched after its own PATH.
+pub static NEW_DIRS: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// Is this command there? One given with its path counts as there: a wrong path is the file's mistake, to be shown.
+pub fn installed(cmd: &str) -> bool {
+    cmd.contains(['{', '/', '\\']) || locate(cmd).is_some()
+}
+
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let new = NEW_DIRS.read().map(|d| d.clone()).unwrap_or_default();
     let has_ext = Path::new(name).extension().is_some();
-    for dir in std::env::split_paths(&path) {
+    for dir in std::env::split_paths(&path).chain(new) {
         if has_ext {
             let p = dir.join(name);
             if p.is_file() {

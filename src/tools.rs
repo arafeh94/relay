@@ -174,6 +174,11 @@ impl Drop for Stops {
     }
 }
 
+/// Is the provider's CLI on this PC? Uninstalled, it's left out of the lists; its file stays for when it's back.
+fn here(p: &provider::Provider) -> bool {
+    p.is_builtin_runner() || p.run.first().is_none_or(|c| crate::spawn::installed(c))
+}
+
 /// More at once than this is no use to anyone.
 const MOST_AGENTS: u32 = 32;
 
@@ -299,10 +304,10 @@ impl RelayServer {
 
 #[tool_router(router = core_router)]
 impl RelayServer {
-    #[tool(description = "List providers: reachable, auth status, version, bench state, queue, supported features. Templates (no endpoint yet) and broken files are listed too.")]
+    #[tool(description = "List providers: reachable, auth status, version, bench state, queue, supported features. Those whose CLI is not installed (any more), templates (no endpoint yet) and broken files are listed apart.")]
     async fn providers(&self) -> Result<String, String> {
         let cfg = self.app.config();
-        let futs = cfg.providers.values().map(|p| {
+        let futs = cfg.providers.values().filter(|p| here(p)).map(|p| {
             let app = self.app.clone();
             let p = p.clone();
             async move {
@@ -354,22 +359,29 @@ impl RelayServer {
             .map(|t| json!({"name": t.provider.name, "description": t.provider.description, "file": t.file, "note": crate::app::template_note(t)}))
             .collect();
         let errors: Vec<_> = cfg.errors.iter().map(|(n, e)| json!({"file": format!("{n}.toml"), "error": e})).collect();
-        to_json(json!({"providers": list, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))
+        let gone: Vec<_> = cfg.providers.values().filter(|p| !here(p)).map(|p| json!({"name": p.name, "command": p.run[0]})).collect();
+        to_json(json!({"providers": list, "not_installed": gone, "templates": templates, "file_errors": errors, "routes": cfg.routes.route}))
     }
 
-    #[tool(description = "Discovered models per provider, with a `free` flag and where each came from (static, command, url). Cached; refresh=true re-discovers.")]
+    #[tool(description = "Discovered models per provider, with a `free` flag and where each came from (static, command, url). Cached; refresh=true re-discovers, and first looks for CLIs installed meanwhile. Providers whose CLI isn't installed are left out.")]
     async fn models(&self, Parameters(a): Parameters<ModelsArgs>) -> Result<String, String> {
+        let refresh = a.refresh.unwrap_or(false);
+        if refresh {
+            self.app.scan().await;
+        }
         let cfg = self.app.config();
         let list: Vec<_> = match &a.provider {
             Some(n) => vec![cfg.provider(n)?],
-            None => cfg.providers.values().cloned().collect(),
+            None => cfg.providers.values().filter(|p| here(p)).cloned().collect(),
         };
-        let mut out = Vec::new();
-        for p in list {
-            let l = crate::models::list(&self.app.db, &p, a.refresh.unwrap_or(false)).await;
-            out.push(json!({"provider": p.name, "default": p.default_model(), "models": l.models, "fetched": l.fetched, "error": l.error}));
-        }
-        to_json(out)
+        let futs = list.into_iter().map(|p| {
+            let app = self.app.clone();
+            async move {
+                let l = crate::models::list(&app.db, &p, refresh).await;
+                json!({"provider": p.name, "default": p.default_model(), "models": l.models, "fetched": l.fetched, "error": l.error})
+            }
+        });
+        to_json(futures::future::join_all(futs).await)
     }
 
     #[tool(description = "Whether each provider's CLI is signed in, and the login command to run if not.")]
