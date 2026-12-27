@@ -741,7 +741,7 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
         }
     };
     team.know(&event, &task, turn);
-    team.news(&task, json!({"task": task}));
+    team.news(&task, json!({"task": task, "turn": turn}));
     // Stopped while it was starting.
     if team.parts.lock().unwrap().iter().any(|p| p.event == event && p.state != State::Working) {
         stop_task(app, &task);
@@ -782,6 +782,9 @@ fn watch(app: &Arc<App>, team: &Arc<Team>, event: String, task: String, turn: i6
         if !brought.is_empty() {
             said = format!("{said}\n\n[Relay: {brought}]").trim_start().into();
         }
+        // Its log and changes are those of its turns: the task goes on in the conversation's next ask.
+        let last = turns(turn).iter().map(|t| t.n).max().unwrap_or(turn);
+        team.tell(json!({"agent": event, "task": task, "turn": turn, "last": last}));
         let tokens = Some(turns(turn).iter().map(|t| (t.tokens_in + t.tokens_out).max(0) as u64).sum());
         let error = row.error.as_deref().unwrap_or("unknown error");
         match row.state.as_str() {

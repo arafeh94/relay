@@ -198,6 +198,12 @@ fn context_meter(app: &App, row: &TaskRow, turns: &[tasks::TurnRow]) -> Value {
 }
 
 pub fn changes_of(row: &TaskRow, turns: &[tasks::TurnRow], all: bool, diff: bool) -> Result<changes::Changes, String> {
+    let (before, after) = sides(row, turns, all)?;
+    changes::compare(&before, &after, diff).map_err(|e| format!("{e:#}"))
+}
+
+/// The folder before and after the latest turn, or all of them.
+fn sides(row: &TaskRow, turns: &[tasks::TurnRow], all: bool) -> Result<(changes::Snapshot, changes::Snapshot), String> {
     let pick: Vec<&tasks::TurnRow> = turns.iter().filter(|t| t.before.is_some()).collect();
     let (first, last) = match (pick.first(), pick.last()) {
         (Some(f), Some(l)) => (if all { *f } else { *l }, *l),
@@ -208,7 +214,7 @@ pub fn changes_of(row: &TaskRow, turns: &[tasks::TurnRow], all: bool, diff: bool
         Some(a) => serde_json::from_str(a).map_err(|e| e.to_string())?,
         None => changes::snapshot(std::path::Path::new(&row.cwd)).map_err(|e| format!("{e:#}"))?,
     };
-    changes::compare(&before, &after, diff).map_err(|e| format!("{e:#}"))
+    Ok((before, after))
 }
 
 fn inside(dir: &str, cwd: &str) -> bool {
@@ -279,6 +285,13 @@ pub struct ChangesArgs {
     pub diff: Option<bool>,
     /// Since the task started instead of the latest turn.
     pub all: Option<bool>,
+    /// Only what these turns did: from this one ...
+    pub from_turn: Option<i64>,
+    /// ... to this one.
+    pub to_turn: Option<i64>,
+    /// Also `files`: each file's lines added and removed, and the git trees
+    /// (`git show <tree>:<path>` in `root`) to read both sides from.
+    pub files: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -405,9 +418,22 @@ impl RelayServer {
     #[tool(description = "Files a task added, modified or deleted (snapshot before vs after), optionally with the diff.")]
     async fn task_changes(&self, Parameters(a): Parameters<ChangesArgs>) -> Result<String, String> {
         let row = get_row(&self.app, &a.task_id)?;
-        let turns = self.app.db.turns(&row.id).unwrap_or_default();
-        let (all, diff) = (a.all.unwrap_or(false), a.diff.unwrap_or(false));
-        let r = tokio::task::spawn_blocking(move || changes_of(&row, &turns, all, diff)).await.map_err(|e| e.to_string())??;
+        let mut turns = self.app.db.turns(&row.id).unwrap_or_default();
+        turns.retain(|t| a.from_turn.is_none_or(|n| t.n >= n) && a.to_turn.is_none_or(|n| t.n <= n));
+        let (all, diff, files) = (a.all.unwrap_or(a.from_turn.is_some()), a.diff.unwrap_or(false), a.files.unwrap_or(false));
+        let r = tokio::task::spawn_blocking(move || {
+            let (mut before, mut after) = sides(&row, &turns, all)?;
+            // Its worktree is gone; the repo it came from still has what git keeps of it.
+            if let Some(repo) = changes::git_root(std::path::Path::new(&row.orig_cwd)) {
+                before.at_home(&repo);
+                after.at_home(&repo);
+            }
+            let mut c = changes::compare(&before, &after, diff).map_err(|e| format!("{e:#}"))?;
+            if files {
+                c.files = changes::files(&before, &after).map_err(|e| format!("{e:#}"))?;
+            }
+            Ok::<_, String>(c)
+        }).await.map_err(|e| e.to_string())??;
         to_json(r)
     }
 

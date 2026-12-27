@@ -18,6 +18,17 @@ pub enum Snapshot {
     Files { root: String, files: BTreeMap<String, (u64, i64)>, capped: bool },
 }
 
+impl Snapshot {
+    /// Read from `repo` when the worktree it was taken in is gone.
+    pub fn at_home(&mut self, repo: &Path) {
+        if let Snapshot::Git { root, .. } = self {
+            if !Path::new(root).exists() {
+                *root = repo.to_string_lossy().into();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Changes {
     pub added: Vec<String>,
@@ -27,6 +38,30 @@ pub struct Changes {
     pub diff: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Asked for: how each file changed, and the git trees both sides of it can be read from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Files>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Files {
+    pub root: String,
+    pub before: String,
+    pub after: String,
+    /// `[path, lines added, lines removed]`; null for a binary file.
+    pub lines: Vec<(String, Option<u64>, Option<u64>)>,
+}
+
+/// None: the folder isn't a git repo's.
+pub fn files(before: &Snapshot, after: &Snapshot) -> Result<Option<Files>> {
+    let (Snapshot::Git { root, tree: a }, Snapshot::Git { tree: b, .. }) = (before, after) else { return Ok(None) };
+    let out = git(Path::new(root), &["-c", "core.quotePath=false", "diff", "--numstat", "--no-renames", "-z", a, b])?;
+    let lines = out.split('\0').filter_map(|l| {
+        let mut it = l.splitn(3, '\t');
+        let (add, del, path) = (it.next()?, it.next()?, it.next()?);
+        Some((path.to_string(), add.trim().parse().ok(), del.parse().ok()))
+    });
+    Ok(Some(Files { root: root.clone(), before: a.clone(), after: b.clone(), lines: lines.collect() }))
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {

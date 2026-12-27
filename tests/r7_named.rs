@@ -297,6 +297,18 @@ async fn agents_that_edit_have_their_own_copies_and_it_comes_together() {
     for f in ["omar.txt", "lena.txt", "again.txt", "open.txt"] {
         assert!(dir.join(f).exists(), "{f}");
     }
+    // What each did, by its own turns, also once its copy is gone.
+    let known = |at: usize| rec.0.lock().unwrap().iter().filter(|e| e["last"].is_i64()).nth(at).cloned().unwrap();
+    let mine = |e: Value| json!({"task_id": e["task"], "from_turn": e["turn"], "to_turn": e["last"], "files": true});
+    let omar = (0..4).map(known).filter(|e| h.app.db.turns(e["task"].as_str().unwrap()).unwrap().len() == 2).map(mine).collect::<Vec<_>>();
+    let of = |v: &Value| v["files"]["lines"].as_array().unwrap().iter().map(|l| l[0].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(of(&h.call("task_changes", omar[0].clone()).await.1), ["omar.txt"]);
+    let id = omar[1]["task_id"].as_str().unwrap();
+    let wt = h.app.db.task_get(id).unwrap().unwrap().worktree.unwrap();
+    std::fs::rename(&wt, format!("{wt}-away")).unwrap();
+    let (ok, v) = h.call("task_changes", omar[1].clone()).await;
+    assert!(ok && of(&v) == ["again.txt"], "{v}");
+    std::fs::rename(format!("{wt}-away"), &wt).unwrap();
     // Same lines, different text: the one that comes second resolves it, and what it can't stays in its copy.
     let mut team = team();
     team[1]["model"] = json!("m-omar");
