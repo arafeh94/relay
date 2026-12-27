@@ -137,6 +137,11 @@ pub struct Live {
     pub on_session: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     pub env: std::collections::BTreeMap<String, String>,
     pub lines: Option<broadcast::Sender<String>>,
+    /// More placeholder values, and time it may be quiet beyond its timeout (its agents work meanwhile).
+    pub vars: Vec<(String, String)>,
+    pub extend: Option<tokio::sync::watch::Receiver<Duration>>,
+    /// Who asked.
+    pub by: Option<String>,
 }
 
 impl Default for RunControl {

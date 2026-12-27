@@ -415,6 +415,10 @@ impl App {
     /// Wait for a slot on `p` (FIFO). A child whose ancestor holds a slot on the
     /// same provider runs in it instead (no parent-waits-on-child deadlock).
     pub async fn acquire(self: &Arc<Self>, p: &Provider, task: &str, cancel: &CancellationToken) -> Result<Slot, String> {
+        // The agents of an ask run at once, as many as the person chose.
+        if p.parallel && crate::named::team_of(self, task).is_some() {
+            return Ok(Slot { app: self.clone(), provider: p.name.clone(), task: task.into(), borrowed: true });
+        }
         if let Some(a) = self.ancestor_holding(task, &p.name) {
             if !p.parallel {
                 return Err(format!(
@@ -497,7 +501,7 @@ pub fn append(path: &PathBuf, text: &str) {
 }
 
 /// Per-task MCP config so the task's CLI can call Relay (approve, child tasks).
-fn write_mcp_config(app: &App, p: &Provider, task: &str, dir: &std::path::Path) -> anyhow::Result<(PathBuf, String, String)> {
+pub fn write_mcp_config(app: &App, p: &Provider, task: &str, dir: &std::path::Path) -> anyhow::Result<(PathBuf, String, String)> {
     let key = crate::install::new_key();
     app.db.add_key(&format!("task:{task}"), &key, "task", Some(task))?;
     let port = *app.port.lock().unwrap();
@@ -659,13 +663,20 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
         }
     });
     let out_lock = Mutex::new(());
+    let step = crate::named::follow(app, task);
     let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
         let text = redact(text);
         let out = match stream {
             "event" => return append(&ev_log, &format!("{text}\n")),
             "stderr" => text.lines().map(|l| format!("[stderr] {l}\n")).collect::<String>(),
             "text" => text,
-            _ => return, // steps, what it said on the way, its agents: a live ask's, and the raw events have them
+            "step" => {
+                if let Some(step) = &step {
+                    step(&text);
+                }
+                return;
+            }
+            _ => return, // steps of its own agents, what it said on the way, its agents: a live ask's, and the raw events have them
         };
         let _g = out_lock.lock().unwrap();
         let at = std::fs::metadata(&out_log).map(|m| m.len()).unwrap_or(0);
@@ -978,6 +989,15 @@ pub async fn on_start(app: &Arc<App>) {
                 continue;
             };
             let host = app.paths.task_dir(&r.id).join(format!("turn-{}", last.n)).join("host");
+            // One of an ask's agents: the ask ended with the old Relay, so this ends too.
+            if r.parent.as_deref().is_some_and(crate::named::is_ask) {
+                app.ext.live(&r.id).cancel.cancel();
+                if !crate::host::resumable(&host) {
+                    let _ = app.db.turn_set(&r.id, last.n, "state", Some("cancelled"));
+                    let _ = app.db.task_set(&r.id, "state", Some("cancelled"));
+                    continue;
+                }
+            }
             if crate::host::resumable(&host) {
                 // The agent kept running under its host: follow it again.
                 tracing::info!("reattaching task {} turn {}", r.id, last.n);
@@ -1018,6 +1038,11 @@ pub async fn approve(app: &Arc<App>, task: &str, tool: &str, input: Value) -> Va
     if crate::team::is_own_tool(tool) {
         let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "allow (team tool)", "relay");
         return json!({"behavior": "allow", "updatedInput": input});
+    }
+    // One of an ask's agents: nobody is there to answer.
+    if crate::named::team_of(app, task).is_some() {
+        let _ = app.db.decision_log(task, Some(tool), Some(&input_s), "deny (nobody to ask)", "relay");
+        return json!({"behavior": "deny", "message": "Not allowed, and nobody can be asked. Do without it, and say in your report what you couldn't do."});
     }
     let (tx, rx) = oneshot::channel();
     let question = json!({"tool": tool, "input": input, "asked_at": crate::db::now()});

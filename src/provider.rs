@@ -89,6 +89,9 @@ pub struct AgentsSec {
     pub env: BTreeMap<String, String>,
     /// Added for `agents = 0`: the CLI starts none.
     pub off: Vec<String>,
+    /// Added, with `off`, for an ask that brings a named `team`: lets the CLI use Relay's `assign` and `message`.
+    /// `{relay_mcp_config}` is a file, `{relay_mcp_url}` and `{relay_key}` the same in parts.
+    pub team: Vec<String>,
 }
 
 impl AgentsSec {
@@ -453,6 +456,7 @@ impl Provider {
         has(self.extras.is_some(), "extras", &mut f);
         has(self.cancel.is_some(), "cancel", &mut f);
         has(self.agents.is_some(), "agents", &mut f);
+        has(self.agents.as_ref().is_some_and(|a| !a.team.is_empty()), "named_agents", &mut f);
         has(crate::team::reach(self, None) != crate::team::Reach::Answer, "team", &mut f);
         f
     }

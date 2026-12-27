@@ -517,7 +517,7 @@ impl RelayServer {
                 .ok_or("give `cwd`: the session's folder isn't known")?,
         };
         let args = RunTaskArgs { prompt: a.prompt, cwd, provider: Some(a.provider), mode: a.mode, notify: a.notify, ..Default::default() };
-        to_json(start_task(&self.app, NewTask { args, caller: caller(&parts), resume_session: Some(a.session), adopted: true, parent_override: None }).await?)
+        to_json(start_task(&self.app, NewTask { args, caller: caller(&parts), resume_session: Some(a.session), adopted: true, parent_override: None, known: None }).await?)
     }
 
     #[tool(description = "The conversation of a task, or of a provider session. format: text (default), md or json.")]
@@ -573,11 +573,12 @@ impl RelayServer {
             agents: None,
             events: None,
             btw: None,
+            team: None,
         };
         let (r, _) = match self.ask_inner(ask).await {
             Ok(x) => x,
             Err(_) => {
-                let ask = crate::tools::AskArgs { prompt: a.question.clone(), provider: None, model: None, route: Some(cfg.relay.summary_route.clone()), cwd: None, mode: None, attachments: None, schema: None, stream: None, session: None, agents: None, events: None, btw: None };
+                let ask = crate::tools::AskArgs { prompt: a.question.clone(), provider: None, model: None, route: Some(cfg.relay.summary_route.clone()), cwd: None, mode: None, attachments: None, schema: None, stream: None, session: None, agents: None, events: None, btw: None, team: None };
                 self.ask_inner(ask).await?
             }
         };
@@ -649,6 +650,7 @@ impl RelayServer {
             agents: None,
             events: None,
             btw: None,
+            team: None,
         };
         let (summary, via) = match self.ask_inner(ask).await {
             Ok((r, _)) if r.outcome.ok() => (r.outcome.answer, format!("{} ({})", r.provider, r.model.unwrap_or_default())),
@@ -671,7 +673,7 @@ impl RelayServer {
             ..Default::default()
         };
         parse_mode(args.mode.as_deref())?;
-        let mut r = start_task(&self.app, NewTask { args, caller: caller(&parts), resume_session: None, adopted: false, parent_override: Some(row.id.clone()) }).await?;
+        let mut r = start_task(&self.app, NewTask { args, caller: caller(&parts), resume_session: None, adopted: false, parent_override: Some(row.id.clone()), known: None }).await?;
         r["handoff_from"] = json!(row.id);
         r["summary_by"] = json!(via);
         if row.worktree.is_some() {

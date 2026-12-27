@@ -86,6 +86,7 @@ version = ["my-cli", "--version"]
               readonly = [...]                # added too in readonly mode
               env = { MY_CLI_MAX_AGENTS = "{agents}" }
               off = ["--no-agents"]           # agents = 0
+              team = ["--mcp", "{relay_mcp_config}"]   # an `ask` with a named team: lets the CLI call Relay's `assign`
 [team]        args = ["--mcp", "{relay_mcp_config}"]   # Relay's tools for a task's agent, to message the others of its
               env = { MY_KEY = "{relay_key}" }         # job; not needed when [needs_input] has {relay_mcp_config}
               shell = true                    # instead: the CLI takes no MCP server for one run, so its agent runs

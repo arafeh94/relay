@@ -129,6 +129,12 @@ pub struct AskArgs {
     /// session itself stays as it was. Needs its `provider`, the same `cwd`,
     /// and a `[btw]` section in the provider's file (feature "btw").
     pub btw: Option<String>,
+    /// Named agents this ask may use, each with a role and a provider and
+    /// model of its own: the model leads them, giving out parts of the work.
+    /// Takes the place of `agents`. Needs a provider with the feature
+    /// "named_agents"; another one runs as `agents` says. With `events` their
+    /// start also has `name`, `role`, `provider` and `model`.
+    pub team: Option<Vec<crate::named::Member>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -155,7 +161,8 @@ struct Stops {
 impl Stops {
     fn on_agent(&self, event: &str) {
         let Ok(ev) = serde_json::from_str::<Value>(event) else { return };
-        let Some(id) = ev["agent"].as_str() else { return };
+        // One of the ask's team is a task of its own, stopped as that.
+        let Some(id) = ev["agent"].as_str().filter(|id| !crate::named::is_ask(id)) else { return };
         if let Some(task) = ev["stop"].as_str() {
             self.ids.lock().unwrap().push(id.into());
             self.app.agent_stops.lock().unwrap().insert(id.into(), AgentStop { by: self.by.clone(), lines: self.lines.clone(), task: task.into() });
@@ -189,7 +196,7 @@ fn session_ok(s: &str) -> bool {
 
 impl RelayServer {
     pub fn new(app: Arc<App>) -> Self {
-        RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() + Self::team_router() }
+        RelayServer { app, tool_router: Self::core_router() + Self::task_router() + Self::session_router() + Self::extra_router() + Self::team_router() + Self::named_router() }
     }
 
     /// One plain provider call (used by `ask`, `btw` fallbacks, summaries, provider_test).
@@ -206,7 +213,7 @@ impl RelayServer {
         let p = t.provider.clone();
         let work = self.app.paths.tasks().join(format!("ask-{}", uuid::Uuid::new_v4().simple()));
         let mut section = choice.args.clone();
-        let mut vars: Vec<(String, String)> = Vec::new();
+        let mut vars = live.vars;
         let (prompt, blocks) = match prep.apply(&p, &prompt, &work, &mut section, &mut vars) {
             Ok(x) => x,
             Err(e) => return run::Outcome::fail(run::FailKind::Config, e),
@@ -226,7 +233,7 @@ impl RelayServer {
             host_dir: None,
             meta: serde_json::Value::Null,
         };
-        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, lines: live.lines, ..Default::default() }).await;
+        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, lines: live.lines, extend: live.extend, ..Default::default() }).await;
         let _ = std::fs::remove_dir_all(&work);
         out
     }
@@ -269,11 +276,21 @@ impl RelayServer {
         let prep = Arc::new(prep);
         let prep2 = prep.clone();
         let agents = a.agents.map(|n| n.min(MOST_AGENTS));
+        // Ends with this call, however it ends.
+        let team = match a.team.clone().filter(|t| !t.is_empty() && !fork) {
+            Some(t) if t.len() > MOST_AGENTS as usize => return Err(format!("at most {MOST_AGENTS} agents")),
+            Some(t) => {
+                let t = crate::named::Team::new(t, live.by.clone(), cwd.to_string_lossy().into(), mode, live.log.clone())?;
+                Some(Arc::new(crate::named::Running::start(self.app.clone(), t)))
+            }
+            None => None,
+        };
         let res = self
             .app
             .execute(targets, skips, direct, mode, "ask", None, move |t: Target, mut choice: ModeChoice| {
                 let (this, prep, prompt, cwd, mut live) = (this.clone(), prep2.clone(), prompt.clone(), cwd.clone(), live.clone());
-                let session = session.clone();
+                let (session, team) = (session.clone(), team.clone());
+                let mut prompt = prompt;
                 Box::pin(async move {
                     if let Err(e) = prep.supports(&t.provider) {
                         return run::Outcome::fail(run::FailKind::Config, e);
@@ -284,7 +301,17 @@ impl RelayServer {
                             None => return run::Outcome::fail(run::FailKind::Config, format!("{} has no [{}] section", t.provider.name, if fork { "btw" } else { "resume" })),
                         }
                     }
-                    if let (Some(n), Some(sec)) = (agents, &t.provider.agents) {
+                    if let (Some(run), Some(sec)) = (&team, t.provider.agents.as_ref().filter(|s| !s.team.is_empty())) {
+                        run.team.runs_on(&t.provider.name, t.model.clone().or_else(|| t.provider.default_model()).as_deref());
+                        match run.vars(&t.provider) {
+                            Ok(v) => live.vars = v,
+                            Err(e) => return run::Outcome::fail(run::FailKind::Config, format!("can't write the agents' MCP config: {e:#}")),
+                        }
+                        live.env = sec.apply(1, false).1;
+                        live.extend = Some(run.team.extend.subscribe());
+                        choice.args.extend(sec.off.iter().chain(&sec.team).cloned());
+                        prompt = run.team.brief() + &prompt;
+                    } else if let (Some(n), Some(sec)) = (agents, &t.provider.agents) {
                         let (args, env) = sec.apply(n, choice.mode == Some(crate::provider::Mode::Readonly));
                         choice.args.extend(args);
                         live.env = env;
@@ -410,7 +437,7 @@ impl RelayServer {
         let events = a.events == Some(true);
         let wanted = a.agents.map(|n| n.min(MOST_AGENTS));
         // The caller cancelled its call (or the connection it came on is gone): the CLI and all it started stop too.
-        let live = run::Live { cancel: ctx.ct.clone(), ..Default::default() };
+        let live = run::Live { cancel: ctx.ct.clone(), by: caller(&parts).map(|c| c.name), ..Default::default() };
         let (res, structured) = match token {
             None => self.ask_with(a, live).await?,
             Some(token) => {
@@ -482,6 +509,9 @@ impl RelayServer {
     #[tool(description = "Stop one agent of an `ask` that is running, by the `agent` id its events gave (`events: true`). Only those whose start came with `stop`; the other agents and the answer go on.")]
     async fn stop_agent(&self, Parameters(a): Parameters<StopAgentArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
         let by = caller(&parts).map(|c| c.name);
+        if crate::named::is_ask(&a.agent) {
+            return if crate::named::stop(&self.app, &a.agent, by.as_deref()) { to_json(json!({"stopping": a.agent})) } else { Err("no such agent is running".into()) };
+        }
         let line = self.app.agent_stops.lock().unwrap().get(&a.agent).filter(|s| s.by == by).map(|s| (s.lines.clone(), s.task.clone()));
         let (lines, task) = line.ok_or("no such agent is running, or it can't be stopped on its own")?;
         lines.send(crate::agents::stop_line(&task)).map_err(|_| "its answer is already ending".to_string())?;
@@ -525,6 +555,21 @@ impl RelayServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for RelayServer {
+    /// The agents of an ask, and the model that leads them, get only what is for them: every tool costs them context.
+    async fn list_tools(&self, _: Option<rmcp::model::PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+        let only = crate::named::tools_for(&self.app, ctx.extensions.get::<Parts>());
+        let mut tools = self.tool_router.list_all();
+        tools.retain(|t| only.map_or(t.name != "assign", |o| o.contains(&t.name.as_ref())));
+        Ok(rmcp::model::ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(&self, req: rmcp::model::CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if crate::named::tools_for(&self.app, ctx.extensions.get::<Parts>()).is_some_and(|o| !o.contains(&req.name.as_ref())) {
+            return Err(rmcp::ErrorData::invalid_params(format!("{} is not for an agent of an ask", req.name), None));
+        }
+        self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(self, req, ctx)).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(rmcp::model::Implementation::new("relay", env!("CARGO_PKG_VERSION")))

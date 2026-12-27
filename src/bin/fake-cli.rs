@@ -231,7 +231,7 @@ fn main() {
         }
     }
     if tool {
-        out(json!({"type": "assistant", "session_id": session, "message": {"id": "msg-1", "content": [{"type": "tool_use", "name": "Edit", "input": {}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));
+        out(json!({"type": "assistant", "session_id": session, "message": {"id": "msg-1", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "a.txt"}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));
     }
     if toolfail {
         out(json!({"type": "result", "is_error": true, "result": "crashed after editing", "session_id": session}));
