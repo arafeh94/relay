@@ -104,6 +104,8 @@ pub struct App {
     pub agent_stops: Mutex<HashMap<String, crate::tools::AgentStop>>,
     /// The teams of running asks, by the ask's id.
     pub teams: Mutex<HashMap<String, Arc<crate::named::Team>>>,
+    /// What the agents of ended asks last worked on, for the next ask of their conversation.
+    pub team_past: Mutex<HashMap<crate::named::Known, crate::named::Past>>,
     auth_cache: Mutex<HashMap<String, (Instant, AuthStatus)>>,
     pub shutdown: CancellationToken,
     pub port: Mutex<u16>,
@@ -130,6 +132,7 @@ impl App {
             last_unreachable: Mutex::new(HashMap::new()),
             agent_stops: Mutex::new(HashMap::new()),
             teams: Mutex::new(HashMap::new()),
+            team_past: Mutex::new(HashMap::new()),
             auth_cache: Mutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
             port: Mutex::new(0),

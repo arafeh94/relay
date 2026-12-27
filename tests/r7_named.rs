@@ -122,6 +122,50 @@ async fn they_run_at_the_same_time_and_a_second_part_goes_on_in_the_session() {
 }
 
 #[tokio::test]
+async fn an_agent_still_knows_its_work_in_the_conversations_next_ask() {
+    let h = harness().await;
+    let rec = Rec::default();
+    let cwd = json!(tmpdir("conv"));
+    let more = |c: &str| json!({"conversation": c, "cwd": cwd});
+    let said = |v: &Value| v["answer"].as_str().unwrap().to_string();
+    let (ok, v) = ask(&h, &rec, assign(&[("Maya", "look")]) + "x", more("t1")).await;
+    assert!(ok && !said(&v).contains("Still knows"), "{v}");
+    // On in her session, and still one of the team: her steps and report come through.
+    rec.0.lock().unwrap().clear();
+    let (_, v) = ask(&h, &rec, assign(&[("Maya", "ARGS"), ("Omar", "ARGS")]) + "x", more("t1")).await;
+    let a = said(&v);
+    assert!(a.contains("Only reads. Still knows its earlier work for you. (one m1)") && a.matches("Still knows").count() == 1, "{a}");
+    assert_eq!(a.matches("--resume").count(), 1, "{a}");
+    let ev = rec.0.lock().unwrap().clone();
+    assert_eq!(of(&ev, "Maya").last().unwrap()["state"], "done", "{ev:?}");
+    // Another conversation, none, or another model: from the start.
+    let mut other = team();
+    other[0]["model"] = json!("m2");
+    let mut changed = more("t1");
+    changed["team"] = other;
+    for m in [more("t2"), json!({"cwd": cwd}), changed] {
+        let (_, v) = ask(&h, &rec, assign(&[("Maya", "ARGS")]) + "x", m).await;
+        assert!(!said(&v).contains("--resume"), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn one_stopped_goes_on_in_the_next_ask() {
+    let h = harness().await;
+    let rec = Rec::default();
+    let more = json!({"conversation": "t", "cwd": tmpdir("conv")});
+    let stop = async {
+        let id = wait_for(|| rec.0.lock().unwrap().iter().find(|e| e["name"] == "Omar").map(|e| e["stop"].clone())).await.expect("Omar started");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(h.call("stop_agent", json!({"agent": id})).await.0);
+    };
+    let busy = format!("PIDFILE:{}", tmpdir("pid").join("pid").display()); // its session is known, then it hangs
+    let (_, ()) = tokio::join!(ask(&h, &rec, assign(&[("Omar", &busy)]) + "x", more.clone()), stop);
+    let (_, v) = ask(&h, &rec, assign(&[("Omar", "ARGS")]) + "x", more).await;
+    assert!(v["answer"].as_str().unwrap().contains("--resume"), "{v}");
+}
+
+#[tokio::test]
 async fn one_is_stopped_and_the_lead_is_told() {
     let h = harness().await;
     let rec = Rec::default();

@@ -1,13 +1,14 @@
 //! The named agents of an `ask` (its `team`): the asked model leads, and gives each a part of the work with the
 //! `assign` tool. Each is a task of its own, on whatever provider and model it was given, so one ask can bring
-//! different CLIs together. They end with the ask.
+//! different CLIs together. They end with the ask; the next one of the same
+//! `conversation` finds them knowing what they did.
 
 use crate::app::App;
 use crate::provider::{Mode, Provider};
 use crate::run::LogSink;
 use crate::server::Caller;
 use crate::task_tools::{NewTask, RunTaskArgs, get_row, start_task, start_turn};
-use crate::tasks::ACTIVE;
+use crate::tasks::{ACTIVE, TaskRow};
 use crate::tools::{RelayServer, caller};
 use axum::http::request::Parts;
 use rmcp::{handler::server::tool::Extension, handler::server::wrapper::Parameters, schemars, tool, tool_router};
@@ -23,6 +24,22 @@ const PREFIX: &str = "ask-";
 /// A report as the leader reads it is cut to this many characters, and as an event to the second.
 const REPORT: usize = 12_000;
 const SHOWN: usize = 4_000;
+
+/// An agent goes on in a later ask of its conversation unless it was last at work longer ago than this (its prompt cache
+/// is gone: all it read would be paid for again), or holds more tokens than this.
+const KEEP: Duration = Duration::from_secs(55 * 60);
+const FULL: i64 = 100_000;
+
+/// Whose conversation, its id, and the agent's name.
+pub type Known = (Option<String>, String, String);
+
+/// An agent's task from an earlier ask of its conversation.
+pub struct Past {
+    task: String,
+    /// What it was then ([`Team::kind`]): with another model, role, mode or folder it starts over.
+    kind: String,
+    at: Instant,
+}
 
 /// What the leader may call, and what its agents may.
 const LEAD_TOOLS: &[&str] = &["assign", "message", "team"];
@@ -69,6 +86,7 @@ struct Part {
     member: usize,
     title: String,
     task: Option<String>,
+    kind: String,
     state: State,
     report: String,
     started: Instant,
@@ -80,6 +98,8 @@ pub struct Team {
     pub id: String,
     /// Who asked: only they stop its agents.
     by: Option<String>,
+    /// The asker's id for the conversation this ask is part of: its agents remember the earlier ones.
+    conversation: Option<String>,
     members: Vec<Member>,
     cwd: String,
     mode: Option<Mode>,
@@ -92,7 +112,7 @@ pub struct Team {
 }
 
 impl Team {
-    pub fn new(members: Vec<Member>, by: Option<String>, cwd: String, mode: Option<Mode>, log: Option<LogSink>) -> Result<Arc<Team>, String> {
+    pub fn new(members: Vec<Member>, by: Option<String>, conversation: Option<String>, cwd: String, mode: Option<Mode>, log: Option<LogSink>) -> Result<Arc<Team>, String> {
         for (i, m) in members.iter().enumerate() {
             if m.name.trim().is_empty() || m.name.chars().count() > 40 || m.name.contains(['\n', '\r', '"']) {
                 return Err("an agent's name is 1 to 40 characters on one line".into());
@@ -105,6 +125,7 @@ impl Team {
         Ok(Arc::new(Team {
             id: format!("{PREFIX}{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             by,
+            conversation,
             members,
             cwd,
             mode,
@@ -117,6 +138,45 @@ impl Team {
 
     pub fn runs_on(&self, provider: &str, model: Option<&str>) {
         *self.own.lock().unwrap() = (provider.into(), model.map(Into::into));
+    }
+
+    /// What a member runs on: its own provider and model, else the ask's.
+    fn runs(&self, m: &Member) -> (String, Option<String>) {
+        match &m.provider {
+            Some(p) => (p.clone(), m.model.clone()),
+            None => self.own.lock().unwrap().clone(),
+        }
+    }
+
+    fn kind(&self, m: &Member) -> String {
+        json!([self.runs(m), m.role, m.about, self.mode_for(m).map(|x| x.as_str()), self.cwd]).to_string()
+    }
+
+    fn known(&self, m: &Member) -> Option<Known> {
+        Some((self.by.clone(), self.conversation.clone()?, m.name.to_lowercase()))
+    }
+
+    /// The task a member had in an earlier ask of this conversation, if it can go on in it.
+    fn past(&self, app: &App, m: &Member) -> Option<TaskRow> {
+        let task = {
+            let all = app.team_past.lock().unwrap();
+            let p = all.get(&self.known(m)?)?;
+            (p.at.elapsed() < KEEP && p.kind == self.kind(m)).then(|| p.task.clone())?
+        };
+        let row = get_row(app, &task).ok().filter(|r| r.session.is_some() && !ACTIVE.contains(&r.state.as_str()))?;
+        let full = app.db.turns(&task).ok()?.iter().rev().find_map(|t| t.context).is_some_and(|c| c as i64 >= FULL);
+        (!full).then_some(row)
+    }
+
+    /// The ask is over: what each agent did is there for the conversation's next one.
+    fn remember(&self, app: &App) {
+        let mut all = app.team_past.lock().unwrap();
+        all.retain(|_, p| p.at.elapsed() < KEEP);
+        for p in self.parts.lock().unwrap().iter() {
+            if let (Some(k), Some(task)) = (self.known(&self.members[p.member]), &p.task) {
+                all.insert(k, Past { task: task.clone(), kind: p.kind.clone(), at: Instant::now() });
+            }
+        }
     }
 
     fn find(&self, name: &str) -> Option<usize> {
@@ -179,7 +239,7 @@ impl Team {
     }
 
     /// What the leader is told about its agents, with the question's prompt.
-    pub fn brief(&self) -> String {
+    pub fn brief(&self, app: &App) -> String {
         let (own, model) = self.own.lock().unwrap().clone();
         let mut s = String::from(
             "[Relay: you lead a team. Give its agents parts of the work with the tool `mcp__relay__assign` (parts given together \
@@ -192,7 +252,9 @@ impl Team {
                 _ => model.clone().unwrap_or(own.clone()),
             };
             let about = m.about.as_deref().map(|a| format!(": {}", a.trim())).unwrap_or_default();
-            s += &format!("- {}, {}{about}{} ({on})\n", m.name, m.role, if self.mode_for(m) == Some(Mode::Readonly) { " Only reads." } else { "" });
+            let reads = if self.mode_for(m) == Some(Mode::Readonly) { " Only reads." } else { "" };
+            let knows = if self.past(app, m).is_some() { " Still knows its earlier work for you." } else { "" };
+            s += &format!("- {}, {}{about}{reads}{knows} ({on})\n", m.name, m.role);
         }
         s + "Give a part to the one whose role fits it; you needn't use them all.]\n\n"
     }
@@ -304,6 +366,7 @@ impl Drop for Running {
         for t in self.app.db.task_children(&self.team.id).unwrap_or_default().iter().filter(|t| ACTIVE.contains(&t.state.as_str())) {
             stop_task(&self.app, &t.id);
         }
+        self.team.remember(&self.app);
         self.app.teams.lock().unwrap().remove(&self.team.id);
         let _ = self.app.db.revoke_task_keys(&self.team.id);
         let _ = self.app.db.team_delete(&self.team.id);
@@ -424,19 +487,24 @@ fn told(team: &Team, asked: Option<String>) -> String {
 /// Starts one part and follows it to its end.
 async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
     let m = &team.members[i];
-    let (own, own_model) = team.own.lock().unwrap().clone();
-    let (provider, model) = match &m.provider {
-        Some(p) => (p.clone(), m.model.clone()),
-        None => (own, own_model),
-    };
+    let (provider, model) = team.runs(m);
     let event = format!("{}-{}", team.id, team.parts.lock().unwrap().len() + 1);
     let title = cut(x.title.lines().next().unwrap_or(""), 80);
     let before = team.task_of(i);
-    team.parts.lock().unwrap().push(Part { event: event.clone(), member: i, title: title.clone(), task: None, state: State::Working, report: String::new(), started: Instant::now(), told: false });
+    team.parts.lock().unwrap().push(Part { event: event.clone(), member: i, title: title.clone(), task: None, kind: team.kind(m), state: State::Working, report: String::new(), started: Instant::now(), told: false });
     team.tell(json!({"agent": event, "state": "running", "title": title, "name": m.name, "role": m.role, "provider": provider, "model": model, "stop": event}));
     // In its session when it has one: it knows what it did.
     let again = before.and_then(|t| get_row(app, &t).ok()).filter(|r| r.session.is_some() && !ACTIVE.contains(&r.state.as_str()));
-    let went = match again.map(|r| (r.id.clone(), start_turn(app, &r, format!("[Relay: the lead has another part for you.]\n\n{}", x.task), "turn"))) {
+    // Else in the one from an earlier ask of the conversation, which now works for this one.
+    let (again, note) = match again {
+        Some(r) => (Some(r), ""),
+        None => (team.past(app, m), " Files may have changed since your last one: read one again before you edit or quote it."),
+    };
+    if let Some(r) = again.as_ref().filter(|r| r.parent.as_deref() != Some(&team.id)) {
+        let _ = app.db.task_set(&r.id, "parent", Some(&team.id));
+        team.know(&event, &r.id);
+    }
+    let went = match again.map(|r| (r.id.clone(), start_turn(app, &r, format!("[Relay: the lead has another part for you.{note}]\n\n{}", x.task), "turn"))) {
         Some((id, Ok(_))) => Ok(id),
         _ => {
             let args = RunTaskArgs {

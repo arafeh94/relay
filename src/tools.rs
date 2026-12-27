@@ -135,6 +135,10 @@ pub struct AskArgs {
     /// "named_agents"; another one runs as `agents` says. With `events` their
     /// start also has `name`, `role`, `provider` and `model`.
     pub team: Option<Vec<crate::named::Member>>,
+    /// With `team`: your own id for the conversation this ask belongs to. An
+    /// agent that worked in an earlier ask with the same id goes on knowing
+    /// what it did, for 55 minutes and while there is room in its session.
+    pub conversation: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -280,7 +284,7 @@ impl RelayServer {
         let team = match a.team.clone().filter(|t| !t.is_empty() && !fork) {
             Some(t) if t.len() > MOST_AGENTS as usize => return Err(format!("at most {MOST_AGENTS} agents")),
             Some(t) => {
-                let t = crate::named::Team::new(t, live.by.clone(), cwd.to_string_lossy().into(), mode, live.log.clone())?;
+                let t = crate::named::Team::new(t, live.by.clone(), a.conversation.clone(), cwd.to_string_lossy().into(), mode, live.log.clone())?;
                 Some(Arc::new(crate::named::Running::start(self.app.clone(), t)))
             }
             None => None,
@@ -310,7 +314,7 @@ impl RelayServer {
                         live.env = sec.apply(1, false).1;
                         live.extend = Some(run.team.extend.subscribe());
                         choice.args.extend(sec.off.iter().chain(&sec.team).cloned());
-                        prompt = run.team.brief() + &prompt;
+                        prompt = run.team.brief(&this.app) + &prompt;
                     } else if let (Some(n), Some(sec)) = (agents, &t.provider.agents) {
                         let (args, env) = sec.apply(n, choice.mode == Some(crate::provider::Mode::Readonly));
                         choice.args.extend(args);
