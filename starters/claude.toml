@@ -69,8 +69,11 @@ result = "type=result:structured_output"
 # Claude Code's own agents, for an ask that says how many may run at once. It waits for them (none in the background,
 # where `claude -p` would leave them behind), and they start none of their own.
 readonly = ["--tools", "Agent"]
-env      = { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = "{agents}", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH = "1" }
+env      = { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = "{agents}", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH = "1", MCP_TOOL_TIMEOUT = "86400000", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT = "86400000" }
 off      = ["--disallowedTools", "Agent"]
+# An ask with a named team (`ask`'s `team`): Claude leads, and gives its agents their parts with Relay's `assign`, which
+# waits for them however long they take.
+team     = ["--mcp-config", "{relay_mcp_config}", "--allowedTools", "mcp__relay__assign,mcp__relay__message,mcp__relay__team"]
 
 [auth]
 run        = ["claude", "auth", "status"]

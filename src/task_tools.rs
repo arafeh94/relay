@@ -46,6 +46,8 @@ pub struct NewTask {
     pub adopted: bool,
     /// For handoff: the task this one continues from.
     pub parent_override: Option<String>,
+    /// Told its id before its first turn starts.
+    pub known: Option<Box<dyn FnOnce(&str) + Send>>,
 }
 
 fn short_id() -> String {
@@ -119,6 +121,9 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
     app.db.turn_insert(&id, 1, &a.prompt, "turn").map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(app.paths.task_dir(&id));
     app.ext.live(&id);
+    if let Some(known) = nt.known {
+        known(&id);
+    }
     app.ext.bump();
     let plan = TurnPlan { targets, skips, direct, mode, resume: nt.resume_session, continue_last: false, prep: Arc::new(prep) };
     tasks::spawn_turn(app.clone(), id.clone(), 1, a.prompt.clone(), plan);
@@ -269,7 +274,7 @@ pub struct ApproveArgs {
 impl RelayServer {
     #[tool(description = "Start an agent task that can read and modify files in `cwd`. Returns task_id at once; follow with task_status / task_result (wait_s) / task_log.")]
     async fn run_task(&self, Parameters(a): Parameters<RunTaskArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
-        to_json(start_task(&self.app, NewTask { args: a, caller: caller(&parts), resume_session: None, adopted: false, parent_override: None }).await?)
+        to_json(start_task(&self.app, NewTask { args: a, caller: caller(&parts), resume_session: None, adopted: false, parent_override: None, known: None }).await?)
     }
 
     #[tool(description = "State of a task (queued/running/needs_input/done/failed/cancelled), provider, model, elapsed, context meter, queue position, pending question, children.")]

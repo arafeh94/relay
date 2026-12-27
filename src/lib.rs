@@ -13,6 +13,7 @@ pub mod host;
 pub mod install;
 pub mod matcher;
 pub mod models;
+pub mod named;
 pub mod ollama;
 pub mod paths;
 pub mod perms;
