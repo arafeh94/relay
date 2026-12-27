@@ -120,9 +120,9 @@ async function mcpCall(config, tool, args) {
     throw new Error(e.message);
   }
   const srv = cfg?.mcpServers?.relay ?? {};
-  const url = srv.url;
+  const url = srv.env?.RELAY_AGENT_URL ?? srv.url;
   if (typeof url !== 'string') throw new Error('no url');
-  const auth = srv.headers?.Authorization;
+  const auth = srv.env?.RELAY_AGENT_KEY ? `Bearer ${srv.env.RELAY_AGENT_KEY}` : srv.headers?.Authorization;
   if (typeof auth !== 'string') throw new Error('no auth');
   const post = (body, session) => {
     const headers = { authorization: auth, accept: 'application/json, text/event-stream', 'content-type': 'application/json' };
