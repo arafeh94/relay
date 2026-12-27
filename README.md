@@ -255,6 +255,14 @@ the prompt too. DeepCode and plain Ollama models have no agents.
 `stop_agent` stops one agent of a running `ask` by the id in its events (Rust runtime); the other agents and the answer
 go on. It works for agents whose start event has `stop`: those of Claude Code and the CLIs that speak as it does.
 
+### Named agents
+
+`ask` with `team: [{name, role, about, provider?, model?, mode?}]` gives the asked model agents of its own choosing by
+name: it leads them, and hands out parts with the `assign` tool, which waits for their reports. Each is a task on its own
+provider and model (none given: the ask's), never with more rights than the ask's `mode`, and all of them end with the
+ask. The provider of the ask needs `[agents] team` ("named_agents" in its features; the Claude starter has it); the
+agents can run on any provider. Each can be stopped with `stop_agent`.
+
 ### Agents working together
 
 A task can start others with `run_task`, on any provider. A task and everything started below it is one **job**, led by
