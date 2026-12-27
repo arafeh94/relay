@@ -339,19 +339,23 @@ fn job_of(rec: &Rec) -> Option<String> {
 async fn a_job_goes_on_without_its_caller_and_can_be_followed() {
     let h = harness().await;
     let rec = Rec::default();
-    let (ok, v) = ask(&h, &rec, "TOOL hi".into(), json!({"job": true, "team": null})).await;
+    let (ok, v) = ask(&h, &rec, "TOOL hi".into(), json!({"job": "my-job-0000", "team": null})).await;
     assert!(ok && v["answer"] == "echo: TOOL hi" && v["session"].is_string() && v["tokens_out"] == 34, "{v}");
     assert!(rec.0.lock().unwrap().iter().any(|e| e["session"].is_string()));
     // The caller goes away in the middle.
     let rec = Rec::default();
     {
-        let going = ask(&h, &rec, assign(&[("Omar", "SLEEP:3\nTOOL done")]) + "x", json!({"job": true}));
+        let going = ask(&h, &rec, assign(&[("Omar", "SLEEP:3\nTOOL done")]) + "x", json!({"job": "my-job-0001"}));
         tokio::select! {
             _ = going => panic!("too early"),
             _ = wait_for(|| rec.0.lock().unwrap().iter().any(|e| e["task"].is_string()).then_some(())) => {}
         }
     }
     let id = job_of(&rec).unwrap();
+    assert_eq!(id, "ask-my-job-0001");
+    // Asked again, it isn't started twice.
+    let (ok, v) = ask(&h, &Rec::default(), "something else".into(), json!({"job": "my-job-0001"})).await;
+    assert!(ok && v["answer"].as_str().unwrap().contains("## Omar (Developer)"), "{v}");
     let (ok, v) = h.call("follow", json!({"job": id})).await;
     assert!(ok && v["answer"].as_str().unwrap().contains("## Omar (Developer)") && v["job"] == json!(id), "{v}");
     let (_, log) = h.call("task_log", json!({"task_id": id, "stream": "work"})).await;
@@ -364,7 +368,7 @@ async fn a_job_goes_on_without_its_caller_and_can_be_followed() {
         wait_for(|| rec.0.lock().unwrap().iter().any(|e| e["task"].is_string()).then_some(())).await.unwrap();
         assert!(h.call("cancel", json!({"task_id": id})).await.0);
     };
-    let ((ok, v), ()) = tokio::join!(ask(&h, &rec, assign(&[("Omar", "SLOW")]) + "x", json!({"job": true})), stop);
+    let ((ok, v), ()) = tokio::join!(ask(&h, &rec, assign(&[("Omar", "SLOW")]) + "x", json!({"job": "my-job-0002"})), stop);
     assert!(!ok && v["error"]["kind"] == "cancelled", "{v}");
     let (_, running) = h.call("tasks", json!({"state": "running"})).await;
     assert_eq!(running, json!([]));
@@ -377,7 +381,7 @@ async fn a_job_and_its_agents_outlive_a_restart_of_relay() {
     // The lead's own call breaks off with Relay, as a CLI's would: it goes on waiting with no parts.
     let prompt = assign(&[("Omar", "SLEEP:6\nTOOL omar is done")]) + "MCP {\"sleep\": 4000}\n" + &assign(&[]) + "the end";
     {
-        let going = ask(&h, &rec, prompt, json!({"job": true}));
+        let going = ask(&h, &rec, prompt, json!({"job": "my-job-0003"}));
         tokio::select! {
             _ = going => panic!("too early"),
             _ = wait_for(|| rec.0.lock().unwrap().iter().any(|e| e["task"].is_string()).then_some(())) => {}

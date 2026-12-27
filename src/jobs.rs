@@ -146,8 +146,11 @@ pub async fn follow(app: &Arc<App>, id: &str, gone: tokio_util::sync::Cancellati
     }
 }
 
-/// Starts an ask as a job. Its id.
-pub async fn start(app: &Arc<App>, a: AskArgs, by: Option<crate::server::Caller>) -> Result<String, String> {
+/// One starts at a time: a caller that asks again at once gets the same one.
+static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Starts an ask as the job its caller calls `job`, unless it runs or ran already. Its task's id.
+pub async fn start(app: &Arc<App>, job: &str, a: AskArgs, by: Option<crate::server::Caller>) -> Result<String, String> {
     use crate::task_tools::{NewTask, RunTaskArgs, start_task};
     if a.btw.is_some() {
         return Err("a side question can't be a `job`".into());
@@ -160,7 +163,14 @@ pub async fn start(app: &Arc<App>, a: AskArgs, by: Option<crate::server::Caller>
             return Err("session is not a session id".into());
         }
     }
-    let id = crate::named::new_id();
+    if !(8..=40).contains(&job.len()) || !job.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("`job` is an id of your own: 8 to 40 letters, digits and dashes".into());
+    }
+    let id = crate::named::job_id(job);
+    let _one = STARTING.lock().await;
+    if let Ok(row) = crate::task_tools::get_row(app, &id) {
+        return if row.caller == by.as_ref().map(|c| c.name.clone()) { Ok(id) } else { Err("that job is somebody else's".into()) };
+    }
     let mode = crate::tools::parse_mode(a.mode.as_deref())?;
     let cwd = a.cwd.clone().unwrap_or_else(|| app.paths.scratch().to_string_lossy().into());
     let questions = a.questions == Some(true);

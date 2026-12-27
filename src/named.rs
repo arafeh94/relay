@@ -54,6 +54,10 @@ pub fn new_id() -> String {
     format!("{PREFIX}{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
 }
 
+pub fn job_id(job: &str) -> String {
+    format!("{PREFIX}{job}")
+}
+
 /// What the leader may call, and what its agents may.
 const LEAD_TOOLS: &[&str] = &["assign", "message", "team", "approve"];
 /// The model of a job without a team.

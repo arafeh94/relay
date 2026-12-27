@@ -149,9 +149,12 @@ pub struct AskArgs {
     /// merged back as each finishes. Default false: all in the same folder.
     pub isolate: Option<bool>,
     /// Run it as a job: a Relay restart, or losing this call, doesn't end it.
-    /// The first event is {"job": id}: `follow` with it goes on from the
-    /// start, `cancel` with it ends it. Not with `btw`. Default false.
-    pub job: Option<bool>,
+    /// An id of your own for it (8 to 40 letters, digits and dashes, new each
+    /// time): "ask-<id>" is its task, the first event says so ({"job"}), and
+    /// `cancel` with that ends it. Asked again with the same id, it isn't
+    /// started twice: the call goes on with it, from its start, as `follow`
+    /// does. Not with `btw`.
+    pub job: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -552,8 +555,8 @@ impl RelayServer {
         let wanted = a.agents.map(|n| n.min(MOST_AGENTS));
         let events = a.events == Some(true);
         let progress = Progress::new(a.stream == Some(true), events, &ctx);
-        if a.job == Some(true) {
-            let id = crate::jobs::start(&self.app, a, caller(&parts)).await?;
+        if let Some(job) = a.job.clone() {
+            let id = crate::jobs::start(&self.app, &job, a, caller(&parts)).await?;
             return self.follow_job(&id, progress, ctx.ct.clone(), wanted).await;
         }
         // The caller cancelled its call (or the connection it came on is gone): the CLI and all it started stop too.
