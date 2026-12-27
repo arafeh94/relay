@@ -189,8 +189,9 @@ nothing added to `run` comes along. `providers` lists "answer" among the feature
 route skips it, and nothing falls back to another mode. If Claude Code still reports a tool or an MCP server when it
 starts, Relay stops it and gives no answer (`not_answer_only`).
 
-`relay install` keeps the provider files you have: a `claude.toml` from before this mode needs the `[answer]` section
-from [`starters/claude.toml`](starters/claude.toml) added by hand.
+`relay install` keeps the provider files you have, but adds this section to those from before the mode, as long as they
+still run their CLI the way Relay's own file does. Nothing else in them changes, the file as it was stays next to it
+(`claude.toml.bak-<date>`), and a file with an `[answer]` section is never touched.
 
 Relay reads `attachments` itself and hands over text and pictures, so they work too. `cwd`, `session`, `btw`, `agents`,
 `team`, `questions`, `isolate` and `job` are refused with this mode. The model can still be talked into a wrong or odd
@@ -200,7 +201,9 @@ Relay can't see a file that Claude Code itself adds to a prompt (`@path`; `[answ
 Claude Code check that it still does: `cargo test -- --ignored live_claude_answer`.
 
 **A key for it:** `relay key add <name> --answer-only`. It may call `ask` in this mode (its default) and nothing else: no
-other tool or mode, no `/events` or `/admin`, and no `attachments`, which would name any file on this PC.
+other tool or mode, no `/events` or `/admin`, and no attachment by `path`, which could name any file on this PC. It
+attaches a picture as data: `{"data": "<base64>", "media_type": "image/png"}` (png, jpeg, gif or webp; at most 5, 5 MB
+each and 10 MB together). Any key can send pictures so, in every mode of a plain `ask`.
 
 ## Carrying on an ask
 
@@ -347,7 +350,7 @@ CLAUDE_CONFIG_DIR = "{home}/.claude-work"
 ```
 
 It runs with that profile's sign-in and settings, and its sessions and
-transcripts are read from that folder. Tables merge with the base key by key;
+transcripts are read from that folder. The `login_hint` that `auth_status` shows signs in to that folder too. Tables merge with the base key by key;
 other values replace the base's. `{home}` is the user's home folder.
 
 Routes (`routes.toml`) are fallback chains: `provider[:model-glob]`.

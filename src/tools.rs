@@ -84,10 +84,24 @@ pub struct SaveArgs {
     pub toml: String,
 }
 
+/// An image or file on this PC by its `path`, or a picture itself: `data` and `media_type`.
 #[derive(Debug, Deserialize, schemars::JsonSchema, Clone, Default)]
+#[serde(default)]
 pub struct Attachment {
     /// Path of an image or file on this PC.
-    pub path: String,
+    pub path: Option<String>,
+    /// Instead of `path`: a picture's bytes in base64. At most 5 of them, 5 MB
+    /// each and 10 MB together. Only for a plain `ask`.
+    pub data: Option<String>,
+    /// With `data`: image/png, image/jpeg, image/gif or image/webp.
+    pub media_type: Option<String>,
+}
+
+impl Attachment {
+    /// The paths of what a task is given: it is kept with the task, so it has to be a file.
+    pub fn paths(all: &[Attachment]) -> Result<Vec<String>, String> {
+        all.iter().map(|a| a.path.clone().filter(|_| a.data.is_none()).ok_or_else(|| "an attachment's `data` is only for a plain `ask`; give a `path`".to_string())).collect()
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -184,15 +198,15 @@ impl AskArgs {
         }
     }
 
-    /// What a key that may only ask in mode "answer" can ask: that mode is its default and its only one, and the files
-    /// an attachment names on this PC aren't its to read.
+    /// What a key that may only ask in mode "answer" can ask: that mode is its default and its only one, and it
+    /// attaches pictures by their data: the files of this PC aren't its to read.
     fn answer_only(mut self) -> Result<AskArgs, String> {
         self.mode.get_or_insert_with(|| Mode::Answer.as_str().into());
         if self.checked_mode()? != Some(Mode::Answer) {
             return Err("this key may only ask in mode \"answer\"".into());
         }
-        if self.attachments.as_ref().is_some_and(|a| !a.is_empty()) {
-            return Err("this key can't attach files of this PC".into());
+        if self.attachments.iter().flatten().any(|a| a.path.is_some()) {
+            return Err("this key can't attach files of this PC; give a picture's `data` and `media_type`".into());
         }
         Ok(self)
     }

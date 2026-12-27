@@ -156,6 +156,7 @@ impl RelayServer {
             }
         }
         crate::tools::parse_mode(a.task.mode.as_deref())?;
+        crate::tools::Attachment::paths(a.task.attachments.as_deref().unwrap_or_default())?;
         let id = format!("s{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let args = serde_json::to_string(&serde_json::to_value(TaskArgsSer::from(&a.task)).unwrap()).unwrap();
         let who = caller(&parts).map(|c| c.name);

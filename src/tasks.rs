@@ -814,7 +814,7 @@ async fn requeue(app: Arc<App>, row: TaskRow, turn: TurnRow) {
         .and_then(|a| serde_json::from_str::<Vec<String>>(a).ok())
         .unwrap_or_default()
         .into_iter()
-        .map(|path| crate::tools::Attachment { path })
+        .map(|path| crate::tools::Attachment { path: Some(path), ..Default::default() })
         .collect();
     let schema = row.schema.as_deref().and_then(|s| serde_json::from_str(s).ok());
     let prep = match crate::features::Prepared::new(attachments, schema) {

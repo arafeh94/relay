@@ -157,7 +157,22 @@ async fn an_answer_only_key_does_nothing_else() {
     std::fs::write(&file, "private").unwrap();
     let (ok, v) = call_with(&c, "ask", json!({"prompt": "hi", "provider": "safe", "attachments": [{"path": file}]})).await;
     assert!(!ok && v.as_str().unwrap().contains("can't attach"), "{v}");
+    let both = json!({"path": file, "data": "x", "media_type": "image/png"});
+    assert!(!call_with(&c, "ask", json!({"prompt": "hi", "provider": "safe", "attachments": [both]})).await.0);
     assert_eq!(calls(&log), before);
+
+    // A picture it carries itself, bigger than rmcp's own limit for a request.
+    let png = |n: usize| {
+        let b = [b"\x89PNG\r\n\x1a\n".to_vec(), vec![0; n]].concat();
+        json!({"data": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b), "media_type": "image/png"})
+    };
+    let (ok, v) = call_with(&c, "ask", json!({"prompt": "see", "provider": "safe", "attachments": [png(10), png(4 << 20)]})).await;
+    assert!(ok && v["answer"] == "echo: see images:2", "{v}");
+    let before = calls(&log);
+    let (ok, v) = call_with(&c, "ask", json!({"prompt": "see", "provider": "safe", "attachments": [png(6 << 20)]})).await;
+    assert!(!ok && v.as_str().unwrap().contains("over 5 MB") && calls(&log) == before, "{v}");
+    let (ok, v) = h.call("run_task", json!({"prompt": "see", "cwd": file.parent(), "provider": "safe", "attachments": [png(10)]})).await;
+    assert!(!ok && v.as_str().unwrap().contains("only for a plain `ask`"), "{v}");
 
     let http = reqwest::Client::new();
     let status = |r: reqwest::RequestBuilder| async { r.bearer_auth(&key).send().await.unwrap().status().as_u16() };

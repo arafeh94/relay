@@ -87,6 +87,7 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
             }
         }
     }
+    let paths = a.attachments.as_deref().map(Attachment::paths).transpose()?;
     let prep = crate::features::Prepared::new(a.attachments.clone().unwrap_or_default(), a.schema.clone())?;
     let mut row = TaskRow {
         id: id.clone(),
@@ -103,7 +104,7 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
         notify: a.notify.unwrap_or(true),
         auto_compact: a.auto_compact.unwrap_or(false),
         caller: nt.caller.as_ref().map(|c| c.name.clone()),
-        attachments: a.attachments.as_ref().map(|x| serde_json::to_string(&x.iter().map(|a| &a.path).collect::<Vec<_>>()).unwrap_or_default()),
+        attachments: paths.map(|p| serde_json::to_string(&p).unwrap_or_default()),
         schema: a.schema.as_ref().map(|s| s.to_string()),
         session: nt.resume_session.clone(),
         adopted: nt.adopted,

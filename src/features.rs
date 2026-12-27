@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 const MAX_INLINE: u64 = 256 * 1024;
 const MAX_IMAGE: u64 = 20 * 1024 * 1024;
+/// Pictures sent as data: how many, how big each and all together ([`crate::server::MAX_BODY`] has room for them).
+const MAX_SENT: usize = 5;
+const MAX_SENT_IMAGE: usize = 5 * 1024 * 1024;
+const MAX_SENT_ALL: usize = 10 * 1024 * 1024;
 pub const SCHEMA_RETRIES: usize = 2;
 /// Claude Code takes a schema'd answer through its StructuredOutput tool. Asked to "answer as JSON", a model often
 /// writes the JSON as text first and is then told to call the tool: the whole conversation sent a second time.
@@ -19,6 +23,8 @@ pub const STRUCTURED_NOTE: &str =
 
 pub struct Prepared {
     pub images: Vec<PathBuf>,
+    /// Pictures sent as data: file extension, media type, bytes.
+    pub sent: Vec<(&'static str, &'static str, Vec<u8>)>,
     pub files: Vec<PathBuf>,
     pub schema: Option<Value>,
 }
@@ -33,19 +39,52 @@ fn media_type(p: &Path) -> Option<&'static str> {
     }
 }
 
+fn image_block(media: &str, bytes: &[u8]) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}})
+}
+
+/// A picture sent as data, if it is what it says it is.
+fn sent_image(data: &str, media: Option<&str>) -> Result<(&'static str, &'static str, Vec<u8>), String> {
+    let kinds = [("png", "image/png"), ("jpg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp")];
+    let (ext, media) = kinds.into_iter().find(|(_, m)| media == Some(m)).ok_or("an attachment's `data` needs `media_type`: image/png, image/jpeg, image/gif or image/webp")?;
+    if data.len() > MAX_SENT_IMAGE.div_ceil(3) * 4 {
+        return Err("a picture is over 5 MB".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("an attachment's `data` is not base64: {e}"))?;
+    let is = match ext {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "gif" => bytes.starts_with(b"GIF8"),
+        _ => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+    };
+    if is { Ok((ext, media, bytes)) } else { Err(format!("an attachment's `data` is not {media}")) }
+}
+
 impl Prepared {
     pub fn new(attachments: Vec<Attachment>, schema: Option<Value>) -> Result<Prepared, String> {
         let mut images = vec![];
         let mut files = vec![];
+        let mut sent = vec![];
         for a in attachments {
-            let p = PathBuf::from(&a.path);
-            let md = std::fs::metadata(&p).map_err(|e| format!("attachment {}: {e}", a.path))?;
+            let path = match (a.path, a.data) {
+                (Some(p), None) => p,
+                (None, Some(d)) => {
+                    sent.push(sent_image(&d, a.media_type.as_deref())?);
+                    if sent.len() > MAX_SENT || sent.iter().map(|(_, _, b)| b.len()).sum::<usize>() > MAX_SENT_ALL {
+                        return Err(format!("too many pictures: at most {MAX_SENT}, and 10 MB together"));
+                    }
+                    continue;
+                }
+                _ => return Err("an attachment needs `path`, or `data` and `media_type`".into()),
+            };
+            let p = PathBuf::from(&path);
+            let md = std::fs::metadata(&p).map_err(|e| format!("attachment {path}: {e}"))?;
             if !md.is_file() {
-                return Err(format!("attachment {} is not a file", a.path));
+                return Err(format!("attachment {path} is not a file"));
             }
             if media_type(&p).is_some() {
                 if md.len() > MAX_IMAGE {
-                    return Err(format!("image {} is over 20 MB", a.path));
+                    return Err(format!("image {path} is over 20 MB"));
                 }
                 images.push(p);
             } else {
@@ -55,11 +94,11 @@ impl Prepared {
         if let Some(s) = &schema {
             jsonschema::validator_for(s).map_err(|e| format!("schema is not a valid JSON Schema: {e}"))?;
         }
-        Ok(Prepared { images, files, schema })
+        Ok(Prepared { images, sent, files, schema })
     }
 
     pub fn none() -> Prepared {
-        Prepared { images: vec![], files: vec![], schema: None }
+        Prepared { images: vec![], sent: vec![], files: vec![], schema: None }
     }
 
     fn image_mode(p: &Provider) -> Option<&str> {
@@ -71,7 +110,7 @@ impl Prepared {
 
     /// Can this provider take these attachments? (Routes skip it if not.)
     pub fn supports(&self, p: &Provider) -> Result<(), String> {
-        if !self.images.is_empty() {
+        if !self.images.is_empty() || !self.sent.is_empty() {
             match Self::image_mode(p) {
                 Some("stdin-jsonl") if p.prompt == crate::provider::PromptMode::StdinJsonl => {}
                 Some("args") | Some("ollama") => {}
@@ -125,7 +164,19 @@ impl Prepared {
             let text = String::from_utf8(bytes).map_err(|_| format!("{} is not a text file; only text files can be inlined", f.display()))?;
             prompt.push_str(&format!("\n\n--- file: {} ---\n{}\n--- end of file ---", f.display(), text));
         }
-        for img in &self.images {
+        let by_path = Self::image_mode(p) == Some("args");
+        let mut images = self.images.clone();
+        for (i, (ext, media, bytes)) in self.sent.iter().enumerate() {
+            if by_path {
+                // For CLIs that open the picture themselves: a file that goes with the call's folder.
+                let f = work.join(format!("picture-{}.{ext}", i + 1));
+                std::fs::create_dir_all(work).and_then(|_| std::fs::write(&f, bytes)).map_err(|e| format!("can't write a picture: {e}"))?;
+                images.push(f);
+            } else {
+                blocks.push(image_block(media, bytes));
+            }
+        }
+        for img in &images {
             match Self::image_mode(p) {
                 Some("args") => {
                     let a = p.attach.as_ref().unwrap();
@@ -135,8 +186,7 @@ impl Prepared {
                     }
                 }
                 _ => {
-                    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(img).map_err(|e| e.to_string())?);
-                    blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": media_type(img).unwrap_or("image/png"), "data": data}}));
+                    blocks.push(image_block(media_type(img).unwrap_or("image/png"), &std::fs::read(img).map_err(|e| e.to_string())?));
                 }
             }
         }
@@ -301,6 +351,39 @@ impl RelayServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_sent_as_data_is_checked() {
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let png = |n: usize| [b"\x89PNG\r\n\x1a\n".to_vec(), vec![0; n]].concat();
+        let at = |data: String, m: Option<&str>| Attachment { data: Some(data), media_type: m.map(String::from), path: None };
+        let new = |a: Vec<Attachment>| Prepared::new(a, None).map(|p| p.sent.len());
+        assert_eq!(new(vec![at(b64(&png(3)), Some("image/png")), at(b64(b"\xff\xd8\xff\xe0"), Some("image/jpeg"))]), Ok(2));
+        for (a, why) in [
+            (at(b64(&png(3)), None), "media_type"),
+            (at(b64(b"<svg/>"), Some("image/svg+xml")), "media_type"),
+            (at(b64(b"text"), Some("image/png")), "is not image/png"),
+            (at("%%".into(), Some("image/png")), "not base64"),
+            (at(b64(&png(MAX_SENT_IMAGE + 1)), Some("image/png")), "over 5 MB"),
+            (Attachment { path: Some("C:/x.png".into()), ..at(b64(&png(3)), Some("image/png")) }, "needs `path`, or"),
+            (Attachment::default(), "needs `path`, or"),
+        ] {
+            assert!(new(vec![a]).unwrap_err().contains(why), "{why}");
+        }
+        assert!(new(vec![at(b64(&png(3)), Some("image/png")); MAX_SENT + 1]).unwrap_err().contains("too many"));
+        assert!(new(vec![at(b64(&png(4 << 20)), Some("image/png")); 3]).unwrap_err().contains("too many"));
+
+        // A CLI that takes pictures as paths gets a file in the call's folder.
+        let mut p = Provider { name: "x".into(), attach: Some(Default::default()), ..Default::default() };
+        let at_path = p.attach.as_mut().unwrap();
+        (at_path.images, at_path.image_args) = (Some("args".into()), vec!["-i".into(), "{path}".into()]);
+        let work = std::env::temp_dir().join(format!("relay-sent-{}", uuid::Uuid::new_v4()));
+        let mut section = vec![];
+        let prep = Prepared::new(vec![at(b64(&png(3)), Some("image/png"))], None).unwrap();
+        prep.apply(&p, "x", &work, &mut section, &mut vec![]).unwrap();
+        assert_eq!(std::fs::read(&section[1]).unwrap(), png(3));
+        let _ = std::fs::remove_dir_all(&work);
+    }
 
     #[test]
     fn a_strict_schema_asks_for_everything_and_takes_null_for_the_optional() {

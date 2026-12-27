@@ -24,6 +24,9 @@ pub struct Caller {
     pub task_id: Option<String>,
 }
 
+/// The most one request may hold: room for the pictures an ask can carry.
+pub const MAX_BODY: usize = 16 * 1024 * 1024;
+
 /// The kind of a key made with `relay key add --answer-only`: `ask` in mode "answer", nothing else.
 pub const ANSWER_KEY: &str = "answer";
 
@@ -74,6 +77,7 @@ pub fn router(app: Arc<App>, extra_hosts: Vec<String>) -> Router {
     hosts.extend(extra_hosts.iter().cloned());
     let cfg = StreamableHttpServerConfig::default()
         .with_allowed_hosts(hosts)
+        .with_max_request_body_bytes(MAX_BODY)
         .with_sse_keep_alive(Some(std::time::Duration::from_secs(15)))
         .with_cancellation_token(app.shutdown.child_token());
     let app2 = app.clone();
