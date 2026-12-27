@@ -195,6 +195,75 @@ pub fn init_data_with(paths: &Paths, home: &Path, cli_found: &dyn Fn(&str) -> bo
     Ok(report)
 }
 
+/// The lines of `name`'s section in a provider file, with the comment right above it.
+fn section_text(text: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let head = lines.iter().position(|l| l.trim_end() == format!("[{name}]"))?;
+    let from = lines[..head].iter().rposition(|l| !l.starts_with('#')).map_or(0, |i| i + 1);
+    let to = lines[head + 1..].iter().position(|l| l.starts_with(['[', '#'])).map_or(lines.len(), |i| head + 1 + i);
+    Some(lines[from..to].join("\n").trim_end().to_string())
+}
+
+/// Is this file still our starter for its CLI? The user may have added to `run` and changed other sections, but it
+/// starts the CLI as ours does and reads its output the same way: what the new section relies on.
+fn still_ours(file: &toml::Table, starter: &toml::Table) -> bool {
+    let run = |t: &toml::Table| t.get("run").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let (theirs, ours) = (run(file), run(starter));
+    !ours.is_empty() && theirs.starts_with(&ours) && ["prompt", "output", "runner"].iter().all(|k| file.get(*k) == starter.get(*k))
+}
+
+/// `text` with the starter's [answer] section at its end. None: it doesn't need one, or `Err` why it can't be added.
+fn with_answer(text: &str, starter: &str) -> Option<Result<String, &'static str>> {
+    let Ok(old) = toml::from_str::<toml::Table>(text) else { return Some(Err("the file can't be read as TOML")) };
+    if old.contains_key("answer") || old.contains_key("extends") {
+        return None; // its own, or that of the file it builds on
+    }
+    let ours: toml::Table = toml::from_str(starter).ok()?;
+    let section = section_text(starter, "answer")?;
+    if !still_ours(&old, &ours) {
+        return Some(Err("it runs its CLI in another way than Relay's own file"));
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let new = format!("{text}{}{nl}{}{nl}", if text.ends_with('\n') { "" } else { nl }, section.replace('\n', nl));
+    // Nothing else in it may have changed.
+    let same = toml::from_str::<toml::Table>(&new).is_ok_and(|mut t| t.remove("answer") == ours.get("answer").cloned() && t == old);
+    Some(if same { Ok(new) } else { Err("adding it would change the rest of the file") })
+}
+
+/// `relay install`: provider files from before `ask` had its mode "answer" get the starter's [answer] section. A file
+/// that has one is never changed, nor anything else in one that gets it; the file as it was is kept next to it.
+pub fn add_answer(paths: &Paths) -> Vec<String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    add_answer_with(paths, &home)
+}
+
+pub fn add_answer_with(paths: &Paths, home: &Path) -> Vec<String> {
+    let claude = STARTERS.iter().find(|(n, _)| *n == "claude.toml").map(|(_, t)| *t).unwrap_or_default();
+    let files = STARTERS.iter().chain(TEMPLATES).map(|(n, t)| (n.to_string(), *t));
+    let profiles = claude_profiles(home).into_iter().map(|n| (format!("{n}.toml"), claude));
+    let mut report = vec![];
+    for (name, starter) in files.chain(profiles) {
+        let file = paths.providers().join(&name);
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let shown = file.display();
+        match with_answer(&text, starter) {
+            None => {}
+            Some(Err(why)) => report.push(format!("left   {shown}: no [answer] section added (for ask's mode \"answer\"), {why}")),
+            Some(Ok(new)) => {
+                // Not *.toml: Relay would read it as a provider.
+                let kept = file.with_file_name(format!("{name}.bak-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                let part = file.with_file_name(format!("{name}.new"));
+                let done = std::fs::copy(&file, &kept).and_then(|_| std::fs::write(&part, new)).and_then(|_| std::fs::rename(&part, &file));
+                report.push(match done {
+                    Ok(()) => format!("added  [answer] to {shown} (for ask's mode \"answer\"; nothing else changed, the file before: {})", kept.display()),
+                    Err(e) => format!("left   {shown}: can't add the [answer] section: {e}"),
+                });
+            }
+        }
+    }
+    report
+}
+
 /// Copy relay.exe (and relayw.exe next to it) into <data>\bin so autostart
 /// doesn't point into a build folder. Returns the installed relay.exe.
 pub fn install_bins(paths: &Paths) -> Result<PathBuf> {
@@ -453,6 +522,56 @@ mod tests {
         let on = scan_with(&paths, &|c| ["opencode", "codex", "claude"].contains(&c));
         assert!(["codex", "claude", "claude-work", "claude-ultra"].iter().all(|n| on.contains(&n.to_string()) && live(n).is_file()), "{on:?}");
         assert!(!live("opencode").exists(), "deleted stays deleted");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn answer_is_added_to_older_files_and_nothing_else_is_touched() {
+        let (home, data) = (fake_home(), tmp("answer"));
+        let paths = Paths::at(&data);
+        init_data_with(&paths, &home, &|c| ["claude", "codex"].contains(&c)).unwrap();
+        let live = |n: &str| paths.providers().join(format!("{n}.toml"));
+        let read = |n: &str| std::fs::read_to_string(live(n)).unwrap();
+        let starter = read("claude");
+        assert!(add_answer_with(&paths, &home).is_empty(), "new files have it, profiles have claude's");
+
+        // From before the mode, edited: more in `run`, a comment, no newline at its end; a profile with a whole file of its own.
+        let answer = section_text(&starter, "answer").unwrap();
+        assert!(answer.starts_with("# `ask` with mode") && answer.contains("[answer]") && !answer.contains("[needs_input]"), "{answer}");
+        let old = starter.replace(&answer, "").replace("\"--include-partial-messages\"]\nprompt", "\"--include-partial-messages\",\n           # mine\n           \"--mcp-config\", \"mine.json\"]\nprompt");
+        let old = format!("{}\n# my last line", old.trim_end());
+        assert!(old.contains("# mine") && !old.contains("[answer]"));
+        std::fs::write(live("claude"), &old).unwrap();
+        let work = old.replace("name    = \"claude\"", "name    = \"claude-work\"").replace('\n', "\r\n");
+        std::fs::write(live("claude-work"), &work).unwrap();
+        // One that runs something else under our name.
+        let other = "name = \"claude-ultra\"\nrun = [\"wsl\", \"claude\", \"-p\"]\n";
+        std::fs::write(live("claude-ultra"), other).unwrap();
+
+        let report = add_answer_with(&paths, &home);
+        assert_eq!(report.iter().filter(|l| l.starts_with("added")).count(), 2, "{report:?}");
+        assert!(report.iter().any(|l| l.starts_with("left") && l.contains("claude-ultra")), "{report:?}");
+        assert_eq!(read("claude"), format!("{old}\n\n{answer}\n"));
+        assert_eq!(read("claude-work"), format!("{work}\r\n\r\n{}\r\n", answer.replace('\n', "\r\n")));
+        assert_eq!(read("claude-ultra"), other);
+        let kept = |n: &str| {
+            let all: Vec<_> = std::fs::read_dir(paths.providers()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{n}.toml.bak-"))).collect();
+            assert_eq!(all.len(), 1);
+            std::fs::read_to_string(all[0].path()).unwrap()
+        };
+        assert_eq!((kept("claude"), kept("claude-work")), (old, work));
+        let (all, errors) = crate::provider::load_dir(&paths.providers(), &[&paths.templates()]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(all.iter().filter(|l| l.provider.can_answer()).count() == 2);
+
+        // Again: nothing. And one of the user's own is theirs.
+        let before = read("claude");
+        assert!(add_answer_with(&paths, &home).iter().all(|l| l.starts_with("left")));
+        assert_eq!(read("claude"), before);
+        std::fs::write(live("claude"), before.replace("You answer one message", "My words")).unwrap();
+        add_answer_with(&paths, &home);
+        assert!(read("claude").contains("My words"));
         let _ = std::fs::remove_dir_all(&home);
         let _ = std::fs::remove_dir_all(&data);
     }

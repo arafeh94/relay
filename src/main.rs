@@ -385,6 +385,9 @@ async fn main() -> Result<()> {
             for line in relay::install::init_data(&paths)? {
                 println!("{line}");
             }
+            for line in relay::install::add_answer(&paths) {
+                println!("{line}");
+            }
             let exe = relay::install::install_bins(&paths)?;
             println!("binaries: {} (command: {})", exe.parent().unwrap().display(), relay::install::relay_cmd_path(&paths).display());
             match relay::userpath::add(exe.parent().unwrap()) {
