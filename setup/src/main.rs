@@ -1,7 +1,9 @@
 //! RelaySetup.exe: installs or updates Relay, and removes it.
 //!
-//!   RelaySetup.exe [/silent]              install or update
-//!   RelaySetup.exe /uninstall [/silent]   remove the programs; settings, keys and tasks stay
+//!   RelaySetup.exe                        a window that installs or updates (window.rs)
+//!   RelaySetup.exe /uninstall             the same, to remove the programs; settings, keys and tasks stay
+//!   RelaySetup.exe [/uninstall] /silent   without the window
+//!   RelaySetup.exe [/uninstall] /headless without the window, for another program: it says on stdout how far it is
 //!   RelaySetup.exe /finish                setup's own second step: starts the new version once Relay has nothing to do
 //!
 //! The work is done by `relay install`, as with install.ps1. Setup adds what an app of Windows has besides: an entry in the
@@ -12,12 +14,16 @@
 mod place;
 mod test_place;
 mod win;
+mod window;
 
 use anyhow::{Context, Result, bail};
+use std::cell::Cell;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use win::Held;
 
@@ -33,6 +39,14 @@ struct Setup {
     port: u16,
     /// For another program that installs Relay: no window, not even a question, and what happens goes to stdout.
     headless: bool,
+    /// For the window: told how far it is, and can say stop until something is changed.
+    on_step: Option<Box<dyn Fn(u32) + Send>>,
+    stop: Arc<AtomicBool>,
+    autostart: bool,
+    /// The person has already said yes to stopping what runs.
+    sure: bool,
+    /// The new version waits for work that runs.
+    later: Cell<bool>,
 }
 
 fn main() {
@@ -41,19 +55,26 @@ fn main() {
     win::keep_pipes();
     let s = Setup::new(has("headless"));
     let quiet = has("silent") || s.headless;
+    if !quiet && !has("finish") {
+        std::process::exit(match window::open(has("uninstall") || !has_programs()) {
+            Ok(code) => code,
+            Err(e) => {
+                s.log(&format!("stopped: no window: {e}"));
+                place::say(&format!("Relay's setup could not open its window.\n\n{e}"), true);
+                1
+            }
+        });
+    }
     let r = if has("finish") {
         s.finish()
     } else if has("uninstall") {
-        s.uninstall().map(|gone| if gone && !quiet { place::say("Relay was removed. Your settings, keys and tasks are still there.", false) } else if gone { s.tell("done removed") })
+        s.uninstall().map(|_| s.tell("done removed"))
     } else {
-        s.install().map(|_| if !quiet { place::say(&format!("Relay {VERSION} is installed.\n\nOpen it from the Start menu, or type relay in a new terminal."), false) } else { s.tell(&format!("done {VERSION}")) })
+        s.install().map(|_| s.tell(&format!("done {VERSION}")))
     };
     if let Err(e) = r {
         s.log(&format!("stopped: {e:#}"));
         s.tell(&format!("failed {e:#}"));
-        if !quiet && !has("finish") {
-            place::say(&format!("{e:#}"), true);
-        }
         std::process::exit(1);
     }
 }
@@ -64,11 +85,14 @@ impl Setup {
         // As src/shim.rs reads it.
         let port = std::fs::read_to_string(root.join("relay.toml")).unwrap_or_default();
         let port = port.lines().find_map(|l| l.trim().strip_prefix("port")?.trim_start().strip_prefix('=')?.split('#').next()?.trim().parse().ok()).unwrap_or(4791);
-        Setup { bin: root.join("bin"), app: root.join("app"), root, port, headless }
+        Setup { bin: root.join("bin"), app: root.join("app"), root, port, headless, on_step: None, stop: Arc::default(), autostart: true, sure: false, later: Cell::new(false) }
     }
 
     /// One line for the program that started a headless setup: "step <percent> <what>", then "done <version>" or "failed <why>".
     fn tell(&self, line: &str) {
+        if let (Some(f), Some(p)) = (&self.on_step, line.strip_prefix("step ").and_then(|l| l.split(' ').next()?.parse().ok())) {
+            f(p);
+        }
         if self.headless {
             let mut out = std::io::stdout();
             // It may have stopped listening, which is no reason to stop here.
@@ -164,6 +188,9 @@ impl Setup {
         }
         let had = win::file_version(&self.bin.join("relay.exe"));
         let newer = !node && had > win::file_version(&new);
+        if self.stop.load(Ordering::Relaxed) {
+            bail!("Cancelled");
+        }
         // ---- From here on, it is ----
         self.log(&format!("installing over {}", if node { "the Node.js runtime".into() } else { had.map(|v| format!("{}.{}.{}", v.0, v.1, v.2)).unwrap_or("nothing".into()) }));
         // An earlier setup that still waits for an idle moment: this one does that now.
@@ -186,6 +213,7 @@ impl Setup {
         let mut p = c.arg("/finish").current_dir(&self.root).creation_flags(NO_WINDOW | 0x200 /* a group of its own */).spawn()?;
         if wait(&mut p, Duration::from_secs(20))?.is_none() {
             self.log("Relay is busy: the new version starts when it is done");
+            self.later.set(true);
         }
         Ok(())
     }
@@ -204,7 +232,7 @@ impl Setup {
         let login = windows_registry::CURRENT_USER.open(&run).and_then(|k| k.get_string("Relay")).ok();
         let mut args = vec!["install"];
         // Someone who installed Relay without these keeps it so.
-        if update && !node && login.is_none() {
+        if (update && !node && login.is_none()) || !self.autostart {
             args.push("--no-autostart");
         }
         if test_place::ON || (update && !node && !in_claude()) {
@@ -377,12 +405,13 @@ impl Setup {
             self.tell("failed Relay is still working on a task");
             std::process::exit(2);
         }
-        if busy > 0 && !test_place::yes().unwrap_or_else(|| win::ask_yes(&format!("Relay is still working on {}.\n\nUninstall it and stop that work?", if busy == 1 { "a task".into() } else { format!("{busy} tasks") }))) {
+        if busy > 0 && !self.sure && !test_place::yes().unwrap_or_else(|| win::ask_yes(&format!("Relay is still working on {}.\n\nUninstall it and stop that work?", if busy == 1 { "a task".into() } else { format!("{busy} tasks") }))) {
             self.log("kept: it is working");
             // My Apps says that it was not removed.
             std::process::exit(2);
         }
         self.log("uninstalling");
+        self.tell("step 20 Stopping Relay");
         win::stop(win::programs().into_iter().filter(|p| p.within(&self.app)));
         if relay.exists() {
             let (code, said) = self.run(&relay, &["uninstall"], None, Duration::from_secs(120))?;
@@ -391,6 +420,7 @@ impl Setup {
                 bail!("Relay was not removed: {}", said.trim());
             }
         }
+        self.tell("step 70 Removing its files");
         // Supervisors first, or they start the service again.
         win::stop(win::programs().into_iter().filter(|p| p.within(&self.bin) && p.named("relayw.exe")));
         win::stop(win::programs().into_iter().filter(|p| p.within(&self.bin)));
@@ -402,6 +432,8 @@ impl Setup {
         }
         let _ = std::fs::remove_dir(&self.bin);
         let _ = std::fs::remove_file(start_menu()?);
+        // Windows keeps the folder that a program was started in.
+        let _ = std::env::set_current_dir(std::env::temp_dir());
         // A running program can't be deleted, but it can be moved away. This one is small.
         let me = std::env::current_exe()?;
         if me.starts_with(&self.app) {
@@ -411,6 +443,17 @@ impl Setup {
         patiently(|| std::fs::remove_dir_all(&self.app)).context("the app folder is still in use")?;
         self.log("removed; settings, keys and tasks stay");
         Ok(true)
+    }
+
+    /// The AI tools that Relay finds on this PC. A provider's file says nothing: it stays when the program is gone.
+    fn found(&self) -> Option<Vec<String>> {
+        let (code, said) = self.run(&self.bin.join("relay.exe"), &["providers", "--json"], None, Duration::from_secs(20)).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&said).ok().filter(|_| code.success())?;
+        Some(v["providers"].as_array()?.iter().filter_map(|p| Some(p["name"].as_str()?.to_string())).collect())
+    }
+
+    fn starts_with_windows(&self) -> bool {
+        windows_registry::CURRENT_USER.open(test_place::hkcu(RUN)).and_then(|k| k.get_string("Relay")).is_ok()
     }
 
     fn busy(&self, relay: &Path) -> usize {
@@ -503,6 +546,11 @@ fn inside(f: &mut std::fs::File) -> Result<Option<(u64, u64)>> {
     }
     let n = u64::from_le_bytes(end[..8].try_into().unwrap());
     Ok(len.checked_sub(24 + n).map(|at| (at, n)))
+}
+
+/// False in the copy that stays on the PC, which can only remove.
+fn has_programs() -> bool {
+    std::env::current_exe().and_then(std::fs::File::open).is_ok_and(|mut f| inside(&mut f).is_ok_and(|p| p.is_some()))
 }
 
 /// Unpacks them. Gzip has a checksum, so a damaged download ends here.

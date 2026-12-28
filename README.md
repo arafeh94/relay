@@ -93,7 +93,7 @@ installer lists the ones your providers use).
 
 **As a Windows app:** `setup\build.ps1` builds `setup\out\RelaySetup.exe`, one file with `relay.exe` and `relayw.exe` in it
 (`-From <folder>` takes the ones of a release). It runs `relay install` and adds a Start menu entry and an entry in the
-list of installed apps, in `%LOCALAPPDATA%\Relay\app\`. An update puts the new files in place at once and changes the
+list of installed apps, in `%LOCALAPPDATA%\Relay\app\`. Opened by a person it shows a window (install, update, remove). An update puts the new files in place at once and changes the
 service over when no task or question runs. `/silent` shows no window; `logs\setup.log` says what it did. It and
 `install.ps1` can be used on the same PC. Tests: `setup\test.py`.
 

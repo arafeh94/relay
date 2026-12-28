@@ -117,6 +117,7 @@ dependencies = [
  "flate2",
  "serde_json",
  "windows",
+ "windows-numerics",
  "windows-registry",
  "winresource",
 ]
