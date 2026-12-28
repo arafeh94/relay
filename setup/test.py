@@ -8,6 +8,8 @@ import hashlib, json, os, shutil, socket, subprocess, sys, tempfile, time, winre
 from pathlib import Path
 import psutil
 
+sys.stdout.reconfigure(encoding="utf-8")
+
 HERE = Path(__file__).resolve().parent; REPO = HERE.parent; OLD = Path(sys.argv[1])
 SETUP = HERE / "out/test/RelaySetup.exe"; NEW = REPO / "target/release"
 CSC = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"; ENTRY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Relay"; RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -163,6 +165,17 @@ def update(p):
     ok("the key is the same", (p.root / "stdio.key").read_bytes() == key); ok("claude-apps stays", (d / "claude-apps.toml").read_text() == apps); ok("the routes stay", (p.root / "routes.toml").read_text(encoding="utf-8") == routes)
     if changed: ok("the change in claude.toml stays", "# mine" in (d / "claude.toml").read_text(encoding="utf-8") or [f for f in d.rglob("*") if f.is_file() and "# mine" in f.read_text(encoding="utf-8", errors="replace")], [str(f) for f in d.rglob("*claude*")])
     ok("route apps is read", "claude-apps" in p.relay("--json", "apps"), p.relay("--json", "apps")[:300])
+
+@case("provider files that nobody changed, and changed ones")
+def providers(p):
+    p.script(OLD); d = p.root / "providers"; same = lambda f, g: f.read_text(encoding="utf-8").splitlines() == g.read_text(encoding="utf-8").splitlines()
+    for f in (d / "templates").glob("*.toml"):  # as on a PC that has their CLIs: without the two lines that say it waits
+        if (REPO / "starters" / f.name).exists(): (d / f.name).write_text("".join(f.read_text(encoding="utf-8").splitlines(True)[2:]), encoding="utf-8")
+    names = [f.name for f in d.glob("*.toml") if (REPO / "starters" / f.name).exists()]; ok("some to look at", "claude.toml" in names, names); print("  ", ", ".join(sorted(names)))
+    ok("updated", p.setup() == 0); p.runs_new(); ok("untouched ones are today's", all(same(d / n, REPO / "starters" / n) for n in names), [n for n in names if not same(d / n, REPO / "starters" / n)])
+    old = (REPO / "starters/shipped/v0.3.1-dev/claude.toml").read_text(encoding="utf-8"); (d / "claude.toml").write_text(old.replace("Claude Code with your Claude sign-in", "my own words", 1), encoding="utf-8")
+    s = p.service(); ok("again", p.setup() == 0); p.runs_new(s); new = (d / "claude.toml").read_text(encoding="utf-8"); ok("the change stays", '"my own words"' in new); ok("and the new parts are there", "--strict-mcp-config" in new and "[caller]" in new, new[:600])
+    ok("the file before is kept", list(d.glob("claude.toml.bak-*"))); ok("it loads", "my own words" in p.relay("providers"), p.relay("providers"))
 
 @case("an update that fails")
 def fails(p):
