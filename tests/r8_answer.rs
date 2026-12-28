@@ -409,3 +409,79 @@ async fn an_answer_only_key_does_nothing_else() {
     assert_eq!(h.app.db.revoke_client_key("my-apps").unwrap(), 1);
     assert!(connect(&h.base, &key).await.is_err());
 }
+
+/// One that doesn't say what tools it has, as Codex: its own list of models is changed, and the check vouches for it.
+fn items(name: &str, set: &str, flags: &[&str], more: &str) -> String {
+    let flags: String = flags.iter().map(|f| format!(", \"{f}\"")).collect();
+    let fake = fake();
+    format!(
+        r#"name = "{name}"
+run = ['{fake}', "--format", "items", "--stdin", "{{args}}"]
+prompt = "stdin"
+[model]
+args = ["--model", "{{model}}"]
+default = "m1"
+[output]
+format = "jsonl"
+done = "type=turn.completed"
+text = "item.type=agent_message:item.text"
+[attach]
+images = "args"
+image_args = ["--picture", "{{path}}"]
+[answer]
+run = ['{fake}', "--format", "items", "--stdin", "--catalog", "{{catalog}}"{flags}, "{{args}}"]
+catalog = {{ run = ['{fake}', "catalog"], models = "models[].slug", set = '{set}' }}
+check_args = ["--api", "{{check_url}}/v1"]
+events = ["type=thread.started", "type=turn.completed", "item.type=agent_message"]
+images = true
+{more}
+"#
+    )
+}
+
+#[tokio::test]
+async fn one_that_never_says_its_tools_is_vouched_for_by_the_check() {
+    let dir = tmpdir("answer-adds");
+    let own = dir.join("AGENTS.md");
+    let adds = format!("adds = [\"${{RELAY_TEST_NOWHERE:-{}}}/AGENTS.md\"]", dir.to_string_lossy().replace('\\', "/"));
+    let none = r#"{"tool": null}"#;
+    let h = H::start(&[("good", items("good", none, &[], &adds)), ("armed", items("armed", "{}", &[], "")), ("wordy", items("wordy", none, &["--wordy"], ""))], "").await;
+    let ask = |p: &str, m: &str, prompt: &str| h.call("ask", json!({"prompt": prompt, "provider": p, "model": m, "mode": "answer"}));
+    for m in ["m1", "m2"] {
+        let (ok, v) = ask("good", m, "hello").await;
+        assert!(ok && v["answer"] == "echo: hello", "{v}");
+    }
+    let lists: Vec<Value> = std::fs::read_dir(h.app.paths.catalogs()).unwrap().flatten().map(|f| serde_json::from_str(&std::fs::read_to_string(f.path()).unwrap()).unwrap()).collect();
+    assert!(lists.len() == 2 && lists.iter().all(|l| l["models"].as_array().unwrap().len() == 1 && l["models"][0]["tool"].is_null()), "{lists:?}");
+    for (p, m, why) in [("armed", "m1", "gives the model tools"), ("wordy", "m1", "more than the prompt"), ("good", "m9", "doesn't know m9")] {
+        let (ok, v) = ask(p, m, "hello").await;
+        assert!(!ok && v.as_str().unwrap().starts_with("answer_check_failed") && v.as_str().unwrap().contains(why), "{v}");
+    }
+    // It does something else than answer: stopped at once.
+    let start = std::time::Instant::now();
+    let (ok, v) = ask("good", "m1", "TOOL").await;
+    let e = v["error"]["message"].as_str().unwrap();
+    assert!(!ok && e.starts_with("not_answer_only") && e.contains("command_execution") && start.elapsed().as_secs() < 15, "{v}");
+
+    // A picture goes by its name alone, not with the user's folder.
+    let png = dir.join("holiday.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n1234").unwrap();
+    let (ok, v) = h.call("ask", json!({"prompt": "x", "provider": "good", "model": "m1", "mode": "answer", "attachments": [{"path": png}]})).await;
+    assert!(ok && v["answer"] == "picture attached-1.png 12", "{v}");
+
+    // A file that no option of it leaves out.
+    std::fs::write(&own, "mine").unwrap();
+    let (ok, v) = ask("good", "m1", "hello").await;
+    assert!(!ok && v.as_str().unwrap().contains("AGENTS.md"), "{v}");
+    std::fs::remove_file(&own).unwrap();
+    assert!(ask("good", "m1", "hello").await.0);
+
+    // The list was changed behind Relay's back: made and checked anew.
+    for f in std::fs::read_dir(h.app.paths.catalogs()).unwrap().flatten() {
+        std::fs::write(f.path(), r#"{"models": [{"slug": "m1", "tool": "shell"}]}"#).unwrap();
+    }
+    assert!(ask("good", "m1", "hello").await.0);
+    // Without a check nothing vouches for it.
+    let unchecked = items("good", none, &[], "").replace("check_args = [\"--api\", \"{check_url}/v1\"]\n", "");
+    assert!(relay::provider::parse_provider(&unchecked, None).is_err());
+}

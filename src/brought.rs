@@ -1,8 +1,8 @@
 //! What an app brings with its own request: MCP servers for this run only, a run without the user's own setup (`clean`),
 //! and fewer built-in tools. Relay knows no app; it hands on what it is given, as the provider's `[caller]` section says.
 //!
-//! A server's headers hold a key. They go to the CLI in a file of its run, never on a command line, and are gone from
-//! the disk when the run ends: nothing here is written to relay.db, a log or a transcript.
+//! A server's headers hold a key. They go to the CLI in a file of its run or in its environment, never on a command line,
+//! and are gone from the disk when the run ends: nothing here is written to relay.db, a log or a transcript.
 
 use crate::app::App;
 use crate::provider::{Mode, Provider};
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// More servers than this is no use to anyone.
 const MOST_SERVERS: usize = 16;
@@ -84,7 +85,7 @@ fn url_ok(url: &str) -> bool {
 
 impl Own {
     pub fn is_empty(&self) -> bool {
-        self.servers().is_empty() && self.tools.is_none() && !self.is_clean()
+        self.mcp_servers.is_none() && self.tools.is_none() && !self.is_clean()
     }
 
     fn servers(&self) -> &BTreeMap<String, Server> {
@@ -124,7 +125,8 @@ impl Own {
                 return Err(format!("mcp_servers.{name}: `url` must be https://, or http:// on this PC, without a user name in it"));
             }
             let plain = |v: &str| !v.contains("${") && !v.chars().any(char::is_control);
-            if !plain(&s.url) || !s.headers.iter().all(|(k, v)| name_ok(k) && plain(v)) {
+            // A brace in `url`: Relay would take it for a placeholder of its own.
+            if !plain(&s.url) || s.url.contains(['{', '}']) || !s.headers.iter().all(|(k, v)| name_ok(k) && plain(v)) {
                 // Claude Code would put this PC's environment in place of a ${NAME}.
                 return Err(format!("mcp_servers.{name}: a header is a name and one line of text, and neither it nor `url` can have ${{...}}"));
             }
@@ -148,16 +150,42 @@ impl Own {
     /// What it asks for that this provider can't do, as [field, why].
     fn cannot(&self, p: &Provider, mode: Option<Mode>) -> Vec<(&'static str, String)> {
         let mut no = vec![];
+        let own = if self.says_which() && !p.takes_servers() { p.own_servers().0.join(", ") } else { String::new() };
         if self.servers_in(mode).next().is_some() && !p.takes_servers() {
             no.push(("mcp_servers", format!("no_mcp_servers: {} can't be given MCP servers for one run", p.name)));
+        } else if self.mcp_servers.is_some() && !own.is_empty() {
+            no.push(("mcp_servers", format!("no_mcp_servers: {} always has those of its own file ({own})", p.name)));
         }
         if self.tools.is_some() && !p.limits_tools() {
             no.push(("tools", format!("no_tools_limit: {} can't be given fewer tools for one run", p.name)));
         }
         if self.is_clean() && !p.runs_clean() {
             no.push(("clean", format!("no_clean_run: {} can't run without the user's own setup", p.name)));
+        } else if self.is_clean() && !own.is_empty() {
+            no.push(("clean", format!("no_clean_run: {} always has the MCP servers of its own file ({own})", p.name)));
         }
         no
+    }
+
+    /// Does it say which MCP servers there are? Then no others may be.
+    fn says_which(&self) -> bool {
+        self.mcp_servers.is_some() || self.is_clean()
+    }
+
+    /// Are the servers that the provider's own `run` brings left out?
+    fn leaves_out(&self, p: &Provider, mode: Option<Mode>) -> bool {
+        let no = self.cannot(p, mode);
+        let can = |f: &str| !no.iter().any(|(n, _)| *n == f);
+        p.takes_servers() && (self.mcp_servers.is_some() && can("mcp_servers") || self.is_clean() && can("clean"))
+    }
+
+    /// The provider as this runs it: without the MCP servers of its own `run`, when the caller says which there are.
+    pub fn leave_out(&self, p: &Arc<Provider>, mode: Option<Mode>) -> Arc<Provider> {
+        if !self.leaves_out(p, mode) {
+            return p.clone();
+        }
+        let (names, run) = p.own_servers();
+        if names.is_empty() && run == p.run { p.clone() } else { Arc::new(Provider { run, ..(**p).clone() }) }
     }
 
     pub fn supports(&self, p: &Provider, mode: Option<Mode>) -> Result<(), String> {
@@ -167,7 +195,8 @@ impl Own {
         }
     }
 
-    /// Adds it to a run's arguments and environment, after everything else that has a say in the tools.
+    /// Adds it to a run's arguments and environment, after everything else that has a say in the tools. `p` is what
+    /// [`Own::leave_out`] made.
     pub fn apply(&self, p: &Provider, mode: Option<Mode>, work: &Path, section: &mut Vec<String>, env: &mut BTreeMap<String, String>) -> Result<(), String> {
         self.supports(p, mode)?;
         let no: Vec<&str> = self.cannot(p, mode).into_iter().map(|(f, _)| f).collect();
@@ -176,11 +205,18 @@ impl Own {
             section.extend(sec.clean.iter().cloned());
             env.extend(sec.clean_env.clone());
         }
+        if self.leaves_out(p, mode) && sec.own_mcp.first().is_some_and(|f| !p.run.contains(f) && !section.contains(f)) {
+            section.extend(sec.own_mcp.iter().cloned());
+        }
         if let (Some(want), Some(flag), false) = (&self.tools, &sec.tools, no.contains(&"tools")) {
             narrow(section, flag, want, &sec.tools_keep);
         }
         let servers: Vec<_> = if no.contains(&"mcp_servers") { vec![] } else { self.servers_in(mode).collect() };
         if servers.is_empty() {
+            return Ok(());
+        }
+        if !sec.server.is_empty() {
+            one_by_one(sec, servers, mode, section, env);
             return Ok(());
         }
         // `alwaysLoad`: the caller sent them for this request, so the model sees them without looking them up first.
@@ -210,7 +246,11 @@ impl Own {
     pub fn report(&self, p: Option<&Provider>, mode: Option<Mode>, into: &mut Value) {
         let no: Vec<&str> = p.map_or(FIELDS.to_vec(), |p| self.cannot(p, mode).into_iter().map(|(f, _)| f).collect());
         let had = |f: &str| !no.contains(&f);
-        into["mcp_servers"] = if had("mcp_servers") { self.servers_in(mode).map(|(n, _)| n.as_str()).collect() } else { json!([]) };
+        let mut servers: Vec<String> = if had("mcp_servers") { self.servers_in(mode).map(|(n, _)| n.clone()).collect() } else { vec![] };
+        if let Some(p) = p.filter(|p| !p.only_answers && mode != Some(Mode::Answer) && !self.leaves_out(p, mode)) {
+            servers.extend(p.own_servers().0);
+        }
+        into["mcp_servers"] = json!(servers);
         into["tools"] = json!(self.tools.as_ref().filter(|_| had("tools")));
         into["clean"] = json!(self.is_clean() && had("clean"));
     }
@@ -264,6 +304,35 @@ impl Own {
             if text.contains(&s) {
                 *text = text.replace(&s, "[redacted]");
             }
+        }
+    }
+}
+
+/// For a CLI that takes each server as arguments: a header's value goes in a variable, which they name.
+fn one_by_one(sec: &crate::provider::CallerSec, servers: Vec<(&String, &Server)>, mode: Option<Mode>, args: &mut Vec<String>, env: &mut BTreeMap<String, String>) {
+    let mut add = |all: &[String], with: &[(&str, &str)]| {
+        args.extend(all.iter().map(|a| with.iter().fold(a.clone(), |a, (k, v)| a.replace(&format!("{{{k}}}"), v))));
+    };
+    let mut n = 0;
+    for (name, s) in servers {
+        let name = ("name", name.as_str());
+        add(&sec.server, &[name, ("url", &s.url)]);
+        if mode == Some(Mode::Readonly) {
+            add(&sec.server_readonly, &[name]);
+        }
+        for (header, value) in &s.headers {
+            n += 1;
+            let var = format!("RELAY_CALLER_{n}");
+            add(&sec.header, &[name, ("header", header), ("env", &var)]);
+            env.insert(var, value.clone());
+        }
+        match &s.allow {
+            Some(Allowed::All(true)) => add(&sec.allow_all, &[name]),
+            Some(Allowed::Tools(t)) => t.iter().for_each(|t| add(&sec.allow_tool, &[name, ("tool", t)])),
+            _ => {}
+        }
+        if let Some(d) = s.deny.as_ref().filter(|d| !d.is_empty()) {
+            add(&sec.deny_tools, &[name, ("tools", &json!(d).to_string())]);
         }
     }
 }
@@ -417,6 +486,7 @@ mod tests {
             clean: vec!["--bare".into()],
             clean_env: [("NO_MEMORY".to_string(), "1".to_string())].into(),
             not_with: vec!["--safe-mode".into()],
+            ..Default::default()
         };
         Provider { name: "c".into(), run: vec!["cli".into()], caller: Some(caller), ..Default::default() }
     }
@@ -475,6 +545,75 @@ mod tests {
         let mut said = "no: Bearer top-secret-key, top-secret-key".to_string();
         o.redact(&mut said);
         assert_eq!(said, "no: [redacted], [redacted]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_by_one_with_the_keys_in_the_environment() {
+        let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let caller = CallerSec {
+            server: list(&["-c", "s.{name}.url=\"{url}\""]),
+            server_readonly: list(&["-c", "s.{name}.ask=1"]),
+            header: list(&["-c", "s.{name}.h.{header}={env}"]),
+            allow_all: list(&["-c", "s.{name}.all=1"]),
+            allow_tool: list(&["-c", "s.{name}.t.{tool}=1"]),
+            deny_tools: list(&["-c", "s.{name}.off={tools}"]),
+            own_mcp: list(&["--bare", "--no-apps"]),
+            clean: list(&["--bare"]),
+            ..Default::default()
+        };
+        let p = Arc::new(Provider { name: "c".into(), run: list(&["cli", "-c", "s.theirs.url=\"x\"", "-c", "model=m"]), caller: Some(caller), ..Default::default() });
+        let go = |o: Value, mode| {
+            let (o, mut args, mut env, mut said) = (own(o), vec![], BTreeMap::new(), json!({}));
+            let ran = o.leave_out(&p, Some(mode));
+            o.apply(&ran, Some(mode), Path::new("x"), &mut args, &mut env).unwrap();
+            o.report(Some(&p), Some(mode), &mut said);
+            (ran.run.join(" "), args.join(" "), env, said["mcp_servers"].clone())
+        };
+        let mine = json!({"mcp_servers": {"a": {"url": "https://x/", "headers": {"X-Key": "top-secret-key"}, "allow": ["f"], "deny": ["d"]}, "b": {"url": "https://y/", "allow": true}}});
+        let (run, args, env, had) = go(mine, Mode::Readonly);
+        assert_eq!(run, "cli -c model=m");
+        assert_eq!(args, "--bare --no-apps -c s.a.url=\"https://x/\" -c s.a.ask=1 -c s.a.h.X-Key=RELAY_CALLER_1 -c s.a.t.f=1 -c s.a.off=[\"d\"] -c s.b.url=\"https://y/\" -c s.b.ask=1 -c s.b.all=1");
+        assert_eq!((env["RELAY_CALLER_1"].as_str(), had), ("top-secret-key", json!(["a", "b"])));
+        // None at all, a clean run, and one that says nothing of it.
+        let (run, args, _, had) = go(json!({"mcp_servers": {}}), Mode::Auto);
+        assert_eq!((run.as_str(), args.as_str(), had), ("cli -c model=m", "--bare --no-apps", json!([])));
+        let (run, args, _, had) = go(json!({"clean": true}), Mode::Auto);
+        assert_eq!((run.as_str(), args.as_str(), had), ("cli -c model=m", "--bare", json!([])));
+        let (run, args, _, had) = go(json!({}), Mode::Auto);
+        assert_eq!((run, args.as_str(), had), (p.run.join(" "), "", json!(["theirs"])));
+    }
+
+    #[test]
+    fn the_files_own_servers_are_left_out_or_told() {
+        let dir = std::env::temp_dir().join(format!("relay-own-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("mine.json");
+        std::fs::write(&f, r#"{"mcpServers": {"tracker": {"url": "https://x/"}, "wiki": {"command": "w"}}}"#).unwrap();
+        let mut p = claude();
+        p.run = ["cli", "--mcp-config", &f.to_string_lossy(), "gone.json", "-x", "--mcp-config={\"mcpServers\":{\"inline\":{}}}", "--mcp-config", "{relay_mcp_config}", "{args}"].map(String::from).to_vec();
+        let names = ["gone", "inline", "tracker", "wiki"];
+        assert_eq!(p.own_servers(), (names.map(String::from).to_vec(), ["cli", "-x", "--mcp-config", "{relay_mcp_config}", "{args}"].map(String::from).to_vec()));
+        let said = |p: &Provider, o: &Own| {
+            let mut v = json!({});
+            o.report(Some(p), Some(Mode::Auto), &mut v);
+            (v["mcp_servers"].clone(), v["clean"].clone())
+        };
+        assert_eq!(said(&p, &Own::default()).0, json!(names));
+        for o in [json!({"mcp_servers": {}}), json!({"clean": true})] {
+            let o = own(o);
+            assert!(o.supports(&p, Some(Mode::Auto)).is_ok() && o.leave_out(&Arc::new(p.clone()), Some(Mode::Auto)).run.len() == 5);
+            assert_eq!(said(&p, &o).0, json!([]));
+        }
+        // One that can't leave them out.
+        p.caller = None;
+        let none = own(json!({"mcp_servers": {}}));
+        assert!(none.supports(&p, Some(Mode::Auto)).unwrap_err().starts_with("no_mcp_servers: c always has those of its own file (gone, inline"));
+        p.caller = Some(CallerSec { clean: vec!["--bare".into()], ..Default::default() });
+        assert!(own(json!({"clean": true})).supports(&p, Some(Mode::Auto)).unwrap_err().starts_with("no_clean_run: c always has"));
+        let o = own(json!({"mcp_servers": {}, "clean": true, "optional": ["mcp_servers", "clean"]}));
+        assert!(o.supports(&p, Some(Mode::Auto)).is_ok());
+        assert_eq!(said(&p, &o), (json!(names), json!(false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

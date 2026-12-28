@@ -185,20 +185,27 @@ your CLAUDE.md, memory, hooks or settings.
 
 It runs only where the provider's file has an `[answer]` section: a whole command of its own, used in place of `run`, so
 nothing added to `run` comes along. `providers` lists "answer" among the features of those that have it: `claude`,
-`claude-ollama` and plain Ollama models. Any other provider refuses with `no_answer_mode` before its CLI is started, a
-route skips it, and nothing falls back to another mode. The CLI has to report, when it starts, that it has no tool and no
-MCP server, as Claude Code does; if it doesn't, Relay stops it and gives no answer (`not_answer_only`).
+`claude-ollama`, `codex` and plain Ollama models. Any other provider refuses with `no_answer_mode` before its CLI is
+started, a route skips it, and nothing falls back to another mode. The CLI has to report, when it starts, that it has no
+tool and no MCP server, as Claude Code does; if it doesn't, Relay stops it and gives no answer (`not_answer_only`). Codex
+never says what it has: there the check below vouches for it, for each model, and Relay stops it as soon as it does
+anything but answer.
 
 Relay reads `attachments` itself and hands over text and pictures, so they work too. `cwd`, `session`, `btw`, `agents`,
 `team`, `questions`, `isolate` and `job` are refused with this mode. The model can still be talked into a wrong or odd
 answer: treat what it writes as text, never as a command.
 
-Relay can't see in a run what Claude Code itself adds to a prompt (a file named as `@path`, a CLAUDE.md), and an update
-could change that. So Relay checks it: before the mode is first used, and again after Claude Code, Relay or the provider's
-file changed, it runs the `[answer]` command once in a folder of traps, against a stand-in for the Anthropic API on this PC.
-That takes under a second and costs nothing. If more than the prompt is sent, the mode is refused with
-`answer_check_failed` and what was wrong; the other modes go on. `check` in `[answer]` says how the CLI is pointed to that
-stand-in; a section of your own without `check` isn't checked.
+Relay can't see in a run what the CLI itself adds to a prompt (a file named as `@path`, a CLAUDE.md), and an update could
+change that. So Relay checks it: before the mode is first used, and again after the CLI, Relay or the provider's file
+changed, it runs the `[answer]` command once in a folder of traps, against a stand-in for the Anthropic or OpenAI API on
+this PC. That takes under a second and costs nothing. If tools or more than the prompt are sent, the mode is refused with
+`answer_check_failed` and what was wrong; the other modes go on. `check` (variables) or `check_args` in `[answer]` says how
+the CLI is pointed to that stand-in; a section of your own without them isn't checked.
+
+Two things about Codex. It puts an `AGENTS.md` of its own folder (`~/.codex`) into every prompt, and a skill of yours into
+one that names it, and no option stops that: while you have such a file or skill, or an administrator's Codex settings are
+on this PC, the mode is refused and says which. And the check signs in with a made-up API key, not with your ChatGPT
+account.
 
 An answer has 120 seconds in all (`timeout_s` in `[answer]`), and it stops at once, with its CLI, when the caller cancels
 or its connection is gone. When the CLI isn't signed in the error is of the kind `auth` ("not signed in (sign in with: ...)"), and
@@ -232,7 +239,9 @@ Relay's own provider files know no app. An app that needs its own tools in a req
 }
 ```
 
-- `mcp_servers`: MCP servers for this run. Only what you send is there; send none, and there are none. `modes`: only when
+- `mcp_servers`: MCP servers for this run. When you send this, also an empty `{}`, there are no others: those that the
+  provider's file brings in its `run`, and the user's own, stay out. Leave the field out and the file's own are there, by
+  name in the result; so may be the user's, if the CLI loads them (Relay doesn't know those). `modes`: only when
   the run really has one of these modes (a provider's `max` can lower the one you asked for); left out: always. `allow`:
   its tools that run without asking, `true` for all of them; the others go by the mode, so in `readonly` they are refused.
   `deny`: its tools the model doesn't get. The model sees all of a server's tools in every request: bring small servers.
@@ -240,15 +249,19 @@ Relay's own provider files know no app. An app that needs its own tools in a req
 - `clean`: without the user's CLAUDE.md, memory, skills, hooks, plugins and settings. Default false. A sign-in that is in
   the user's `settings.json` is one of those settings.
 - `optional`: which of the three you can do without. A provider that can't do one that isn't here is passed over in a
-  route, and refuses when you name it: `no_mcp_servers`, `no_tools_limit` or `no_clean_run`.
+  route, and refuses when you name it: `no_mcp_servers`, `no_tools_limit` or `no_clean_run`. So is one whose file has MCP
+  servers in `run` that it can't leave out.
 
 The result says what the run had: `mcp_servers` (names), `tools` and `clean`. A Relay from before this ignores the fields
 and has none of these keys in its result. `providers` lists "mcp_servers", "tools" and "clean" among the features of those
-that can: `claude`, and the other two that run Claude Code, as the `[caller]` section of their files says.
+that can: `claude`, and the other two that run Claude Code, as the `[caller]` section of their files says. `codex` has
+`mcp_servers` and `clean`, but not `tools`: it has no list of its tools to shorten. With `mcp_servers` it runs without your
+`config.toml`, because only so your own servers stay out. It can't run `clean` while there is an `AGENTS.md` or a skill of
+yours in its folder. In mode `allow` it asks for nothing, so there `allow` changes nothing.
 
 Servers are reached over `https://`, or `http://` on this PC. One that is started by a command isn't taken: the command
-would run as you in every mode, also in `readonly`. The headers go to the CLI in a file of the run, not on its command
-line, and that file is deleted when the run ends. They are never written to relay.db, a log or a transcript. A task's next
+would run as you in every mode, also in `readonly`. The headers go to the CLI in a file of the run, which is deleted when
+the run ends, or in its environment, not on its command line. They are never written to relay.db, a log or a transcript. A task's next
 turn has them again as long as Relay runs; after a restart, `continue_task` needs `mcp_servers` once more (a turn that was
 running goes on with them). A schedule can't bring servers, nor can an agent; the tasks an agent starts keep its `tools`
 and `clean`. Named agents (`team`) get the ask's servers, each for its own mode.

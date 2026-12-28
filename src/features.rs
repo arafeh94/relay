@@ -112,6 +112,12 @@ impl Prepared {
         p.attach.as_ref().and_then(|a| a.images.as_deref())
     }
 
+    /// In mode "answer" a CLI that opens the pictures itself runs in the call's folder: it tells the model their path, and
+    /// so that is only a name.
+    pub fn in_work(&self, p: &Provider) -> bool {
+        p.only_answers && Self::image_mode(p) == Some("args") && !(self.images.is_empty() && self.sent.is_empty())
+    }
+
     /// Can this provider take these attachments? (Routes skip it if not.)
     pub fn supports(&self, p: &Provider) -> Result<(), String> {
         if !self.images.is_empty() || !self.sent.is_empty() {
@@ -178,6 +184,18 @@ impl Prepared {
                 images.push(f);
             } else {
                 blocks.push(image_block(media, bytes));
+            }
+        }
+        if self.in_work(p) {
+            for (i, f) in images.iter_mut().enumerate() {
+                let name = if f.starts_with(work) {
+                    f.file_name().unwrap_or_default().into()
+                } else {
+                    let name = PathBuf::from(format!("attached-{}", i + 1)).with_extension(f.extension().unwrap_or_default());
+                    std::fs::create_dir_all(work).and_then(|_| std::fs::copy(&*f, work.join(&name))).map_err(|e| format!("can't copy a picture: {e}"))?;
+                    name
+                };
+                *f = name;
             }
         }
         for img in &images {

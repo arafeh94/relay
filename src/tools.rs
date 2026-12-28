@@ -401,7 +401,7 @@ impl RelayServer {
         prep: &crate::features::Prepared,
         live: run::Live,
     ) -> run::Outcome {
-        let p = t.provider.clone();
+        let p = prep.own.leave_out(&t.provider, choice.mode);
         let work = self.app.paths.tasks().join(format!("ask-{}", uuid::Uuid::new_v4().simple()));
         let mut section = choice.args.clone();
         let (mut vars, mut env) = (live.vars, live.env);
@@ -412,6 +412,7 @@ impl RelayServer {
             Ok(x) => x,
             Err(e) => return run::Outcome::fail(run::FailKind::Config, e),
         };
+        let cwd = if prep.in_work(&p) { work.clone() } else { cwd };
         let req = RunRequest {
             provider: p.clone(),
             model: t.model.clone(),

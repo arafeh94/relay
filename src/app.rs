@@ -460,9 +460,9 @@ impl App {
             }
             let mut target = t.clone();
             if choice.mode == Some(Mode::Answer) {
-                let mut a = p.answering().ok_or("no_answer_mode")?;
-                match self.answer_checks.checked(self, &a, bm.as_str()).await {
-                    Ok(version) => a.checked_version = version,
+                let a = p.answering().ok_or("no_answer_mode")?;
+                let a = match self.answer_checks.checked(self, a, bm.as_str()).await {
+                    Ok(a) => a,
                     Err(e) => {
                         if direct {
                             return Err(e);
@@ -470,7 +470,7 @@ impl App {
                         skipped.push(Skip { target: t.label(), reason: e });
                         continue;
                     }
-                }
+                };
                 target.provider = Arc::new(a);
             }
             // The prompt may be a stranger's: what a failure says can hold it or the answer, so only its kind is kept.
