@@ -28,7 +28,7 @@ async fn sessions_stream_continue_and_switch() {
     assert!(d.pump_until(10, |a| !a.providers.is_empty()).await, "providers load");
     assert_eq!(d.app.default_provider.as_deref(), Some("fj"));
     let s = d.render(140, 34);
-    assert!(s.contains("Ask anything") && s.contains("Relay"), "{s}");
+    assert!(s.contains("Relay found 1 AI on this PC") && s.contains("Ask your first question"), "{s}");
 
     // first message starts a session in this folder
     d.typed("hello world");
@@ -38,8 +38,8 @@ async fn sessions_stream_continue_and_switch() {
     let task = d.app.session().task_id.clone().unwrap();
     let s = d.render(140, 34);
     assert!(s.contains("echo: hello world"), "{s}");
-    assert!(s.contains("> hello world"), "{s}");
-    assert!(s.contains("⎇ main") && s.contains("~1"), "git state of the folder: {s}");
+    assert!(s.contains("› hello world"), "{s}");
+    assert!(s.contains(" on main ~1"), "git state of the folder: {s}");
 
     // drag over the answer: highlighted, copied on release
     use crossterm::event::{MouseButton, MouseEventKind};
@@ -61,7 +61,7 @@ async fn sessions_stream_continue_and_switch() {
     assert_eq!(d.app.copied.as_ref().unwrap().last().map(String::as_str), Some("world"));
     d.mouse(MouseEventKind::Down(MouseButton::Left), x + 13, y);
     d.render(140, 34);
-    assert_eq!(d.app.copied.as_ref().unwrap().last().map(String::as_str), Some("● echo: hello world"), "{:?}", d.app.copied);
+    assert_eq!(d.app.copied.as_ref().unwrap().last().map(String::as_str), Some("echo: hello world"), "{:?}", d.app.copied);
     d.key(KeyCode::Esc, NONE);
     assert!(d.app.sel.is_none());
     // a plain click selects nothing
@@ -92,19 +92,21 @@ async fn sessions_stream_continue_and_switch() {
     d.key(KeyCode::Enter, NONE);
     assert!(d.pump_until(30, |a| a.session().state == "done").await, "second session's turn ends");
     let s = d.render(140, 34);
-    assert!(s.contains("echo: second one") && !s.contains("echo: hello world"), "{s}");
+    assert!(s.contains("› second one") && !s.contains("› hello world"), "{s}");
 
-    // one click on the first session switches back
+    // the first one is live beside it: one click switches back
+    d.render(140, 34);
     d.click(Hit::Session(first));
     assert_eq!(d.app.selected, first);
     assert!(d.pump_until(10, |a| a.session().loaded).await);
     let s = d.render(140, 34);
-    assert!(s.contains("echo: hello world") && !s.contains("echo: second one"), "{s}");
+    assert!(s.contains("› hello world") && !s.contains("› second one"), "{s}");
     // alt+↑/↓ too
     d.key(KeyCode::Up, KeyModifiers::ALT);
     assert_ne!(d.app.selected, first);
 
     // git for the session's folder
+    d.render(140, 34);
     d.click(Hit::Session(first));
     d.typed("/git");
     d.key(KeyCode::Enter, NONE);
@@ -120,15 +122,60 @@ async fn sessions_stream_continue_and_switch() {
     let (_, v) = h.call("run_task", serde_json::json!({"prompt": "from elsewhere", "provider": "fj", "cwd": cwd})).await;
     let other = v["task_id"].as_str().unwrap().to_string();
     assert!(d.pump_until(10, |a| a.sessions.iter().any(|s| s.task_id.as_deref() == Some(other.as_str()))).await, "picked up by the refresh");
-    // ...as headless: not in this terminal's list, under [headless]
+    // ...by an app: not beside the open chat, under Apps in the history
     let s = d.render(140, 34);
-    assert!(!s.contains("from elsewhere") && s.contains("[headless]"), "{s}");
-    d.key(KeyCode::Char('t'), KeyModifiers::CONTROL);
-    assert_eq!(d.app.list, relay::tui::List::Headless);
-    assert!(d.pump_until(10, |a| a.session().caller.is_some()).await, "who started it");
+    assert!(!s.contains("from elsewhere"), "{s}");
+    d.key(KeyCode::Left, NONE);
     let s = d.render(140, 34);
-    assert!(s.contains("from elsewhere") && s.contains("by test"), "{s}");
-    assert!(!s.contains("hello world"), "own sessions stay in the other list: {s}");
+    assert!(s.contains("hello world") && !s.contains("from elsewhere"), "{s}");
+    d.key(KeyCode::Tab, NONE);
+    assert!(d.pump_until(10, |a| a.sessions.iter().any(|s| s.task_id.as_deref() == Some(other.as_str()) && s.caller.is_some() && s.loaded)).await, "who started it");
+    let s = d.render(140, 34);
+    assert!(s.contains("from elsewhere") && s.contains("Started by test"), "{s}");
+    assert!(!s.contains("second one"), "own chats stay in the other list: {s}");
+    d.key(KeyCode::Right, NONE);
+    assert_eq!(d.app.session().task_id.as_deref(), Some(other.as_str()));
+}
+
+/// A question of a chat beside the open one, answered without leaving it.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_beside_and_switches_ai() {
+    let h = H::start(&[("fj", json_provider("fj", &[], "")), ("fk", json_provider("fk", &[], ""))], "[main]\nchain = [\"fj\"]\n").await;
+    let client = Arc::new(relay::client::Client::connect_to(&h.base, &h.key).await.unwrap());
+    let cwd = tmpdir("tui-beside").display().to_string();
+    let mut d = Driver::new(client, &cwd);
+    assert!(d.pump_until(10, |a| a.providers.len() == 2).await, "providers load");
+    d.app.session_mut().provider = Some("fj".into());
+    d.typed("first chat");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.pump_until(30, |a| a.session().state == "done").await);
+    let first = d.app.session().task_id.clone().unwrap();
+
+    // another AI from here on: a new task that goes on from the first, still the same chat
+    d.typed("/provider");
+    d.key(KeyCode::Enter, NONE);
+    let to = d.app.providers.iter().position(|p| p.name == "fk").unwrap();
+    while !matches!(&d.app.overlay, Overlay::Provider(v) if v.sel == to) {
+        d.key(KeyCode::Down, NONE);
+    }
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.app.session().switch);
+    d.typed("go on");
+    d.key(KeyCode::Enter, NONE);
+    assert!(d.pump_until(40, |a| a.session().state == "done" && a.session().task_id.as_deref() != Some(first.as_str())).await, "{:?}", d.app.session());
+    let chat = d.app.selected;
+    assert_eq!(d.app.session().root.as_deref(), Some(first.as_str()));
+    let s = d.render(140, 40);
+    assert!(s.contains("fk goes on from a summary") && s.contains("› first chat") && s.contains("› go on"), "{s}");
+    assert!(d.pump_until(8, |a| a.tasks_loaded).await);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    d.pump_until(2, |_| false).await;
+    assert_eq!(d.app.sessions.iter().filter(|s| s.task_id.is_some()).count(), 1, "one chat, not two");
+    // deleted as a whole
+    d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    assert!(d.pump_until(10, |a| !a.sessions.iter().any(|s| s.uid == chat)).await);
+    assert!(!h.call("task_status", serde_json::json!({"task_id": first})).await.0, "its first half too");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -183,11 +230,12 @@ async fn clear_slash_commands_and_delete() {
     assert!(!d.app.sessions.iter().any(|s| s.uid == draft), "draft gone");
 
     // a session asks first; esc keeps it
+    d.render(140, 34);
     d.click(Hit::Session(fj));
     assert!(d.pump_until(10, |a| a.session().loaded).await);
     d.key(KeyCode::Char('d'), KeyModifiers::CONTROL);
     let s = d.render(140, 34);
-    assert!(s.contains("Erased for every app, for good.") && s.contains("ctrl+d delete"), "{s}");
+    assert!(s.contains("is removed for every app, for good.") && s.contains("ctrl+d delete"), "{s}");
     d.key(KeyCode::Esc, NONE);
     assert!(d.app.confirm_delete.is_none());
     assert!(d.app.sessions.iter().any(|s| s.uid == fj));
@@ -202,7 +250,9 @@ async fn clear_slash_commands_and_delete() {
     assert!(s.contains("deleted \"hi\""), "{s}");
 
     // a running session is refused
+    d.render(140, 34);
     d.click(Hit::Session(first));
+    assert_eq!(d.app.selected, first);
     d.typed("SLEEP:20");
     d.key(KeyCode::Enter, NONE);
     assert!(d.pump_until(10, |a| a.session().state == "running").await);

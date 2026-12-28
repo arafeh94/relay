@@ -1,6 +1,7 @@
 //! `relay` with no command: a chat screen in the terminal. Every conversation
-//! is a Relay task (so a provider session), listed in a sidebar to switch with
-//! one click; each works in its own folder, whose git state is shown.
+//! is a Relay task (so a provider session). The open one is large, up to three
+//! others run live beside it, and ← opens the history of all of them. Each
+//! works in its own folder, whose git state is shown.
 
 pub mod git;
 pub mod md;
@@ -26,7 +27,8 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 pub enum Item {
     User(String),
     Queued(String),
-    Tool { name: String, arg: String },
+    /// `diff`: an edit's lines, ('-' | '+' | ' ', text).
+    Tool { name: String, arg: String, diff: Vec<(char, String)> },
     Answer(String),
     Note(String),
     Error(String),
@@ -66,6 +68,16 @@ pub struct Session {
     /// Chat lines scrolled up from the bottom (0 = follow).
     pub scroll: usize,
     pub version: u64,
+    /// An answer is on its way to Relay: the question it still reports is the old one.
+    pub answering: bool,
+    /// When the question on screen came up.
+    pub asked: Option<Instant>,
+    /// When its last turn ended: a list of tasks asked for before that is out of date.
+    pub settled: Option<Instant>,
+    /// Another AI was picked: the next message goes to it, with a summary of this chat.
+    pub switch: bool,
+    /// The first task of a chat that went on with another AI (deleting it deletes them all).
+    pub root: Option<String>,
 }
 
 impl Session {
@@ -73,7 +85,7 @@ impl Session {
         Session {
             uid,
             task_id: None,
-            title: "New session".into(),
+            title: NEW.into(),
             cwd,
             provider: None,
             model: None,
@@ -96,11 +108,24 @@ impl Session {
             footer: None,
             scroll: 0,
             version: 0,
+            answering: false,
+            asked: None,
+            settled: None,
+            switch: false,
+            root: None,
         }
     }
 
     pub fn active(&self) -> bool {
         matches!(self.state.as_str(), "queued" | "running")
+    }
+
+    /// A question to show, with the moment it came up.
+    fn ask(&mut self, q: Option<String>) {
+        if q != self.question {
+            self.asked = q.is_some().then(Instant::now);
+        }
+        self.question = q;
     }
 
     fn touch(&mut self) {
@@ -159,6 +184,8 @@ pub struct GitView {
     pub sel: usize,
     pub detail: Option<git::Detail>,
     pub diff: Option<(String, Vec<String>, usize)>,
+    /// The picked change, under the list: (path, diff).
+    pub preview: Option<(String, Vec<String>)>,
     pub new_branch: Option<String>,
 }
 
@@ -200,8 +227,15 @@ pub struct TasksView {
     pub tail: Vec<String>,
 }
 
+/// ← : every chat, the picked one readable beside the list.
+pub struct HistView {
+    pub query: String,
+    pub sel: Option<u64>,
+}
+
 pub enum Overlay {
     None,
+    History(HistView),
     Help,
     Provider(ProviderView),
     Tasks(TasksView),
@@ -214,25 +248,30 @@ pub struct Cmd {
     pub about: &'static str,
 }
 
+/// The title of a chat before its first message.
+pub const NEW: &str = "New chat";
+
 pub const COMMANDS: &[Cmd] = &[
-    Cmd { name: "/clear", about: "Clear this session's context (where the provider can; else a fresh session here)" },
-    Cmd { name: "/compact", about: "Sent to the session's CLI: compact the conversation" },
-    Cmd { name: "/new", about: "New session (folder, provider, model) or resume one" },
-    Cmd { name: "/provider", about: "Switch provider or model" },
-    Cmd { name: "/apps", about: "Switch the model that answers apps" },
-    Cmd { name: "/git", about: "Branches, changes, log and worktrees of this folder" },
-    Cmd { name: "/tasks", about: "Every task: status, log, cancel" },
-    Cmd { name: "/run", about: "Start another session in this folder with this prompt" },
-    Cmd { name: "/resume", about: "Continue a session started elsewhere (a terminal too)" },
-    Cmd { name: "/cancel", about: "Stop the running turn" },
-    Cmd { name: "/help", about: "All commands and shortcuts" },
-    Cmd { name: "/quit", about: "Leave (sessions keep running in Relay)" },
+    Cmd { name: "/new", about: "New chat, or continue one" },
+    Cmd { name: "/provider", about: "Switch AI or model" },
+    Cmd { name: "/git", about: "Branches and changes" },
+    Cmd { name: "/tasks", about: "Every task" },
+    Cmd { name: "/history", about: "Every chat, same as ←" },
+    Cmd { name: "/clear", about: "Forget this chat so far" },
+    Cmd { name: "/compact", about: "Shorten what the AI remembers" },
+    Cmd { name: "/run", about: "Start another chat beside this one" },
+    Cmd { name: "/resume", about: "Continue a chat from a terminal" },
+    Cmd { name: "/retry", about: "Send the last message again" },
+    Cmd { name: "/cancel", about: "Stop the AI" },
+    Cmd { name: "/apps", about: "The model that answers apps" },
+    Cmd { name: "/help", about: "Shortcuts" },
+    Cmd { name: "/quit", about: "Leave, chats keep running" },
 ];
 
 pub enum Ev {
     Tasks(Vec<Value>),
     Providers(Value),
-    Opened { uid: u64, msgs: Vec<(String, String)>, live: String, log_next: u64, ev_next: u64, state: String, question: Option<String> },
+    Opened { uid: u64, msgs: Vec<(String, String)>, live: String, log_next: u64, ev_next: u64, state: String, question: Option<String>, error: Option<String> },
     Started { uid: u64, res: Result<Value, String> },
     Continued { uid: u64, res: Result<(u64, u64), String> },
     Live { task: String, text: String },
@@ -240,10 +279,13 @@ pub enum Ev {
     State { task: String, state: String },
     Queue { task: String, pos: Option<u64> },
     Question { task: String, q: String },
+    Answered { uid: u64, res: Result<(), String> },
     Done { task: String, result: Value },
     Git(String, Option<git::Summary>),
     GitDetail(String, git::Detail),
     GitDiff(String, String),
+    /// (folder, path, diff) of the picked change.
+    GitPreview(String, String, String),
     GitRan(Result<String, String>),
     Models(String, Vec<String>),
     Resumable(String, String, Vec<Value>),
@@ -255,27 +297,26 @@ pub enum Ev {
     Deleted { uid: u64, res: Result<(), String> },
 }
 
-/// Ctrl+B cycles the sidebar through these.
+/// Ctrl+B shows or hides the chats beside the open one.
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SidebarSize {
     #[default]
+    #[serde(alias = "small")]
     Extended,
-    Small,
     Hidden,
 }
 
 impl SidebarSize {
     pub fn next(self) -> SidebarSize {
         match self {
-            SidebarSize::Extended => SidebarSize::Small,
-            SidebarSize::Small => SidebarSize::Hidden,
+            SidebarSize::Extended => SidebarSize::Hidden,
             SidebarSize::Hidden => SidebarSize::Extended,
         }
     }
 }
 
-/// Which sessions the sidebar lists: the ones started from this terminal, or
+/// Which chats the history lists: the ones started from this terminal, or
 /// the ones other apps started through Relay.
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -295,6 +336,9 @@ pub struct Remembered {
     /// Tasks started from a relay terminal (the rest are headless).
     #[serde(default)]
     pub tasks: Vec<String>,
+    /// Titles of chats that went on with another AI (their own first prompt is Relay's summary).
+    #[serde(default)]
+    pub titles: HashMap<String, String>,
 }
 
 impl Remembered {
@@ -304,14 +348,17 @@ impl Remembered {
 
     /// Save, keeping task ids another terminal added meanwhile.
     pub fn save(&self, file: &std::path::Path) {
-        let mut tasks = Remembered::load(file).tasks;
+        let Remembered { mut tasks, mut titles, .. } = Remembered::load(file);
         for t in &self.tasks {
             if !tasks.contains(t) {
                 tasks.push(t.clone());
             }
         }
         let skip = tasks.len().saturating_sub(2000);
-        let out = Remembered { sidebar: self.sidebar, list: self.list, tasks: tasks.split_off(skip) };
+        let tasks = tasks.split_off(skip);
+        titles.extend(self.titles.clone());
+        titles.retain(|t, _| tasks.contains(t));
+        let out = Remembered { sidebar: self.sidebar, list: self.list, tasks, titles };
         if let Ok(t) = serde_json::to_string_pretty(&out) {
             let _ = std::fs::write(file, t);
         }
@@ -347,14 +394,17 @@ pub struct App {
     pub list: List,
     /// Tasks started from a relay terminal.
     pub mine: HashSet<String>,
-    /// Where the sidebar choices and own tasks are kept (none in tests).
+    /// Where the choices and own tasks are kept (none in tests).
     pub state_file: Option<std::path::PathBuf>,
-    /// The selection in the other list, to come back to.
-    other_selected: Option<u64>,
-    /// The remembered list, shown once the tasks are in.
-    pub pending_list: Option<List>,
     /// ctrl+d was pressed on this session: a second one deletes it.
     pub confirm_delete: Option<u64>,
+    /// The chat beside the open one that Tab picked.
+    pub focus: Option<u64>,
+    /// The last frame had room for the chats beside.
+    pub side_shown: bool,
+    /// Relay's list of tasks came in at least once.
+    pub tasks_loaded: bool,
+    pub titles: HashMap<String, String>,
     pub providers: Vec<Provider>,
     pub routes: Vec<String>,
     pub models: HashMap<String, Vec<String>>,
@@ -368,7 +418,7 @@ pub struct App {
     pub version: &'static str,
     // click targets from the last frame
     pub hits: Vec<(Rect, Hit)>,
-    /// Panels a selection can live in (sidebar, main), from the last frame.
+    /// Panes a selection can live in, from the last frame.
     pub panels: Vec<Rect>,
     pub sel: Option<select::Selection>,
     /// Tests: copies land here instead of on the clipboard.
@@ -388,9 +438,25 @@ pub enum Hit {
     NewSession,
     /// The "↓ N more" badge: back to the end of the chat.
     End,
-    /// Show this list in the sidebar.
+    /// Show this list in the history.
     List(List),
+    /// Pick this chat in the history.
+    Pick(u64),
+    /// Answer a chat's question.
+    Answer(u64, Reply),
+    SwitchAi,
+    Retry,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reply {
+    Allow,
+    Deny,
+    Always,
+}
+
+/// How the first message of a handed-over task starts (sessions.rs, handoff).
+pub const TAKEN_OVER: &str = "You are taking over a task another agent";
 
 // ---------- background jobs ----------
 
@@ -475,14 +541,15 @@ fn poll(c: Arc<Client>, tx: UnboundedSender<Ev>, task: String, cwd: String, mut 
             }
             if state != last_state {
                 let _ = tx.send(Ev::State { task: task.clone(), state: state.clone() });
-                if state == "needs_input" {
-                    if let Ok(s) = c.call("task_status", json!({"task_id": task})).await {
-                        if let Some(q) = crate::client::question_of(&s) {
-                            let _ = tx.send(Ev::Question { task: task.clone(), q });
-                        }
+                last_state = state.clone();
+            }
+            // looked up each time: the next question can come before the state is seen to change
+            if state == "needs_input" {
+                if let Ok(s) = c.call("task_status", json!({"task_id": task})).await {
+                    if let Some(q) = crate::client::question_of(&s) {
+                        let _ = tx.send(Ev::Question { task: task.clone(), q });
                     }
                 }
-                last_state = state.clone();
             }
             if !matches!(state.as_str(), "queued" | "running" | "needs_input") {
                 let result = c.call("task_result", json!({"task_id": task})).await.unwrap_or(Value::Null);
@@ -492,6 +559,31 @@ fn poll(c: Arc<Client>, tx: UnboundedSender<Ev>, task: String, cwd: String, mut 
             tokio::time::sleep(Duration::from_millis(if state == "needs_input" { 1000 } else { 300 })).await;
         }
     });
+}
+
+/// An answer from a transcript, its "[tool: Bash]" lines as steps.
+fn answer_items(t: &str) -> Vec<Item> {
+    let (mut out, mut text) = (vec![], String::new());
+    let flush = |text: &mut String, out: &mut Vec<Item>| {
+        let t = std::mem::take(text);
+        if !t.trim().is_empty() {
+            out.push(Item::Answer(t.trim_matches('\n').to_string()));
+        }
+    };
+    for l in t.lines() {
+        match l.trim().strip_prefix("[tool: ").and_then(|x| x.strip_suffix(']')) {
+            Some(name) => {
+                flush(&mut text, &mut out);
+                out.push(Item::Tool { name: name.into(), arg: String::new(), diff: vec![] });
+            }
+            None => {
+                text.push_str(l);
+                text.push('\n');
+            }
+        }
+    }
+    flush(&mut text, &mut out);
+    out
 }
 
 fn msgs_of(v: &Value) -> Vec<(String, String)> {
@@ -585,9 +677,11 @@ impl App {
             list: List::Sessions,
             mine: HashSet::new(),
             state_file: None,
-            other_selected: None,
-            pending_list: None,
             confirm_delete: None,
+            focus: None,
+            side_shown: false,
+            tasks_loaded: false,
+            titles: HashMap::new(),
             providers: vec![],
             routes: vec![],
             models: HashMap::new(),
@@ -661,15 +755,16 @@ impl App {
 
     fn select(&mut self, uid: u64) {
         self.selected = uid;
-        // the sidebar shows the list the session belongs to
+        // the history opens on the list the chat belongs to
         let list = if self.is_mine(self.session()) { List::Sessions } else { List::Headless };
         if list != self.list {
             self.list = list;
             self.save_state();
         }
         self.overlay = Overlay::None;
+        self.focus = None;
         self.dirty = true;
-        self.ensure_loaded();
+        self.ensure_loaded(uid);
         self.refresh_git_now(&self.session().cwd.clone());
     }
 
@@ -690,35 +785,91 @@ impl App {
         s.task_id.as_ref().is_none_or(|t| self.mine.contains(t))
     }
 
-    /// Indexes of the sessions in the sidebar's list.
+    /// Indexes of the chats in the current list.
     pub fn shown(&self) -> Vec<usize> {
         let want = self.list == List::Sessions;
         (0..self.sessions.len()).filter(|&i| self.is_mine(&self.sessions[i]) == want).collect()
     }
 
-    pub fn set_list(&mut self, list: List) {
-        if self.list == list {
+    /// The chats beside the open one: those with a question first, then the
+    /// working ones, then the latest finished.
+    pub fn side(&self) -> Vec<u64> {
+        let rank = |s: &Session| match s.state.as_str() {
+            "needs_input" => 0,
+            "queued" | "running" => 1,
+            _ => 2,
+        };
+        let mut v: Vec<&Session> = self.sessions.iter().filter(|s| s.uid != self.selected && s.task_id.is_some() && self.is_mine(s)).collect();
+        v.sort_by_key(|s| rank(s));
+        v.iter().take(3).map(|s| s.uid).collect()
+    }
+
+    /// Nothing was ever started on this Relay.
+    pub fn first_run(&self) -> bool {
+        self.tasks_loaded && self.sessions.iter().all(|s| s.task_id.is_none() && s.items.is_empty())
+    }
+
+    /// The chat Alt+Y and Alt+N answer: the open one, else the first one beside it.
+    pub fn answers_to(&self) -> Option<u64> {
+        let asks = |s: &Session| s.state == "needs_input" && s.question.is_some();
+        if asks(self.session()) {
+            return Some(self.selected);
+        }
+        let side = if self.side_shown { self.side() } else { vec![] };
+        side.into_iter().find(|u| self.sessions.iter().any(|s| s.uid == *u && asks(s)))
+    }
+
+    // ---------- history ----------
+
+    /// Indexes of the chats the history lists: this list's, matching the search.
+    pub fn hist_list(&self) -> Vec<usize> {
+        let q = if let Overlay::History(h) = &self.overlay { h.query.to_lowercase() } else { String::new() };
+        let has = |s: &Session| {
+            let all = format!("{} {} {} {}", s.title, s.cwd.rsplit(['\\', '/']).next().unwrap_or(""), s.provider.as_deref().unwrap_or(""), s.caller.as_deref().unwrap_or("")).to_lowercase();
+            q.split_whitespace().all(|w| all.contains(w))
+        };
+        self.shown().into_iter().filter(|&i| (self.sessions[i].task_id.is_some() || !self.sessions[i].items.is_empty()) && has(&self.sessions[i])).collect()
+    }
+
+    pub fn open_history(&mut self) {
+        self.focus = None;
+        self.overlay = Overlay::History(HistView { query: String::new(), sel: Some(self.selected) });
+        self.hist_fix();
+    }
+
+    /// Keep the pick on a listed chat, and load it to read beside the list.
+    fn hist_fix(&mut self) {
+        let uids: Vec<u64> = self.hist_list().into_iter().map(|i| self.sessions[i].uid).collect();
+        let Overlay::History(h) = &mut self.overlay else { return };
+        if !h.sel.is_some_and(|u| uids.contains(&u)) {
+            h.sel = uids.first().copied();
+        }
+        if let Some(u) = h.sel {
+            self.ensure_loaded(u);
+        }
+    }
+
+    fn hist_move(&mut self, delta: i64) {
+        let uids: Vec<u64> = self.hist_list().into_iter().map(|i| self.sessions[i].uid).collect();
+        let Overlay::History(h) = &mut self.overlay else { return };
+        if uids.is_empty() {
             return;
         }
-        let back = self.other_selected.replace(self.selected);
+        let i = uids.iter().position(|u| Some(*u) == h.sel).unwrap_or(0) as i64;
+        h.sel = Some(uids[(i + delta).rem_euclid(uids.len() as i64) as usize]);
+        self.hist_fix();
+    }
+
+    fn hist_tab(&mut self, list: List) {
         self.list = list;
-        let shown = self.shown();
-        let pick = back.filter(|u| shown.iter().any(|&k| self.sessions[k].uid == *u)).or_else(|| shown.first().map(|&k| self.sessions[k].uid));
-        match pick {
-            Some(uid) => self.select(uid),
-            None if list == List::Sessions => {
-                let uid = self.new_draft(self.launch_cwd.clone());
-                self.select(uid);
-            }
-            None => self.info("no headless sessions: other apps haven't started any through Relay"),
-        }
         self.save_state();
+        self.hist_fix();
         self.dirty = true;
     }
 
     fn save_state(&self) {
         if let Some(f) = &self.state_file {
-            Remembered { sidebar: self.sidebar, list: self.list, tasks: self.mine.iter().cloned().collect() }.save(f);
+            Remembered { sidebar: self.sidebar, list: self.list, tasks: self.mine.iter().cloned().collect(), titles: self.titles.clone() }.save(f);
         }
     }
 
@@ -754,9 +905,9 @@ impl App {
         });
     }
 
-    fn ensure_loaded(&mut self) {
+    fn ensure_loaded(&mut self, uid: u64) {
         let (c, tx) = (self.client.clone(), self.tx.clone());
-        let s = self.session_mut();
+        let Some(s) = self.by_uid(uid) else { return };
         if s.loaded || s.loading {
             return;
         }
@@ -777,7 +928,8 @@ impl App {
                 }
                 ev_next = read_to_end(&c, &task, "events").await.map(|(_, e)| e).unwrap_or(0);
             }
-            let _ = tx.send(Ev::Opened { uid, msgs, live, log_next, ev_next, state, question });
+            let error = st["error"].as_str().filter(|_| state == "failed").map(String::from);
+            let _ = tx.send(Ev::Opened { uid, msgs, live, log_next, ev_next, state, question, error });
         });
     }
 
@@ -785,7 +937,7 @@ impl App {
         let (c, tx) = (self.client.clone(), self.tx.clone());
         spawn(async move {
             let msgs = c.call("transcript", json!({"provider": provider, "session": session, "format": "json"})).await.map(|v| msgs_of(&v)).unwrap_or_default();
-            let _ = tx.send(Ev::Opened { uid, msgs, live: String::new(), log_next: 0, ev_next: 0, state: "draft".into(), question: None });
+            let _ = tx.send(Ev::Opened { uid, msgs, live: String::new(), log_next: 0, ev_next: 0, state: "draft".into(), question: None, error: None });
         });
     }
 
@@ -808,17 +960,8 @@ impl App {
                 "a" => "allow_session".to_string(),
                 t => t.to_string(),
             };
-            let task = s.task_id.clone().unwrap_or_default();
-            s.items.push(Item::User(format!("{text}  ({answer})")));
-            s.question = None;
-            s.state = "running".into();
-            s.touch();
-            spawn(async move {
-                if let Err(e) = c.call("respond", json!({"task_id": task, "answer": answer})).await {
-                    let _ = tx.send(Ev::Error(err_text(e)));
-                }
-            });
-            return;
+            let uid = s.uid;
+            return self.answer(uid, answer);
         }
         if s.active() || s.loading && s.task_id.is_some() {
             s.queued.push(text.clone());
@@ -826,16 +969,20 @@ impl App {
             s.touch();
             return;
         }
+        let to = s.switch.then(|| s.provider.clone().unwrap_or_default());
+        if let Some(p) = &to {
+            s.items.push(Item::Divider(format!("{p} goes on from a summary")));
+        }
         s.items.push(Item::User(text.clone()));
         s.turn_started = Some(Instant::now());
-        s.last_tool = None;
+        s.last_tool = to.as_ref().map(|p| format!("Passing the chat to {p}"));
         s.footer = None;
         s.state = "queued".into();
         s.touch();
         let uid = s.uid;
         match s.task_id.clone() {
             None => {
-                if s.title == "New session" {
+                if s.title == NEW {
                     s.title = crate::client::one_line(&text, 60);
                 }
                 s.polling = true;
@@ -848,6 +995,14 @@ impl App {
                 };
                 spawn(async move {
                     let res = c.call(args.0, args.1).await.map_err(err_text);
+                    let _ = tx.send(Ev::Started { uid, res });
+                });
+            }
+            Some(task) if s.switch => {
+                s.polling = true;
+                let args = json!({"task_id": task, "provider": s.provider, "model": s.model, "prompt": text});
+                spawn(async move {
+                    let res = c.call("handoff", args).await.map_err(err_text);
                     let _ = tx.send(Ev::Started { uid, res });
                 });
             }
@@ -865,6 +1020,53 @@ impl App {
                     let _ = tx.send(Ev::Continued { uid, res });
                 });
             }
+        }
+    }
+
+    /// Answer a chat's question, the open one's or one beside it.
+    fn answer(&mut self, uid: u64, answer: String) {
+        let (c, tx) = (self.client.clone(), self.tx.clone());
+        let Some(s) = self.by_uid(uid).filter(|s| s.state == "needs_input") else { return };
+        let Some(task) = s.task_id.clone() else { return };
+        let q = s.question.clone().unwrap_or_default();
+        s.items.push(match answer.as_str() {
+            "allow" => Item::Note(format!("You allowed {q}")),
+            "allow_session" => Item::Note(format!("You always allow {q}")),
+            "deny" => Item::Note(format!("You denied {q}")),
+            t => Item::User(t.to_string()),
+        });
+        s.ask(None);
+        s.answering = true;
+        s.state = "running".into();
+        s.touch();
+        spawn(async move {
+            let res = c.call("respond", json!({"task_id": task, "answer": answer})).await.map(|_| ()).map_err(err_text);
+            let _ = tx.send(Ev::Answered { uid, res });
+        });
+    }
+
+    fn reply(&mut self, uid: u64, r: Reply) {
+        // a question that came up this moment wasn't read yet: the key was meant for something else
+        if self.sessions.iter().any(|s| s.uid == uid && s.asked.is_some_and(|t| t.elapsed() < Duration::from_millis(400))) {
+            return;
+        }
+        let word = match r {
+            Reply::Allow => "allow",
+            Reply::Deny => "deny",
+            Reply::Always => "allow_session",
+        };
+        self.answer(uid, word.into());
+    }
+
+    /// Send the last message again, after a turn that failed or was stopped.
+    fn retry(&mut self) {
+        let s = self.session();
+        if s.active() || s.state == "needs_input" {
+            return self.error("the AI is still working");
+        }
+        match s.items.iter().rev().find_map(|i| if let Item::User(t) = i { Some(t.clone()) } else { None }) {
+            Some(t) => self.send(t),
+            None => self.info("nothing to send again"),
         }
     }
 
@@ -887,7 +1089,7 @@ impl App {
         });
     }
 
-    /// `/run <prompt>`: another session in this folder, left running in the sidebar.
+    /// `/run <prompt>`: another chat in this folder, running beside this one.
     fn run_beside(&mut self, prompt: String) {
         let cwd = self.session().cwd.clone();
         let keep = self.selected;
@@ -895,7 +1097,7 @@ impl App {
         self.selected = uid;
         self.send(prompt);
         self.selected = keep;
-        self.info("started in the sidebar");
+        self.info("started beside this chat");
     }
 
     // ---------- events from jobs ----------
@@ -927,11 +1129,25 @@ impl App {
                 }
             }
             Ev::Tasks(rows) => {
-                for r in rows.iter().filter(|r| r["parent"].is_null()) {
+                self.tasks_loaded = true;
+                // a chat that went on with another AI is one chat: its last task stands for it
+                let id_of = |r: &Value| r["task_id"].as_str().unwrap_or("").to_string();
+                let up: HashMap<String, String> = rows.iter().filter(|r| self.mine.contains(&id_of(r))).filter_map(|r| Some((id_of(r), r["parent"].as_str()?.to_string()))).collect();
+                let gone: HashSet<&String> = up.values().collect();
+                self.sessions.retain(|s| !s.task_id.as_ref().is_some_and(|t| gone.contains(t)));
+                if !self.sessions.iter().any(|s| s.uid == self.selected) {
+                    self.selected = self.new_draft(self.launch_cwd.clone());
+                }
+                for r in rows.iter().filter(|r| (r["parent"].is_null() || up.contains_key(&id_of(r))) && !gone.contains(&id_of(r))) {
                     let id = r["task_id"].as_str().unwrap_or("").to_string();
                     let state = r["state"].as_str().unwrap_or("").to_string();
                     if let Some(s) = self.by_task(&id) {
-                        if !s.polling && s.state != state {
+                        let stale = s.settled.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                        if !s.polling && s.state != state && !stale {
+                            // it went on somewhere else: read it again
+                            if matches!(state.as_str(), "queued" | "running" | "needs_input") {
+                                s.loaded = false;
+                            }
                             s.state = state;
                             s.touch();
                         }
@@ -940,8 +1156,13 @@ impl App {
                     let uid = self.next_uid;
                     self.next_uid += 1;
                     let mut s = Session::draft(uid, String::new());
+                    s.title = self.title_of(r);
+                    let mut root = up.get(&id);
+                    while let Some(p) = root.and_then(|t| up.get(t)) {
+                        root = Some(p);
+                    }
+                    s.root = root.cloned();
                     s.task_id = Some(id);
-                    s.title = crate::client::one_line(r["prompt"].as_str().unwrap_or(""), 60);
                     s.provider = r["provider"].as_str().map(String::from);
                     s.model = r["model"].as_str().map(String::from);
                     s.state = state;
@@ -962,9 +1183,7 @@ impl App {
                 }
                 // newest first, drafts on top
                 self.sessions.sort_by(|a, b| (b.state == "draft").cmp(&(a.state == "draft")).then(b.created.cmp(&a.created)));
-                if let Some(l) = self.pending_list.take() {
-                    self.set_list(l);
-                }
+                self.hist_fix();
             }
             Ev::TaskRows(rows) => {
                 if let Overlay::Tasks(t) = &mut self.overlay {
@@ -993,24 +1212,35 @@ impl App {
                     }
                 }
             }
-            Ev::Opened { uid, msgs, live, log_next, ev_next, state, question } => {
+            Ev::Opened { uid, msgs, live, log_next, ev_next, state, question, error } => {
                 let (c, tx) = (self.client.clone(), self.tx.clone());
                 let Some(s) = self.by_uid(uid) else { return };
                 s.loading = false;
                 s.loaded = true;
                 let mut items: Vec<Item> = msgs
                     .into_iter()
-                    .filter(|(_, t)| !t.trim().is_empty())
-                    .map(|(role, t)| if role == "user" { Item::User(t) } else { Item::Answer(t) })
+                    .filter(|(_, t)| !t.trim().is_empty() && t.lines().any(|l| !l.trim().is_empty() && l.trim() != "[tool result]"))
+                    .flat_map(|(role, t)| match role.as_str() {
+                        // the first message of a chat that came from another AI: Relay's summary, then what was asked
+                        "user" => match t.starts_with(TAKEN_OVER).then(|| t.rsplit_once("\n\nNext: ")).flatten() {
+                            Some((_, next)) => vec![Item::Divider("goes on from a summary".into()), Item::User(next.to_string())],
+                            None => vec![Item::User(t)],
+                        },
+                        _ => answer_items(&t),
+                    })
                     .collect();
                 if !live.trim().is_empty() {
                     items.push(Item::Answer(live.trim_start_matches('\n').to_string()));
                 }
-                s.items = items;
+                items.extend(error.map(Item::Error));
+                // nothing came back (Relay was away): what is on screen stays
+                if !items.is_empty() {
+                    s.items = items;
+                }
                 if s.state != "draft" {
                     s.state = state.clone();
                 }
-                s.question = question;
+                s.ask(question);
                 s.touch();
                 if matches!(state.as_str(), "queued" | "running" | "needs_input") && !s.polling {
                     s.polling = true;
@@ -1026,15 +1256,22 @@ impl App {
                 }
                 if let Some(id) = res.as_ref().ok().and_then(|v| v["task_id"].as_str()) {
                     self.mine.insert(id.to_string());
+                    if let Some(s) = self.sessions.iter().find(|s| s.uid == uid && s.switch) {
+                        self.titles.insert(id.to_string(), s.title.clone());
+                    }
                     if let Some(f) = &self.state_file {
-                        Remembered { sidebar: self.sidebar, list: self.list, tasks: vec![id.to_string()] }.save(f);
+                        Remembered { sidebar: self.sidebar, list: self.list, tasks: vec![id.to_string()], titles: self.titles.clone() }.save(f);
                     }
                 }
                 let Some(s) = self.by_uid(uid) else { return };
                 match res {
                     Ok(v) => {
                         let id = v["task_id"].as_str().unwrap_or("").to_string();
-                        s.task_id = Some(id.clone());
+                        if let Some(old) = s.task_id.replace(id.clone()) {
+                            s.root.get_or_insert(old);
+                        }
+                        s.switch = false;
+                        s.last_tool = None;
                         s.state = v["state"].as_str().unwrap_or("queued").to_string();
                         if let Some(cwd) = v["cwd"].as_str() {
                             s.cwd = cwd.to_string();
@@ -1044,7 +1281,9 @@ impl App {
                         poll(c, tx, id, s.cwd.clone(), 0, 0);
                     }
                     Err(e) => {
-                        s.state = "draft".into();
+                        s.state = if s.task_id.is_some() { "failed" } else { "draft" }.into();
+                        s.last_tool = None;
+                        s.turn_started = None;
                         s.polling = false;
                         s.items.push(Item::Error(e));
                         s.touch();
@@ -1078,7 +1317,7 @@ impl App {
                             }
                         }
                         s.last_tool = Some(format!("{} {}", st.name, st.arg).trim().to_string());
-                        s.items.push(Item::Tool { name: st.name, arg: st.arg });
+                        s.items.push(Item::Tool { name: st.name, arg: st.arg, diff: st.diff });
                     }
                     s.touch();
                 }
@@ -1092,6 +1331,12 @@ impl App {
                 // the end states come with the result (Ev::Done)
                 if matches!(state.as_str(), "queued" | "running" | "needs_input") {
                     if let Some(s) = self.by_task(&task) {
+                        if state == "needs_input" && s.answering {
+                            return;
+                        }
+                        if state != "needs_input" {
+                            s.ask(None);
+                        }
                         s.state = state;
                         s.touch();
                     }
@@ -1099,15 +1344,29 @@ impl App {
             }
             Ev::Question { task, q } => {
                 if let Some(s) = self.by_task(&task) {
-                    s.question = Some(q);
+                    if s.answering || s.question.as_ref() == Some(&q) {
+                        return;
+                    }
+                    s.ask(Some(q));
+                    s.state = "needs_input".into();
                     s.touch();
+                }
+            }
+            Ev::Answered { uid, res } => {
+                if let Some(s) = self.by_uid(uid) {
+                    s.answering = false;
+                }
+                if let Err(e) = res {
+                    self.error(e);
                 }
             }
             Ev::Done { task, result } => {
                 let next = {
                     let Some(s) = self.by_task(&task) else { return };
                     s.polling = false;
-                    s.question = None;
+                    s.ask(None);
+                    s.answering = false;
+                    s.settled = Some(Instant::now());
                     let state = result["state"].as_str().unwrap_or("done").to_string();
                     s.state = state.clone();
                     let answer = crate::client::answer_text(&result);
@@ -1153,10 +1412,18 @@ impl App {
                         g.sel = g.sel.min(git_rows(g).saturating_sub(1));
                     }
                 }
+                self.load_git_preview();
             }
             Ev::GitDiff(title, text) => {
                 if let Overlay::Git(g) = &mut self.overlay {
                     g.diff = Some((title, text.lines().map(String::from).collect(), 0));
+                }
+            }
+            Ev::GitPreview(cwd, path, text) => {
+                if let Overlay::Git(g) = &mut self.overlay {
+                    if g.cwd == cwd && g.detail.as_ref().and_then(|d| d.changes.get(g.sel)).is_some_and(|c| c.path == path) {
+                        g.preview = Some((path, text.lines().map(String::from).collect()));
+                    }
                 }
             }
             Ev::GitRan(r) => match r {
@@ -1212,7 +1479,7 @@ impl App {
                     self.save_state();
                     self.info(format!("deleted \"{}\"", crate::client::one_line(&title, 40)));
                 }
-                Err(e) if e.contains("tool not found") => self.error("this Relay service can't delete sessions yet: it can once the new version is installed"),
+                Err(e) if e.contains("tool not found") => self.error("this Relay service can't delete chats yet: it can once the new version is installed"),
                 Err(e) => self.error(format!("couldn't delete: {e}")),
             },
         }
@@ -1221,6 +1488,12 @@ impl App {
     fn on_tick(&mut self) {
         if self.last_tasks.elapsed() > Duration::from_secs(3) {
             self.refresh_tasks();
+        }
+        self.ensure_loaded(self.selected);
+        if self.side_shown {
+            for u in self.side() {
+                self.ensure_loaded(u);
+            }
         }
         if self.last_git.elapsed() > Duration::from_secs(6) {
             self.refresh_git();
@@ -1264,7 +1537,7 @@ impl App {
     fn set_apps(&mut self, provider: String, model: Option<String>) {
         let (Some(home), Some(model)) = (self.client.home.clone(), model) else { return self.error("its models aren't here yet, nothing was changed") };
         match crate::apps::set(&home, &provider, &model) {
-            Ok(()) => self.info(format!("apps are answered by {provider} · {model}")),
+            Ok(()) => self.info(format!("{provider} {model} answers apps now")),
             Err(e) => self.error(err_text(e)),
         }
     }
@@ -1356,13 +1629,29 @@ impl App {
                 self.info("this folder isn't a git repository");
                 return;
             }
-            self.overlay = Overlay::Git(GitView { cwd: cwd.clone(), tab: GitTab::Branches, sel: 0, detail: None, diff: None, new_branch: None });
+            self.overlay = Overlay::Git(GitView { cwd: cwd.clone(), tab: GitTab::Branches, sel: 0, detail: None, diff: None, preview: None, new_branch: None });
         }
         let tx = self.tx.clone();
         spawn(async move {
             let c2 = cwd.clone();
             if let Ok(d) = tokio::task::spawn_blocking(move || git::detail(std::path::Path::new(&c2))).await {
                 let _ = tx.send(Ev::GitDetail(cwd, d));
+            }
+        });
+    }
+
+    /// The diff of the picked change, for under the list.
+    fn load_git_preview(&mut self) {
+        let Overlay::Git(g) = &mut self.overlay else { return };
+        let Some(ch) = g.detail.as_ref().filter(|_| g.tab == GitTab::Changes).and_then(|d| d.changes.get(g.sel)).cloned() else { return };
+        if g.preview.as_ref().is_some_and(|(p, _)| *p != ch.path) {
+            g.preview = None;
+        }
+        let (tx, cwd) = (self.tx.clone(), g.cwd.clone());
+        spawn(async move {
+            let (dir, path) = (cwd.clone(), ch.path.clone());
+            if let Ok(d) = tokio::task::spawn_blocking(move || git::diff(std::path::Path::new(&dir), &ch)).await {
+                let _ = tx.send(Ev::GitPreview(cwd, path, d));
             }
         });
     }
@@ -1460,7 +1749,7 @@ impl App {
             s.isolate = isolate;
             if let (Some((prov, id)), Some(r)) = (&resume_key, &resume) {
                 s.resume = Some((prov.clone(), id.clone()));
-                s.title = crate::client::one_line(r["title"].as_str().or(r["first_prompt"].as_str()).unwrap_or("Resumed session"), 60);
+                s.title = crate::client::one_line(r["title"].as_str().or(r["first_prompt"].as_str()).unwrap_or("Continued chat"), 60);
                 s.loaded = false;
                 s.loading = true;
             }
@@ -1495,11 +1784,13 @@ impl App {
             "/apps" => self.open_apps(),
             "/git" => self.open_git(false),
             "/tasks" => self.open_tasks(),
+            "/history" => self.open_history(),
+            "/retry" => self.retry(),
             "/help" => self.overlay = Overlay::Help,
             "/cancel" | "/stop" => self.cancel_turn(),
             "/quit" | "/exit" => self.quit = true,
             "/run" if !rest.is_empty() => self.run_beside(rest),
-            "/run" => self.info("/run <prompt>: starts another session in this folder"),
+            "/run" => self.info("/run <prompt>: starts another chat in this folder"),
             "/clear" => self.clear(),
             // anything else goes to the session's CLI, where it takes slash commands
             _ if self.slash_ok() => self.pass_slash(line.trim().to_string(), None),
@@ -1556,7 +1847,7 @@ impl App {
     fn clear(&mut self) {
         let s = self.session();
         if s.task_id.is_none() {
-            return self.info("nothing to clear: this session hasn't started");
+            return self.info("nothing to clear: this chat hasn't started");
         }
         if s.active() {
             return self.error("wait for this turn to end (or esc esc to stop it)");
@@ -1573,15 +1864,21 @@ impl App {
             d.mode = mode;
         }
         self.select(uid);
-        self.info(format!("{p} can't clear a session's context: this is a fresh session in the same folder"));
+        self.info(format!("{p} can't forget a chat: this is a new one in the same folder"));
     }
 
-    /// ctrl+d: ask, then delete the session in Relay (for every app).
+    /// ctrl+d: ask, then delete the chat in Relay (for every app).
     fn ask_delete(&mut self) {
-        let s = self.session();
-        let uid = s.uid;
+        let uid = match &self.overlay {
+            Overlay::History(h) => match h.sel {
+                Some(u) => u,
+                None => return,
+            },
+            _ => self.selected,
+        };
+        let Some(s) = self.sessions.iter().find(|s| s.uid == uid) else { return };
         if self.confirm_delete == Some(uid) {
-            let Some(task) = s.task_id.clone() else { return };
+            let Some(task) = s.root.clone().or(s.task_id.clone()) else { return };
             self.confirm_delete = None;
             let (c, tx) = (self.client.clone(), self.tx.clone());
             spawn(async move {
@@ -1596,31 +1893,41 @@ impl App {
         if s.task_id.is_none() {
             // a draft: nothing in Relay to delete; an empty one has nothing at all
             if s.items.is_empty() && self.shown().len() <= 1 {
-                return self.info("nothing to delete: this session hasn't started (pick one in the sidebar)");
+                return self.info("nothing to delete: this chat hasn't started");
             }
             self.remove_session(uid);
-            return self.info("dropped the unsent session");
+            return self.info("dropped the unsent chat");
         }
         self.confirm_delete = Some(uid);
     }
 
-    /// Take a session off the screen and select a neighbour in the same list.
+    /// Take a chat off the screen; its neighbour in the list takes its place.
     fn remove_session(&mut self, uid: u64) {
-        let shown = self.shown();
-        let at = shown.iter().position(|&i| self.sessions[i].uid == uid);
-        let next = at.and_then(|k| shown.get(k + 1).or(k.checked_sub(1).and_then(|j| shown.get(j)))).map(|&i| self.sessions[i].uid);
+        let near = |list: Vec<usize>, a: &App| {
+            let k = list.iter().position(|&i| a.sessions[i].uid == uid)?;
+            list.get(k + 1).or(k.checked_sub(1).and_then(|j| list.get(j))).map(|&i| a.sessions[i].uid)
+        };
+        let next = near(self.shown(), self);
+        let pick = near(self.hist_list(), self);
         if let Some(t) = self.sessions.iter().find(|s| s.uid == uid).and_then(|s| s.task_id.clone()) {
             self.mine.remove(&t);
         }
         self.sessions.retain(|s| s.uid != uid);
-        if self.sessions.is_empty() || (next.is_none() && self.list == List::Sessions) {
-            let d = self.new_draft(self.launch_cwd.clone());
-            return self.select(d);
+        self.focus = self.focus.filter(|u| *u != uid);
+        if self.selected == uid {
+            self.selected = match next {
+                Some(n) => n,
+                None => self.new_draft(self.launch_cwd.clone()),
+            };
+            self.ensure_loaded(self.selected);
         }
-        match next {
-            Some(n) => self.select(n),
-            None => self.set_list(List::Sessions),
+        if let Overlay::History(h) = &mut self.overlay {
+            if h.sel == Some(uid) {
+                h.sel = pick;
+            }
         }
+        self.hist_fix();
+        self.dirty = true;
     }
 
     fn insert(&mut self, s: &str) {
@@ -1670,7 +1977,7 @@ impl App {
                     self.quit = true;
                 } else {
                     self.ctrl_c = Some(Instant::now());
-                    self.info("press ctrl+c again to quit (sessions keep running in Relay)");
+                    self.info("press ctrl+c again to quit, chats keep running");
                 }
                 return;
             }
@@ -1681,9 +1988,23 @@ impl App {
                 return;
             }
             (KeyCode::Char('d'), true, _) => return self.ask_delete(),
-            (KeyCode::Char('t'), true, _) => {
-                return self.set_list(if self.list == List::Sessions { List::Headless } else { List::Sessions });
+            (KeyCode::Char(ch @ ('y' | 'n' | 'a')), false, true) => {
+                if let Some(uid) = self.answers_to() {
+                    match ch {
+                        'y' => self.reply(uid, Reply::Allow),
+                        'n' => self.reply(uid, Reply::Deny),
+                        // only the open chat offers it
+                        _ if uid == self.selected => self.reply(uid, Reply::Always),
+                        _ => {}
+                    }
+                }
+                return;
             }
+            (KeyCode::Char('s'), false, true) => {
+                self.open_provider();
+                return self.refresh_models();
+            }
+            (KeyCode::Char('r'), false, true) => return self.retry(),
             (KeyCode::Char('g'), true, _) => return self.open_git(false),
             (KeyCode::Up, _, true) => return self.move_selection(-1),
             (KeyCode::Down, _, true) => return self.move_selection(1),
@@ -1691,6 +2012,9 @@ impl App {
         }
         if !matches!(self.overlay, Overlay::None) {
             return self.on_overlay_key(k);
+        }
+        if self.on_focus_key(k, ctrl) {
+            return;
         }
         let menu = self.menu();
         if !menu.is_empty() {
@@ -1753,10 +2077,13 @@ impl App {
                 let at = self.input.char_indices().nth(self.cursor).map(|(i, _)| i).unwrap_or(0);
                 self.input.remove(at);
             }
+            KeyCode::Tab => self.focus = if self.side_shown { self.side().first().copied() } else { None },
+            KeyCode::Left if self.input.is_empty() => self.open_history(),
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.chars().count()),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.chars().count(),
+            KeyCode::Up | KeyCode::Down if self.input.is_empty() && self.first_run() => self.next_ai(k.code == KeyCode::Down),
             KeyCode::Up if self.input.is_empty() || self.hist_pos.is_some() => {
                 if self.history.is_empty() {
                     return;
@@ -1803,6 +2130,56 @@ impl App {
         }
     }
 
+    /// Keys while Tab has picked a chat beside. False: the key belongs to the prompt.
+    fn on_focus_key(&mut self, k: KeyEvent, ctrl: bool) -> bool {
+        let Some(uid) = self.focus else { return false };
+        let side = self.side();
+        let Some(i) = side.iter().position(|u| *u == uid).filter(|_| self.side_shown) else {
+            self.focus = None;
+            return false;
+        };
+        let asks = self.sessions.iter().any(|s| s.uid == uid && s.question.is_some());
+        match k.code {
+            KeyCode::Tab => self.focus = side.get(i + 1).copied(),
+            KeyCode::BackTab => self.focus = i.checked_sub(1).map(|j| side[j]),
+            KeyCode::Enter => self.select(uid),
+            KeyCode::Esc => self.focus = None,
+            KeyCode::Char('y') if asks && !ctrl => self.reply(uid, Reply::Allow),
+            KeyCode::Char('n') if asks && !ctrl => self.reply(uid, Reply::Deny),
+            _ => {
+                self.focus = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The first run: ↑ ↓ pick the AI that answers.
+    fn next_ai(&mut self, down: bool) {
+        let ready: Vec<Provider> = self.providers.iter().filter(|p| p.ready).cloned().collect();
+        if ready.is_empty() {
+            return;
+        }
+        let now = self.shown_provider(self.session()).0;
+        let i = ready.iter().position(|p| p.name == now).unwrap_or(0);
+        let p = &ready[if down { i + 1 } else { i + ready.len() - 1 } % ready.len()];
+        self.default_provider = Some(p.name.clone());
+        self.default_model = p.default_model.clone();
+        let s = self.session_mut();
+        s.provider = Some(p.name.clone());
+        s.model = p.default_model.clone();
+    }
+
+    /// A task's title: its first prompt, or the title kept for one that came from another AI.
+    pub fn title_of(&self, r: &Value) -> String {
+        let prompt = r["prompt"].as_str().unwrap_or("");
+        match r["task_id"].as_str().and_then(|t| self.titles.get(t)) {
+            Some(t) => t.clone(),
+            None if prompt.starts_with(TAKEN_OVER) => "Continued chat".into(),
+            None => crate::client::one_line(prompt, 60),
+        }
+    }
+
     fn on_overlay_key(&mut self, k: KeyEvent) {
         let code = k.code;
         let mut close = false;
@@ -1810,6 +2187,30 @@ impl App {
         match &mut self.overlay {
             Overlay::None => {}
             Overlay::Help => close = true,
+            Overlay::History(h) => match code {
+                KeyCode::Esc if !h.query.is_empty() => {
+                    h.query.clear();
+                    after = Some(Box::new(|a| a.hist_fix()));
+                }
+                KeyCode::Esc => close = true,
+                KeyCode::Up => after = Some(Box::new(|a| a.hist_move(-1))),
+                KeyCode::Down => after = Some(Box::new(|a| a.hist_move(1))),
+                KeyCode::Right | KeyCode::Enter => {
+                    if let Some(u) = h.sel {
+                        after = Some(Box::new(move |a| a.select(u)));
+                    }
+                }
+                KeyCode::Tab => after = Some(Box::new(|a| a.hist_tab(if a.list == List::Sessions { List::Headless } else { List::Sessions }))),
+                KeyCode::Backspace => {
+                    h.query.pop();
+                    after = Some(Box::new(|a| a.hist_fix()));
+                }
+                KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                    h.query.push(c);
+                    after = Some(Box::new(|a| a.hist_fix()));
+                }
+                _ => {}
+            },
             Overlay::Provider(v) => {
                 let n = self.providers.len().max(1);
                 match code {
@@ -1853,16 +2254,21 @@ impl App {
                         if let Some(p) = self.providers.get(v.sel).cloned() {
                             let model = self.models.get(&p.name).and_then(|m| m.get(v.model).cloned()).or(p.default_model.clone());
                             after = Some(Box::new(move |a: &mut App| {
-                                let draft = a.session().state == "draft";
-                                if draft {
+                                let now = a.shown_provider(a.session());
+                                let busy = a.session().active() || a.session().state == "needs_input";
+                                let shown = format!("{} {}", p.name, model.clone().unwrap_or_default());
+                                if busy {
+                                    a.info(format!("new chats use {}, this one is still working", p.name));
+                                } else if now != (p.name.clone(), model.clone().unwrap_or_default()) {
                                     let s = a.session_mut();
                                     s.provider = Some(p.name.clone());
                                     s.model = model.clone();
                                     s.resume = None;
+                                    // a chat that has started goes over with the next message
+                                    s.switch = s.task_id.is_some();
                                     s.touch();
-                                    a.info(format!("{} · {}", p.name, model.clone().unwrap_or_default()));
-                                } else {
-                                    a.info(format!("new sessions use {}; this one stays on its provider", p.name));
+                                    let go = if s.switch { ", your next message goes to it" } else { "" };
+                                    a.info(format!("{shown}{go}"));
                                 }
                                 a.default_provider = Some(p.name);
                                 a.default_model = model;
@@ -1942,6 +2348,7 @@ impl App {
                                 GitTab::Worktrees => GitTab::Branches,
                             };
                             g.sel = 0;
+                            after = Some(Box::new(|a| a.load_git_preview()));
                         }
                         KeyCode::BackTab | KeyCode::Left => {
                             g.tab = match g.tab {
@@ -1951,9 +2358,12 @@ impl App {
                                 GitTab::Worktrees => GitTab::Log,
                             };
                             g.sel = 0;
+                            after = Some(Box::new(|a| a.load_git_preview()));
                         }
-                        KeyCode::Up => g.sel = (g.sel + rows - 1) % rows,
-                        KeyCode::Down => g.sel = (g.sel + 1) % rows,
+                        KeyCode::Up | KeyCode::Down => {
+                            g.sel = if code == KeyCode::Up { (g.sel + rows - 1) % rows } else { (g.sel + 1) % rows };
+                            after = Some(Box::new(|a| a.load_git_preview()));
+                        }
                         KeyCode::Char('r') => after = Some(Box::new(|a| a.open_git(true))),
                         KeyCode::Char('n') => g.new_branch = Some(String::new()),
                         KeyCode::Enter | KeyCode::Char('d') => match g.tab {
@@ -2080,7 +2490,7 @@ impl App {
         self.next_uid += 1;
         let mut s = Session::draft(uid, r["cwd"].as_str().unwrap_or("").to_string());
         s.task_id = Some(id.clone());
-        s.title = crate::client::one_line(r["prompt"].as_str().unwrap_or(&id), 60);
+        s.title = self.title_of(r);
         s.provider = r["provider"].as_str().map(String::from);
         s.model = r["model"].as_str().map(String::from);
         s.state = r["state"].as_str().unwrap_or("").to_string();
@@ -2122,7 +2532,23 @@ impl App {
                     Some(Hit::Session(uid)) => self.select(uid),
                     Some(Hit::NewSession) => self.open_new(false),
                     Some(Hit::End) => self.session_mut().scroll = 0,
-                    Some(Hit::List(l)) => self.set_list(l),
+                    Some(Hit::List(l)) => self.hist_tab(l),
+                    Some(Hit::Pick(u)) => {
+                        let again = matches!(&self.overlay, Overlay::History(h) if h.sel == Some(u));
+                        if again {
+                            return self.select(u);
+                        }
+                        if let Overlay::History(h) = &mut self.overlay {
+                            h.sel = Some(u);
+                        }
+                        self.hist_fix();
+                    }
+                    Some(Hit::Answer(u, r)) => self.reply(u, r),
+                    Some(Hit::SwitchAi) => {
+                        self.open_provider();
+                        self.refresh_models();
+                    }
+                    Some(Hit::Retry) => self.retry(),
                     None => {}
                 }
             }
@@ -2144,16 +2570,17 @@ impl App {
                     self.dirty = true;
                 }
             }
-            MouseEventKind::ScrollUp if matches!(self.overlay, Overlay::None) => {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let uid = match &self.overlay {
+                    Overlay::None => Some(self.selected),
+                    Overlay::History(h) => h.sel,
+                    _ => None,
+                };
                 self.sel = None;
-                self.session_mut().scroll += 3;
                 self.dirty = true;
-            }
-            MouseEventKind::ScrollDown if matches!(self.overlay, Overlay::None) => {
-                self.sel = None;
-                let s = self.session_mut();
-                s.scroll = s.scroll.saturating_sub(3);
-                self.dirty = true;
+                if let Some(s) = uid.and_then(|u| self.by_uid(u)) {
+                    s.scroll = if m.kind == MouseEventKind::ScrollUp { s.scroll + 3 } else { s.scroll.saturating_sub(3) };
+                }
             }
             _ => {}
         }
@@ -2270,7 +2697,7 @@ pub async fn run(paths: &Paths) -> Result<()> {
     let remembered = Remembered::load(&file);
     app.sidebar = remembered.sidebar;
     app.mine = remembered.tasks.into_iter().collect();
-    app.pending_list = Some(remembered.list);
+    app.titles = remembered.titles;
     app.state_file = Some(file);
     {
         let (c, tx) = (client.clone(), tx.clone());
@@ -2317,7 +2744,7 @@ pub async fn run(paths: &Paths) -> Result<()> {
     ratatui::restore();
     let running = app.sessions.iter().filter(|s| s.active()).count();
     if running > 0 {
-        println!("{running} session(s) still running in Relay: `relay` to come back, `relay tasks` to see them");
+        println!("{running} chat(s) still running in Relay: `relay` to come back, `relay tasks` to see them");
     }
     res
 }
@@ -2396,19 +2823,26 @@ mod tests {
         let mut a = mk(2, "Restart refuses with tasks", "C:\\Users\\A\\relay", "running");
         a.items = vec![
             Item::User("why does relay restart refuse while tasks are running?".into()),
-            Item::Tool { name: "Read".into(), arg: "src\\service.rs".into() },
-            Item::Tool { name: "Grep".into(), arg: "restart".into() },
+            Item::Tool { name: "Read".into(), arg: "src\\service.rs".into(), diff: vec![] },
+            Item::Tool { name: "Grep".into(), arg: "restart".into(), diff: vec![] },
             Item::Answer("Restart stops the service process, and every running task lives inside it. Killing it would lose their output, so `restart` checks the task table first:\n```rust\nif running > 0 && !opts.wait { bail!(\"busy\") }\n```\n**--wait** lets them finish first.".into()),
             Item::User("add a --wait-timeout flag".into()),
-            Item::Tool { name: "Edit".into(), arg: "src\\main.rs".into() },
+            Item::Tool { name: "Edit".into(), arg: "src\\main.rs".into(), diff: md::edit_diff("if running > 0 && !opts.wait {\n}", "if running > 0 && !opts.wait && !opts.force {\n    wait_for_tasks(opts.wait_timeout)?;\n}") },
+            Item::Tool { name: "Bash".into(), arg: "cargo test restart".into(), diff: vec![] },
         ];
         a.turn_started = Some(Instant::now());
-        a.last_tool = Some("Edit src\\main.rs".into());
-        let b = mk(3, "Crew widget hot update", "C:\\Users\\A\\crew", "done");
+        a.last_tool = Some("Bash cargo test restart".into());
+        let mut b = mk(3, "Crew widget hot update", "C:\\Users\\A\\crew", "done");
+        b.items = vec![Item::User("update it".into()), Item::Answer("Changed two files.\n\nThe widget now updates **in place**.".into())];
         let mut c = mk(4, "InstrucTwin quiz screen", "C:\\Users\\A\\crew", "needs_input");
-        c.question = Some("Allow Bash: npm test?".into());
-        let d = mk(5, "Blackboard export", "C:\\Users\\A\\Downloads", "failed");
-        app.sessions.extend([a, b, c, d]);
+        c.question = Some("Bash: npm test".into());
+        let mut d = mk(5, "Blackboard export", "C:\\Users\\A\\Downloads", "failed");
+        d.items = vec![Item::User("export the course".into()), Item::Error("claude reached its usage limit, resets at 16:00".into())];
+        let mut e = mk(6, "Stackfall themes", "C:\\Users\\A\\crew", "running");
+        e.items = vec![Item::User("draw the themes".into()), Item::Tool { name: "Read".into(), arg: "theme.rs".into(), diff: vec![] }, Item::Answer("Drawing theme 7 of 11".into())];
+        app.sessions.extend([a, b, c, d, e]);
+        app.sessions.iter_mut().for_each(|s| s.loaded = true);
+        app.tasks_loaded = true;
         for i in 0..25u64 {
             let mut o = mk(10 + i, &format!("You are building a widget for Crew {i}"), "C:\\Users\\A\\Downloads", "done");
             o.created = (chrono::Utc::now() - chrono::Duration::hours(20 + i as i64 * 10)).to_rfc3339();
@@ -2422,129 +2856,241 @@ mod tests {
         app
     }
 
-    fn render(app: &mut App, w: u16, h: u16) -> String {
+    /// The screen as text; with RELAY_TUI_SNAPSHOT=<folder> also in colour, as <name>.json.
+    fn shot(app: &mut App, name: &str, w: u16, h: u16) -> String {
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         t.draw(|f| ui::draw(f, app)).unwrap();
         let buf = t.backend().buffer().clone();
-        let mut out = String::new();
-        for y in 0..h {
-            let mut line = String::new();
-            for x in 0..w {
-                line.push_str(buf[(x, y)].symbol());
+        let rows: Vec<Vec<Value>> = (0..h).map(|y| (0..w).map(|x| { let c = &buf[(x, y)]; json!([c.symbol(), c.fg.to_string(), c.bg.to_string(), c.modifier.contains(ratatui::style::Modifier::BOLD)]) }).collect()).collect();
+        if let Ok(d) = std::env::var("RELAY_TUI_SNAPSHOT") {
+            if !name.is_empty() {
+                std::fs::write(format!("{d}/{name}.json"), json!(rows).to_string()).unwrap();
             }
-            out.push_str(line.trim_end());
-            out.push('\n');
         }
-        out
+        rows.iter().map(|r| r.iter().map(|c| c[0].as_str().unwrap_or(" ")).collect::<String>().trim_end().to_string() + "\n").collect()
     }
+
+    fn key(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        app.on_key(KeyEvent::new(code, mods));
+    }
+
+    const NO: KeyModifiers = KeyModifiers::NONE;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn screens_render() {
         let mut app = sample_app().await;
-        let mut all = String::new();
-        let mut shot = |name: &str, app: &mut App| {
-            let s = render(app, 140, 34);
-            all.push_str(&format!("===== {name} =====\n{s}"));
-            s
-        };
-        let s = shot("start", &mut app);
-        assert!(s.contains("Relay") && s.contains("Sessions") && s.contains("Ask anything"), "{s}");
-        app.selected = 2;
-        let s = shot("chat", &mut app);
-        assert!(s.contains("● Read src\\service.rs") && s.contains("Edit src\\main.rs…") && s.contains("relay-cli ↑3 ~4"), "{s}");
-        assert!(s.contains("Older") && s.contains("Restart refuses w… 14m"), "compact rows: {s}");
-        assert!(!s.contains("no git"), "{s}");
-        // a selected old session scrolls into view
-        app.selected = 30;
-        let s = shot("scrolled", &mut app);
-        let row = s.lines().position(|l| l.starts_with("▌✓ You are building"));
-        assert!(row.is_some_and(|y| y < 31), "selected row visible: {s}");
-        assert!(s.lines().any(|l| l.starts_with("▌  Downloads")), "its folder line: {s}");
-        assert!(!s.contains("Crew 1 "), "headless ones are not in this list: {s}");
-        // in a git folder every session shows its branch, not just the selected one
-        app.selected = 2;
-        let s = shot("git lines", &mut app);
-        assert!(s.lines().any(|l| l.starts_with("   crew  ⎇ main")), "{s}");
+        let s = shot(&mut app, "01-start", 120, 36);
+        assert!(s.contains("What should we work on today?") && s.contains("Ask anything") && s.contains("relay on relay-cli ↑3 ~4"), "{s}");
+        // beside it: the one with a question first, then the working ones
+        assert_eq!(app.side(), [4, 2, 6]);
+        assert!(s.contains("Can I run this command?") && s.contains("alt+y Allow") && s.contains("Bash cargo test restart"), "{s}");
+        assert!(s.contains("Drawing theme 7 of 11") && s.contains("▄▄▄"), "a bar for a counted step: {s}");
 
-        // the headless list
-        app.list = List::Headless;
-        app.selected = 11;
-        let s = shot("headless", &mut app);
-        assert!(s.contains("Headless") && s.contains("[sessions]") && s.contains("by crew"), "{s}");
-        assert!(s.contains("headless · started by crew through Relay"), "{s}");
-        assert!(!s.contains("Restart refuses"), "{s}");
+        app.selected = 2;
+        let s = shot(&mut app, "02-working", 120, 36);
+        assert!(s.contains("› why does relay restart refuse") && s.contains("Read 1 file, searched once"), "earlier steps in one line: {s}");
+        assert!(s.contains("✓ Edit src\\main.rs  +2  -1") && s.contains("+ if running > 0 && !opts.wait && !opts.force {"), "{s}");
+        assert!(s.contains("● Bash cargo test restart") && s.contains("esc esc stop"), "{s}");
+        assert_eq!(app.side(), [4, 6, 3]);
+        assert!(s.contains("The widget now updates in place.") && !s.contains("Changed two files"), "how a finished one ended: {s}");
 
-        // small: chips with initials, S/H on top
-        app.sidebar = SidebarSize::Small;
-        let s = shot("small headless", &mut app);
-        assert!(s.lines().next().unwrap().starts_with(" S H") && s.contains(" YA "), "{s}");
-        app.list = List::Sessions;
-        app.selected = 2;
-        let s = shot("small", &mut app);
-        assert!(s.contains(" RR ●") && s.contains(" +  "), "{s}");
-        // a click on H shows the headless list, on S the sessions again
-        let h = app.hits.iter().find(|(_, h)| *h == Hit::List(List::Headless)).unwrap().0;
-        app.on_mouse(crossterm::event::MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: h.x, row: h.y, modifiers: KeyModifiers::NONE });
-        assert_eq!(app.list, List::Headless);
-        assert!(!app.is_mine(app.session()), "a headless session is selected");
-        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-        assert_eq!((app.list, app.selected), (List::Sessions, 2), "ctrl+t goes back to where it was");
-        // ctrl+b cycles extended -> small -> hidden -> extended
-        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
-        assert_eq!(app.sidebar, SidebarSize::Hidden);
-        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
-        assert_eq!(app.sidebar, SidebarSize::Extended);
-        app.selected = 2;
-        app.input = "/".into();
-        let s = shot("commands", &mut app);
-        assert!(s.contains("/provider") && s.contains("/git"), "{s}");
-        app.input.clear();
         app.selected = 4;
-        let s = shot("needs input", &mut app);
-        assert!(s.contains("? Allow Bash: npm test?") && s.contains("y allow"), "{s}");
+        let s = shot(&mut app, "03-needs-answer", 120, 36);
+        assert!(s.contains("Needs your answer") && s.contains("alt+a Always"), "{s}");
+        app.selected = 5;
+        let s = shot(&mut app, "05-failed", 120, 36);
+        assert!(s.contains("claude reached its usage limit") && s.contains("alt+s Switch AI") && s.contains("alt+r Retry"), "{s}");
+
+        // tab goes through the chats beside and back to the prompt; enter opens one large
         app.selected = 2;
-        app.overlay = Overlay::Provider(ProviderView { sel: 0, model: 1, test: None, apps: None });
+        shot(&mut app, "", 120, 36);
+        key(&mut app, KeyCode::Tab, NO);
+        assert_eq!(app.focus, Some(4));
+        let s = shot(&mut app, "06-side-picked", 120, 36);
+        assert!(s.contains(" y Allow ") && s.contains("enter open it large"), "{s}");
+        for want in [Some(6), Some(3), None] {
+            key(&mut app, KeyCode::Tab, NO);
+            assert_eq!(app.focus, want);
+        }
+        key(&mut app, KeyCode::Tab, NO);
+        key(&mut app, KeyCode::Char('h'), NO);
+        assert_eq!((app.focus, app.input.as_str()), (None, "h"), "other keys are for the prompt");
+        app.input.clear();
+        app.cursor = 0;
+        key(&mut app, KeyCode::Tab, NO);
+        key(&mut app, KeyCode::Tab, NO);
+        key(&mut app, KeyCode::Enter, NO);
+        assert_eq!((app.selected, app.focus), (6, None));
+
+        // alt+y answers the question on screen, not one that came up this very moment
+        app.selected = 2;
+        shot(&mut app, "", 120, 36);
+        assert_eq!(app.answers_to(), Some(4));
+        app.by_uid(4).unwrap().asked = Some(Instant::now());
+        key(&mut app, KeyCode::Char('y'), KeyModifiers::ALT);
+        assert_eq!(app.by_uid(4).unwrap().state, "needs_input");
+        app.by_uid(4).unwrap().asked = None;
+        key(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+        assert_eq!(app.by_uid(4).unwrap().state, "needs_input", "always is only for the open chat");
+        key(&mut app, KeyCode::Char('y'), KeyModifiers::ALT);
+        let c = app.by_uid(4).unwrap();
+        assert_eq!((c.state.as_str(), c.answering), ("running", true));
+        assert_eq!(c.items.last(), Some(&Item::Note("You allowed Bash: npm test".into())));
+        // the old question, reported once more meanwhile, stays away
+        app.on_ev(Ev::Question { task: "t4".into(), q: "Bash: npm test".into() });
+        assert!(app.by_uid(4).unwrap().question.is_none());
+        app.on_ev(Ev::Answered { uid: 4, res: Ok(()) });
+        app.on_ev(Ev::Question { task: "t4".into(), q: "Bash: npm run build".into() });
+        assert_eq!(app.by_uid(4).unwrap().state, "needs_input");
+        app.input.clear();
+
+        // ctrl+b and narrow windows: the open chat alone, the others counted
+        key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let s = shot(&mut app, "19-side-hidden", 120, 36);
+        assert!(s.contains("? 1 needs you") && s.contains("● 1 working") && !s.contains("Can I run"), "{s}");
+        key(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let s = shot(&mut app, "20-narrow", 80, 34);
+        assert!(s.contains("? 1 needs you") && !s.contains("Can I run"), "{s}");
+        key(&mut app, KeyCode::Tab, NO);
+        assert_eq!(app.focus, None, "nothing beside to pick");
+
+        app.input = "/".into();
+        let s = shot(&mut app, "12-commands", 120, 36);
+        assert!(s.contains("/provider") && s.contains("Every chat, same as ←"), "{s}");
+        app.input.clear();
+        key(&mut app, KeyCode::Char('?'), NO);
+        let s = shot(&mut app, "17-shortcuts", 120, 36);
+        assert!(s.contains("always allow") && s.contains("ctrl+c twice"), "{s}");
+        key(&mut app, KeyCode::Esc, NO);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn left_arrow_opens_the_history() {
+        let mut app = sample_app().await;
+        app.selected = 2;
+        // while typing it moves the cursor
+        app.insert("ab");
+        key(&mut app, KeyCode::Left, NO);
+        assert!(matches!(app.overlay, Overlay::None) && app.cursor == 1);
+        app.input.clear();
+        app.cursor = 0;
+        key(&mut app, KeyCode::Left, NO);
+        let sel = |a: &App| if let Overlay::History(h) = &a.overlay { h.sel } else { None };
+        assert_eq!(sel(&app), Some(2), "on the open chat");
+        let s = shot(&mut app, "07-history", 120, 36);
+        assert!(s.contains("Type to search") && s.contains("Mine") && s.contains("relay  Bash cargo test restart"), "{s}");
+        assert!(!s.contains("Crew 1 "), "the ones apps started are apart: {s}");
+        key(&mut app, KeyCode::Down, NO);
+        assert_eq!(sel(&app), Some(3));
+        let s = shot(&mut app, "", 120, 36);
+        assert!(s.contains("Changed two files."), "readable beside the list: {s}");
+        // typing searches titles, folders and AIs
+        for c in "crew them".chars() {
+            key(&mut app, KeyCode::Char(c), NO);
+        }
+        assert_eq!(sel(&app), Some(6));
+        let s = shot(&mut app, "08-history-search", 120, 36);
+        assert!(s.contains("1 found") && !s.contains("Restart refuses"), "{s}");
+        key(&mut app, KeyCode::Char('x'), NO);
+        assert!(shot(&mut app, "", 120, 36).contains("Nothing found"));
+        key(&mut app, KeyCode::Esc, NO);
+        assert!(matches!(&app.overlay, Overlay::History(h) if h.query.is_empty()), "esc clears the search first");
+        // the ones apps started
+        key(&mut app, KeyCode::Tab, NO);
+        let s = shot(&mut app, "09-history-apps", 120, 36);
+        assert!(s.contains("Started by crew") && s.contains("12 chats"), "{s}");
+        key(&mut app, KeyCode::Tab, NO);
+        // delete asks here too, about the picked chat
+        app.overlay = Overlay::History(HistView { query: String::new(), sel: Some(3) });
+        key(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let s = shot(&mut app, "11-delete", 120, 36);
+        assert!(app.confirm_delete == Some(3) && s.contains("Delete this chat?") && s.contains("esc keep"), "{s}");
+        let s = shot(&mut app, "", 70, 30);
+        assert!(s.contains("Delete this chat?"), "without room for the preview: {s}");
+        key(&mut app, KeyCode::Esc, NO);
+        assert!(app.confirm_delete.is_none() && matches!(app.overlay, Overlay::History(_)));
+        app.on_ev(Ev::Deleted { uid: 3, res: Ok(()) });
+        assert!(sel(&app) == Some(4) && app.selected == 2, "the next one is picked, the open chat stays");
+        // → opens the picked one, a long list scrolls to it
+        key(&mut app, KeyCode::Up, NO);
+        key(&mut app, KeyCode::Up, NO);
+        let last = sel(&app).unwrap();
+        assert!(shot(&mut app, "", 120, 36).contains("Crew 24"), "round to the last one");
+        key(&mut app, KeyCode::Right, NO);
+        assert!(app.selected == last && matches!(app.overlay, Overlay::None));
+        // nothing yet
+        app.sessions.retain(|s| s.task_id.is_none());
+        app.selected = 1;
+        let s = shot(&mut app, "18-first-run", 120, 36);
+        assert!(s.contains("Relay found 2 AIs on this PC") && s.contains("Nothing here yet"), "{s}");
+        key(&mut app, KeyCode::Down, NO);
+        assert_eq!(app.session().provider.as_deref(), Some("opencode"));
+        key(&mut app, KeyCode::Left, NO);
+        assert!(shot(&mut app, "10-history-empty", 120, 36).contains("No chats yet"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tools_render() {
+        let mut app = sample_app().await;
+        app.selected = 3;
+        app.overlay = Overlay::Provider(ProviderView { sel: 1, model: 1, test: None, apps: None });
         app.models.insert("claude".into(), vec!["claude-fable-5-2".into(), "claude-sonnet-5-5".into(), "claude-opus-5-5".into()]);
-        let s = shot("provider", &mut app);
-        assert!(s.contains("Provider and model") && s.contains("● claude-sonnet-5-5"), "{s}");
+        app.models.insert("opencode".into(), vec!["deepseek-free".into(), "glm-free".into()]);
+        let s = shot(&mut app, "13-switch-ai", 120, 36);
+        assert!(s.contains("Switch AI") && s.contains(" glm-free ") && s.contains("It gets a summary of this chat"), "{s}");
+        // a chat that has started goes over with the next message
+        key(&mut app, KeyCode::Enter, NO);
+        assert!(app.session().switch && app.session().model.as_deref() == Some("glm-free"));
+        app.session_mut().switch = false;
         // the same list for apps, with what is different for those without the answer-only mode
-        let count = app.providers.len();
-        assert!(count > 1);
-        (0..count).for_each(|i| app.providers[i].answers = i == 0);
+        (0..app.providers.len()).for_each(|i| app.providers[i].answers = i == 0);
         app.overlay = Overlay::Provider(ProviderView { sel: 0, model: 0, test: None, apps: Some("claude:claude-opus-5-5".into()) });
         app.align_model();
-        let s = shot("apps", &mut app);
-        assert!(s.contains("Model for apps") && s.contains("● claude-opus-5-5"), "{s}");
-        assert!(s.contains(&app.providers[1].description) && !s.contains("full key"), "{s}");
+        assert!(matches!(&app.overlay, Overlay::Provider(v) if v.model == 2));
+        let s = shot(&mut app, "", 140, 34);
+        assert!(s.contains("AI for apps") && s.contains(" claude-opus-5-5 "), "{s}");
         let Overlay::Provider(v) = &mut app.overlay else { unreachable!() };
         v.sel = 1;
-        let s = shot("apps, no answer mode", &mut app);
+        let s = shot(&mut app, "", 200, 34);
         assert!(s.contains(crate::apps::NO_ANSWER), "{s}");
         let Overlay::Provider(v) = &mut app.overlay else { unreachable!() };
         v.sel = 0;
         let home = Paths::at(std::env::temp_dir().join(format!("relay-tui-apps-{}", uuid::Uuid::new_v4())));
         home.ensure().unwrap();
         std::sync::Arc::get_mut(&mut app.client).unwrap().home = Some(home.clone());
-        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        key(&mut app, KeyCode::Left, NO);
+        key(&mut app, KeyCode::Enter, NO);
         assert_eq!(crate::apps::current(&home).unwrap(), ["claude:claude-sonnet-5-5"]);
         assert!(matches!(app.overlay, Overlay::None));
         let _ = std::fs::remove_dir_all(&home.root);
-        app.overlay = Overlay::Git(GitView {
-            cwd: "C:\\Users\\A\\relay".into(),
-            tab: GitTab::Branches,
-            sel: 0,
-            detail: Some(git::Detail {
-                branches: git::parse_branches("*\trefs/heads/relay-cli\tahead 3\trefs/remotes/origin/relay-cli\t1700000000\tclient: commands\n \trefs/heads/main\t\trefs/remotes/origin/main\t1699990000\tantigravity: stdin\n"),
-                changes: git::parse_changes(" M src/main.rs\nA  src/client.rs\n", "210\t3\tsrc/main.rs\n560\t0\tsrc/client.rs\n"),
-                log: vec![],
-                worktrees: vec![],
-            }),
-            diff: None,
-            new_branch: None,
-        });
-        let s = shot("git", &mut app);
-        assert!(s.contains("Branches") && s.contains("* relay-cli") && s.contains("Changes 2"), "{s}");
+        let diff = "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -188,3 +188,4 @@ fn restart\n fn restart(opts: &Opts) {\n-    if running > 0 {\n+    if running > 0 && !opts.force {\n+        wait_for_tasks()?;\n     }\n";
+        let lines: Vec<String> = diff.lines().map(String::from).collect();
+        let rows = ui::diff_rows(&lines);
+        assert_eq!(rows[1], ('-', Some(189), "    if running > 0 {".into()));
+        assert_eq!(rows[3], ('+', Some(190), "        wait_for_tasks()?;".into()));
+        assert_eq!(rows[4], (' ', Some(191), "    }".into()));
+        let git = |tab: GitTab| {
+            Overlay::Git(GitView {
+                cwd: "C:\\Users\\A\\relay".into(),
+                tab,
+                sel: 0,
+                detail: Some(git::Detail {
+                    branches: git::parse_branches("*\trefs/heads/relay-cli\tahead 3\trefs/remotes/origin/relay-cli\t1700000000\tclient: commands\n \trefs/heads/main\t\trefs/remotes/origin/main\t1699990000\tantigravity: stdin\n"),
+                    changes: git::parse_changes(" M src/main.rs\nA  src/client.rs\n", "210\t3\tsrc/main.rs\n560\t0\tsrc/client.rs\n"),
+                    log: vec![],
+                    worktrees: vec![],
+                }),
+                diff: None,
+                preview: Some(("src\\main.rs".into(), lines.clone())),
+                new_branch: None,
+            })
+        };
+        app.overlay = git(GitTab::Changes);
+        let s = shot(&mut app, "15-git", 120, 36);
+        assert!(s.contains("Changes 2") && s.contains("+210  -3") && s.contains("190 +         wait_for_tasks()?;"), "{s}");
+        app.overlay = git(GitTab::Branches);
+        let s = shot(&mut app, "15-git-branches", 120, 36);
+        assert!(s.contains("● relay-cli") && s.contains("↑3"), "{s}");
         app.overlay = Overlay::New(NewView {
             folder: "C:\\Users\\A\\re".into(),
             sugg: vec!["C:\\Users\\A\\relay".into(), "C:\\Users\\A\\crew".into()],
@@ -2557,36 +3103,83 @@ mod tests {
             resume_sel: 0,
             resume_for: (String::new(), String::new()),
         });
-        let s = shot("new session", &mut app);
-        assert!(s.contains("New session") && s.contains("+ new git worktree from relay-cli") && s.contains("Fix agy model list"), "{s}");
+        let s = shot(&mut app, "14-new-chat", 120, 36);
+        assert!(s.contains("+ Own copy of the folder") && s.contains("Fix agy model list") && s.contains(" readonly "), "{s}");
+        app.overlay = Overlay::Tasks(TasksView { rows: vec![json!({"task_id": "t2", "state": "running", "prompt": "Restart refuses tasks", "provider": "claude"}), json!({"task_id": "t9", "state": "failed", "prompt": "Node cleanup", "provider": "codex"})], sel: 0, tail: vec!["running 14 tests".into(), "test restart_waits ... ok".into()] });
+        let s = shot(&mut app, "16-tasks", 120, 36);
+        assert!(s.contains("1 working, 0 need you") && s.contains("Failed") && s.contains("restart_waits"), "{s}");
         // every screen at awkward sizes: no panics
         let overlays: Vec<fn(&mut App)> = vec![
             |a| a.overlay = Overlay::None,
+            |a| {
+                a.overlay = Overlay::None;
+                a.input = "/".into();
+            },
             |a| a.overlay = Overlay::Help,
+            |a| a.overlay = Overlay::History(HistView { query: String::new(), sel: Some(3) }),
+            |a| a.overlay = Overlay::History(HistView { query: "zzz".into(), sel: None }),
             |a| a.overlay = Overlay::Provider(ProviderView { sel: 0, model: 0, test: Some("testing".into()), apps: None }),
             |a| a.overlay = Overlay::Provider(ProviderView { sel: 0, model: 0, test: None, apps: Some(String::new()) }),
             |a| a.overlay = Overlay::Tasks(TasksView { rows: vec![json!({"task_id": "t1", "state": "running", "prompt": "x"})], sel: 0, tail: vec!["a".into()] }),
-            |a| a.overlay = Overlay::Git(GitView { cwd: "C:\\x".into(), tab: GitTab::Changes, sel: 0, detail: None, diff: Some(("f".into(), vec!["+a".into()], 0)), new_branch: None }),
-            |a| a.overlay = Overlay::Git(GitView { cwd: "C:\\x".into(), tab: GitTab::Log, sel: 0, detail: Some(git::Detail::default()), diff: None, new_branch: Some("b".into()) }),
+            |a| a.overlay = Overlay::Git(GitView { cwd: "C:\\x".into(), tab: GitTab::Changes, sel: 0, detail: None, diff: Some(("f".into(), vec!["+a".into()], 0)), preview: None, new_branch: None }),
+            |a| a.overlay = Overlay::Git(GitView { cwd: "C:\\x".into(), tab: GitTab::Log, sel: 0, detail: Some(git::Detail::default()), diff: None, preview: None, new_branch: Some("b".into()) }),
             |a| a.overlay = Overlay::New(NewView { folder: String::new(), sugg: vec![], sel: 0, focus: NewFocus::Resume, provider: 9, model: 9, mode: 0, resumable: vec![], resume_sel: 0, resume_for: (String::new(), String::new()) }),
         ];
-        for (w, h) in [(80, 20), (60, 10), (30, 6), (200, 60), (1, 1)] {
+        for (w, h) in [(120, 12), (100, 5), (92, 9), (80, 20), (60, 10), (30, 6), (200, 60), (9, 40), (3, 3), (1, 1)] {
             for set in &overlays {
+                app.input.clear();
                 set(&mut app);
-                for sel in [1u64, 2, 4] {
+                for sel in [1u64, 2, 4, 5] {
                     app.selected = sel;
-                    render(&mut app, w, h);
+                    app.confirm_delete = (sel == 4).then_some(4);
+                    shot(&mut app, "", w, h);
                 }
             }
         }
-        app.selected = 2;
-        app.overlay = Overlay::None;
-        app.sidebar = SidebarSize::Hidden;
-        let s = shot("no sidebar", &mut app);
-        assert!(!s.contains("Sessions  "), "{s}");
-        if let Ok(p) = std::env::var("RELAY_TUI_SNAPSHOT") {
-            std::fs::write(p, all).unwrap();
-        }
+    }
+
+    /// A chat that went on with another AI is one chat: only its last task is listed, and deleting starts at the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handed_over_chats_stay_one() {
+        let mut app = sample_app().await;
+        app.mine.insert("n1".into());
+        app.titles.insert("n1".into(), "Crew widget hot update".into());
+        let row = |id: &str, parent: Value, prompt: &str| json!({"task_id": id, "state": "done", "provider": "opencode", "prompt": prompt, "parent": parent, "created": chrono::Utc::now().to_rfc3339()});
+        app.on_ev(Ev::Tasks(vec![row("n1", json!("t3"), &format!("{TAKEN_OVER} (claude) started")), row("t3", Value::Null, "update it"), row("sub", json!("t2"), "a part of another task")]));
+        assert!(!app.sessions.iter().any(|s| matches!(s.task_id.as_deref(), Some("t3" | "sub"))));
+        let s = app.sessions.iter().find(|s| s.task_id.as_deref() == Some("n1")).unwrap();
+        assert_eq!((s.title.as_str(), s.root.as_deref()), ("Crew widget hot update", Some("t3")));
+        let uid = s.uid;
+        app.on_ev(Ev::Opened { uid, msgs: vec![("user".into(), format!("{TAKEN_OVER} (claude) started.\n\nSummary: x\n\nNext: and the icon?"))], live: String::new(), log_next: 0, ev_next: 0, state: "done".into(), question: None, error: None });
+        assert_eq!(app.by_uid(uid).unwrap().items[1], Item::User("and the icon?".into()));
+        // steps in a transcript are steps here too, their raw results are left out
+        app.on_ev(Ev::Opened { uid, msgs: vec![("user".into(), "hi".into()), ("assistant".into(), "Looking.\n[tool: Bash]".into()), ("user".into(), "[tool result]".into()), ("assistant".into(), "Done.".into())], live: String::new(), log_next: 0, ev_next: 0, state: "done".into(), question: None, error: None });
+        assert_eq!(app.by_uid(uid).unwrap().items, [Item::User("hi".into()), Item::Answer("Looking.".into()), Item::Tool { name: "Bash".into(), arg: String::new(), diff: vec![] }, Item::Answer("Done.".into())]);
+        // one that failed earlier says why, with a way on
+        app.selected = uid;
+        app.on_ev(Ev::Opened { uid, msgs: vec![("user".into(), "hi".into())], live: String::new(), log_next: 0, ev_next: 0, state: "failed".into(), question: None, error: Some("usage limit".into()) });
+        let s = shot(&mut app, "", 120, 36);
+        assert!(s.contains("usage limit") && s.contains("alt+s Switch AI"), "{s}");
+    }
+
+    #[test]
+    fn what_is_remembered() {
+        let f = std::env::temp_dir().join(format!("relay-tui-{}.json", uuid::Uuid::new_v4().simple()));
+        // a file from before: three sizes, no titles
+        std::fs::write(&f, r#"{"sidebar": "small", "list": "headless", "tasks": ["a"]}"#).unwrap();
+        let r = Remembered::load(&f);
+        assert_eq!((r.sidebar, r.tasks.len()), (SidebarSize::Extended, 1));
+        Remembered { sidebar: SidebarSize::Hidden, list: List::Sessions, tasks: vec!["b".into()], titles: [("b".to_string(), "T".to_string())].into() }.save(&f);
+        let r = Remembered::load(&f);
+        assert_eq!((r.sidebar, r.tasks, r.titles["b"].as_str()), (SidebarSize::Hidden, vec!["a".to_string(), "b".into()], "T"));
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn counted_steps() {
+        assert_eq!(ui::progress("Drawing theme 7 of 11"), Some((7, 11)));
+        assert_eq!(ui::progress("(3 of 4) done."), Some((3, 4)));
+        assert_eq!(ui::progress("one of 11, 5 of 2, 1 of 1"), None);
     }
 
     #[test]
@@ -2597,7 +3190,7 @@ mod tests {
         s.items.push(Item::User("q2".into()));
         s.push_text("\nnew ");
         s.push_text("text");
-        s.items.push(Item::Tool { name: "Read".into(), arg: "a".into() });
+        s.items.push(Item::Tool { name: "Read".into(), arg: "a".into(), diff: vec![] });
         s.push_text("more");
         assert_eq!(s.turn_text(), "new text\nmore");
     }

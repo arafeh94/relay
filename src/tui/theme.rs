@@ -1,21 +1,31 @@
 //! The one palette of the terminal screen (from the FigCraft design
-//! Designs\relay-cli\Relay CLI.figcraft). Backgrounds stay the terminal's own.
+//! Designs\relay-cli\Relay CLI.figcraft, page "Side by side · all states").
 
 use ratatui::style::{Color, Modifier, Style};
 
-pub const TEXT: Color = Color::Rgb(0xE6, 0xE8, 0xEE);
-pub const MUTED: Color = Color::Rgb(0x8B, 0x93, 0xA3);
-pub const DIM: Color = Color::Rgb(0x5C, 0x63, 0x70);
-pub const BORDER: Color = Color::Rgb(0x3A, 0x3F, 0x4B);
-pub const SURFACE: Color = Color::Rgb(0x1F, 0x23, 0x2B);
-pub const CODE_BG: Color = Color::Rgb(0x1A, 0x1D, 0x23);
-pub const ACCENT: Color = Color::Rgb(0x5E, 0xB3, 0xF0);
-pub const OK: Color = Color::Rgb(0x6C, 0xC5, 0x8A);
-pub const ERR: Color = Color::Rgb(0xEF, 0x6B, 0x6B);
-pub const WARN: Color = Color::Rgb(0xE3, 0xB5, 0x5B);
-pub const KEYWORD: Color = Color::Rgb(0xC7, 0x92, 0xEA);
+const fn rgb(c: u32) -> Color {
+    Color::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
 
-pub const GIT: &str = "⎇";
+pub const BG: Color = rgb(0x0F1714);
+pub const TEXT: Color = rgb(0xEAF4EE);
+pub const SOFT: Color = rgb(0xB9CBC1);
+pub const MUTED: Color = rgb(0x7F968A);
+pub const BORDER: Color = rgb(0x2E4138);
+pub const SURFACE: Color = rgb(0x1B2822);
+pub const CODE_BG: Color = rgb(0x0A100E);
+pub const ACCENT: Color = rgb(0x5FD6A2);
+/// Text on the accent, on red and on yellow.
+pub const ON_ACCENT: Color = rgb(0x0A100E);
+pub const OK: Color = rgb(0x7BC98F);
+pub const ERR: Color = rgb(0xF07A72);
+pub const WARN: Color = rgb(0xF0C36A);
+/// Behind the lines a diff adds and takes out.
+pub const ADDED: Color = rgb(0x1D2F24);
+pub const REMOVED: Color = rgb(0x31221F);
+/// The end of the logo's fade, which starts at the accent.
+pub const LOGO_END: (u8, u8, u8) = (0xC9, 0xEE, 0x8B);
+pub const LOGO_START: (u8, u8, u8) = (0x5F, 0xD6, 0xA2);
 
 pub fn fg(c: Color) -> Style {
     Style::default().fg(c)
@@ -25,15 +35,15 @@ pub fn bold(c: Color) -> Style {
     Style::default().fg(c).add_modifier(Modifier::BOLD)
 }
 
-/// Icon and colour of a task state.
-pub fn state_icon(state: &str) -> (&'static str, Color) {
+/// Icon, colour and word of a task state.
+pub fn state_look(state: &str) -> (&'static str, Color, &'static str) {
     match state {
-        "running" | "queued" => ("●", WARN),
-        "needs_input" => ("?", ACCENT),
-        "done" => ("✓", OK),
-        "failed" => ("✗", ERR),
-        "cancelled" => ("–", DIM),
-        "draft" => ("+", ACCENT),
-        _ => (" ", DIM),
+        "queued" => ("●", WARN, "Waiting"),
+        "running" => ("●", WARN, "Working"),
+        "needs_input" => ("?", ACCENT, "Needs you"),
+        "done" => ("✓", OK, "Done"),
+        "failed" => ("!", ERR, "Failed"),
+        "cancelled" => ("–", MUTED, "Stopped"),
+        _ => ("+", ACCENT, "New"),
     }
 }

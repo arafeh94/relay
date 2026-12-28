@@ -175,6 +175,8 @@ pub struct ToolStep {
     pub id: Option<String>,
     pub name: String,
     pub arg: String,
+    /// What an edit changes: ('-' | '+' | ' ', line).
+    pub diff: Vec<(char, String)>,
 }
 
 fn first_line(s: &str, max: usize) -> String {
@@ -202,6 +204,29 @@ fn arg_of(input: &Value, cwd: &str) -> String {
         }
     }
     String::new()
+}
+
+/// The lines an edit takes out and puts in, with one unchanged line around them.
+pub fn edit_diff(old: &str, new: &str) -> Vec<(char, String)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let room = a.len().min(b.len()) - head;
+    let tail = a.iter().rev().zip(b.iter().rev()).take(room).take_while(|(x, y)| x == y).count();
+    let mut out = Vec::new();
+    let mut add = |c: char, l: &[&str]| out.extend(l.iter().map(|x| (c, x.replace('\t', "    "))));
+    add(' ', &a[head.saturating_sub(1)..head]);
+    add('-', &a[head..a.len() - tail]);
+    add('+', &b[head..b.len() - tail]);
+    add(' ', &a[a.len() - tail..(a.len() - tail + 1).min(a.len())]);
+    out
+}
+
+fn diff_of(input: &Value) -> Vec<(char, String)> {
+    let pair = |v: &Value| Some(edit_diff(v["old_string"].as_str().or(v["oldString"].as_str())?, v["new_string"].as_str().or(v["newString"].as_str())?));
+    match input["edits"].as_array() {
+        Some(l) => l.iter().filter_map(pair).flatten().collect(),
+        None => pair(input).unwrap_or_default(),
+    }
 }
 
 fn title(name: &str) -> String {
@@ -232,19 +257,19 @@ fn walk(v: &Value, cwd: &str, out: &mut Vec<ToolStep>, depth: usize) {
             if ty == "tool_use" || ty == "function_call" {
                 if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
                     let input = m.get("input").or(m.get("arguments")).cloned().unwrap_or(Value::Null);
-                    out.push(ToolStep { id, name: title(name), arg: arg_of(&input, cwd) });
+                    out.push(ToolStep { id, name: title(name), arg: arg_of(&input, cwd), diff: diff_of(&input) });
                     return;
                 }
             }
             if ty == "command_execution" {
                 if let Some(c) = m.get("command").and_then(|c| c.as_str()) {
-                    out.push(ToolStep { id, name: "Bash".into(), arg: first_line(c, 70) });
+                    out.push(ToolStep { id, name: "Bash".into(), arg: first_line(c, 70), diff: vec![] });
                     return;
                 }
             }
             if let (Some(tool), Some(state)) = (m.get("tool").and_then(|t| t.as_str()), m.get("state")) {
                 let input = state.get("input").cloned().unwrap_or(Value::Null);
-                out.push(ToolStep { id, name: title(tool), arg: arg_of(&input, cwd) });
+                out.push(ToolStep { id, name: title(tool), arg: arg_of(&input, cwd), diff: diff_of(&input) });
                 return;
             }
             for x in m.values() {
@@ -292,11 +317,22 @@ mod tests {
     }
 
     #[test]
+    fn edits_show_what_changed() {
+        let d = edit_diff("a\nb\nc\nd", "a\nx\ny\nc\nd");
+        assert_eq!(d, [(' ', "a"), ('-', "b"), ('+', "x"), ('+', "y"), (' ', "c")].map(|(c, l)| (c, l.to_string())));
+        assert_eq!(edit_diff("same", "same").iter().filter(|(c, _)| *c != ' ').count(), 0);
+        assert_eq!(edit_diff("a\na", "a"), [(' ', "a"), ('-', "a")].map(|(c, l)| (c, l.to_string())));
+        assert_eq!(edit_diff("", "n"), [('+', "n".to_string())]);
+        let c = r#"{"type":"tool_use","id":"e","name":"Edit","input":{"file_path":"a.rs","old_string":"x","new_string":"y"}}"#;
+        assert_eq!(tool_steps(c, "")[0].diff, [('-', "x".to_string()), ('+', "y".to_string())]);
+    }
+
+    #[test]
     fn claude_and_opencode_tools() {
         let c = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"C:\\r\\src\\main.rs"}}]}}"#;
-        assert_eq!(tool_steps(c, "C:\\r"), vec![ToolStep { id: Some("t1".into()), name: "Read".into(), arg: "src\\main.rs".into() }]);
+        assert_eq!(tool_steps(c, "C:\\r"), vec![ToolStep { id: Some("t1".into()), name: "Read".into(), arg: "src\\main.rs".into(), diff: vec![] }]);
         let o = r#"{"type":"tool_use","part":{"type":"tool","callID":"c9","tool":"bash","state":{"status":"completed","input":{"command":"cargo test"}}}}"#;
-        assert_eq!(tool_steps(o, ""), vec![ToolStep { id: Some("c9".into()), name: "Bash".into(), arg: "cargo test".into() }]);
+        assert_eq!(tool_steps(o, ""), vec![ToolStep { id: Some("c9".into()), name: "Bash".into(), arg: "cargo test".into(), diff: vec![] }]);
         let x = r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"git status"}}"#;
         assert_eq!(tool_steps(x, "")[0].arg, "git status");
         assert!(tool_steps("not json", "").is_empty());

@@ -7,7 +7,7 @@ use relay::paths::Paths;
     name = "relay",
     version = concat!(env!("CARGO_PKG_VERSION"), " (rust)"),
     about = "Relay: any LLM agent CLI on this PC through one MCP server",
-    long_about = "Relay: any LLM agent CLI on this PC through one MCP server.\n\nRun `relay` alone for the chat screen: sessions in a sidebar, each in its own folder with its git state."
+    long_about = "Relay: any LLM agent CLI on this PC through one MCP server.\n\nRun `relay` alone for the chat screen: the open chat large, others live beside it, ← for the history."
 )]
 struct Cli {
     /// Print the tool's JSON instead of text (client commands)

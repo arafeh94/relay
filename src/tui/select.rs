@@ -1,13 +1,13 @@
 //! Mouse selection, as in Claude Code: drag over any text (double-click a
 //! word, triple-click a line) and it is copied when you let go. A selection
-//! stays inside the panel it started in (sidebar or main).
+//! stays inside the panel it started in (the open chat, or one beside it).
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 /// Selection background.
-pub const SELECT: Color = Color::Rgb(0x26, 0x4F, 0x78);
+pub const SELECT: Color = Color::Rgb(0x2A, 0x5C, 0x48);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {

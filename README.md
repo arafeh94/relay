@@ -480,12 +480,16 @@ relay --version                       # "relay 0.2.0 (rust)"
 ```
 
 **The chat screen.** Type `relay` alone in a folder: a chat like Claude Code's, on any provider.
-Every conversation is a Relay task (a real provider session) in its own folder, listed in a sidebar: click one
-(or `alt+↑/↓`) to switch. Each shows its folder's git branch, ahead/behind and changed files; `/git` (`ctrl+g`)
-opens branches, changes with diffs, log and worktrees. `ctrl+n` starts a session in another folder (or in a new git
-worktree), or resumes one started in a terminal. `/provider` picks provider and model, `/apps` the model that answers apps, `/tasks` lists every task,
-`/help` the rest. Answers stream in, tool steps show one line each, permission questions are answered in place,
-`esc esc` stops a turn, and leaving (`ctrl+c` twice) keeps sessions running in Relay.
+Every chat is a Relay task (a real provider session) in its own folder. The open one is large; up to three others run
+live beside it, those with a question first. `tab` goes through them: `enter` opens one large, `y` and `n` answer it.
+`alt+y` and `alt+n` answer the question on screen without leaving the prompt. `←` on an empty prompt opens the history:
+type to search, `↑/↓` to read, `→` to open, `tab` for the chats apps started, `ctrl+d` to delete. `ctrl+b` hides the
+side; a narrow window hides it too and counts what waits on the last line.
+
+`ctrl+n` starts a chat in another folder (or in a new git worktree), or continues one started in a terminal.
+`/provider` picks AI and model; a chat that has started goes on with the new AI from a summary. `/git` (`ctrl+g`) opens
+branches, changes with diffs, log and worktrees, `/apps` the model that answers apps, `/tasks` every task, `/help` the
+shortcuts. Answers stream in, `esc esc` stops a turn, and leaving (`ctrl+c` twice) keeps chats running in Relay.
 
 **From the terminal.** `relay install` puts `%LOCALAPPDATA%\Relay\bin` on your user PATH, so in a
 new terminal `relay` works from any folder. These commands talk to the running service (starting it if needed)
