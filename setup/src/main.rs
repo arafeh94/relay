@@ -31,22 +31,25 @@ struct Setup {
     bin: PathBuf,
     app: PathBuf,
     port: u16,
+    /// For another program that installs Relay: no window, not even a question, and what happens goes to stdout.
+    headless: bool,
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).map(|a| a.trim_start_matches(['/', '-']).to_lowercase()).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
-    let s = Setup::new();
-    let quiet = has("silent");
+    let s = Setup::new(has("headless"));
+    let quiet = has("silent") || s.headless;
     let r = if has("finish") {
         s.finish()
     } else if has("uninstall") {
-        s.uninstall().map(|gone| if gone && !quiet { place::say("Relay was removed. Your settings, keys and tasks are still there.", false) })
+        s.uninstall().map(|gone| if gone && !quiet { place::say("Relay was removed. Your settings, keys and tasks are still there.", false) } else if gone { s.tell("done removed") })
     } else {
-        s.install().map(|_| if !quiet { place::say(&format!("Relay {VERSION} is installed.\n\nOpen it from the Start menu, or type relay in a new terminal."), false) })
+        s.install().map(|_| if !quiet { place::say(&format!("Relay {VERSION} is installed.\n\nOpen it from the Start menu, or type relay in a new terminal."), false) } else { s.tell(&format!("done {VERSION}")) })
     };
     if let Err(e) = r {
         s.log(&format!("stopped: {e:#}"));
+        s.tell(&format!("failed {e:#}"));
         if !quiet && !has("finish") {
             place::say(&format!("{e:#}"), true);
         }
@@ -55,12 +58,21 @@ fn main() {
 }
 
 impl Setup {
-    fn new() -> Setup {
+    fn new(headless: bool) -> Setup {
         let root = place::root();
         // As src/shim.rs reads it.
         let port = std::fs::read_to_string(root.join("relay.toml")).unwrap_or_default();
         let port = port.lines().find_map(|l| l.trim().strip_prefix("port")?.trim_start().strip_prefix('=')?.split('#').next()?.trim().parse().ok()).unwrap_or(4791);
-        Setup { bin: root.join("bin"), app: root.join("app"), root, port }
+        Setup { bin: root.join("bin"), app: root.join("app"), root, port, headless }
+    }
+
+    /// One line for the program that started a headless setup: "step <percent> <what>", then "done <version>" or "failed <why>".
+    fn tell(&self, line: &str) {
+        if self.headless {
+            let mut out = std::io::stdout();
+            // It may have stopped listening, which is no reason to stop here.
+            let _ = writeln!(out, "{}", line.split_whitespace().collect::<Vec<_>>().join(" ")).and_then(|_| out.flush());
+        }
     }
 
     fn log(&self, line: &str) {
@@ -123,9 +135,7 @@ impl Setup {
     // ---------- install ----------
 
     fn install(&self) -> Result<()> {
-        if !win::alone(&self.root) {
-            bail!("Relay is already being installed.");
-        }
+        let Some(_alone) = win::alone(&self.root) else { bail!("Relay is already being installed.") };
         let work = std::env::temp_dir().join(format!("relay-setup-{}", std::process::id()));
         std::fs::create_dir_all(&work)?;
         let r = self.install_from(&work);
@@ -135,7 +145,9 @@ impl Setup {
 
     fn install_from(&self, work: &Path) -> Result<()> {
         // ---- Up to here, nothing on this PC is changed ----
+        self.tell("step 5 Unpacking");
         unpack(work)?;
+        self.tell("step 25 Checking");
         let new = work.join("relay.exe");
         let (code, said) = self.run(&new, &["--version"], None, Duration::from_secs(60)).context("Windows did not let the new version start. Nothing was changed")?;
         if !code.success() || !said.contains(&format!("relay {VERSION}")) {
@@ -159,13 +171,16 @@ impl Setup {
             // It came from GitHub. The store only has to know that Relay is there.
             self.log("Relay itself is newer already and stays");
         } else {
+            self.tell("step 45 Installing");
             self.programs(work, &new, node, had.is_some())?;
         }
+        self.tell("step 80 Adding it to the Start menu");
         self.app_files(work, newer.then_some(had).flatten()).context("Relay was installed, but not its entry in the Start menu")?;
         if newer {
             return Ok(());
         }
 
+        self.tell("step 90 Starting Relay");
         let mut c = self.command(&self.app.join("RelaySetup.exe"), None)?;
         let mut p = c.arg("/finish").current_dir(&self.root).creation_flags(NO_WINDOW | 0x200 /* a group of its own */).spawn()?;
         if wait(&mut p, Duration::from_secs(20))?.is_none() {
@@ -353,11 +368,14 @@ impl Setup {
 
     /// False: the person wanted to keep it after all.
     fn uninstall(&self) -> Result<bool> {
-        if !win::alone(&self.root) {
-            bail!("Relay is just being installed.");
-        }
+        let Some(_alone) = win::alone(&self.root) else { bail!("Relay is just being installed.") };
         let relay = self.bin.join("relay.exe");
         let busy = self.busy(&relay);
+        if busy > 0 && self.headless {
+            self.log("kept: it is working");
+            self.tell("failed Relay is still working on a task");
+            std::process::exit(2);
+        }
         if busy > 0 && !test_place::yes().unwrap_or_else(|| win::ask_yes(&format!("Relay is still working on {}.\n\nUninstall it and stop that work?", if busy == 1 { "a task".into() } else { format!("{busy} tasks") }))) {
             self.log("kept: it is working");
             // My Apps says that it was not removed.

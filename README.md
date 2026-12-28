@@ -97,6 +97,10 @@ list of installed apps, in `%LOCALAPPDATA%\Relay\app\`. An update puts the new f
 service over when no task or question runs. `/silent` shows no window; `logs\setup.log` says what it did. It and
 `install.ps1` can be used on the same PC. Tests: `setup\test.py`.
 
+**From another app:** `RelaySetup.exe /headless` (also with `/uninstall`) never shows a window or a question. It writes a line for each
+step to stdout, `step <percent> <what>`, and ends with `done <version>` or `failed <why>`. Exit code: 0 done, 1 failed, 2 not
+removed because a task runs. It needs no admin rights.
+
 **Uninstall:** `relay.cmd uninstall` (keeps `%LOCALAPPDATA%\Relay`), or `relay.cmd uninstall --purge` to delete it too.
 
 ## Installing with a coding agent

@@ -188,12 +188,26 @@ pub fn ask_yes(text: &str) -> bool {
     unsafe { MessageBoxW(None, &HSTRING::from(text), windows::core::w!("Relay"), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
-/// Only one setup at a time. Held until the program ends.
-pub fn alone(root: &Path) -> bool {
+/// The right to change Relay's files. Given back when dropped: a message that waits for a click must not keep it.
+pub struct Alone(Option<windows::Win32::Foundation::HANDLE>);
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 {
+            unsafe {
+                let _ = ReleaseMutex(m);
+                let _ = windows::Win32::Foundation::CloseHandle(m);
+            }
+        }
+    }
+}
+
+/// Only one setup at a time. None: another one is still busy after five minutes.
+pub fn alone(root: &Path) -> Option<Alone> {
     let name = format!("Local\\RelaySetup-{}", lower(root).replace(['\\', ':', '/'], "-"));
     unsafe {
-        let Ok(m) = CreateMutexW(None, false, &HSTRING::from(name)) else { return true };
+        let Ok(m) = CreateMutexW(None, false, &HSTRING::from(name)) else { return Some(Alone(None)) };
         let r = WaitForSingleObject(m, 5 * 60 * 1000);
-        r == WAIT_OBJECT_0 || r == windows::Win32::Foundation::WAIT_ABANDONED
+        (r == WAIT_OBJECT_0 || r == windows::Win32::Foundation::WAIT_ABANDONED).then_some(Alone(Some(m)))
     }
 }
