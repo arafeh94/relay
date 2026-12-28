@@ -141,7 +141,7 @@ pub struct Provider {
     pub sessions: bool,
     /// Takes slash commands (/clear, /compact ...) in a session.
     pub slash: bool,
-    /// Can answer apps: it has the answer-only mode.
+    /// It has the answer-only mode.
     pub answers: bool,
 }
 
@@ -192,13 +192,6 @@ pub struct ProviderView {
     pub test: Option<String>,
     /// Picks the model that answers apps instead of the session's: what `[route.apps]` has now.
     pub apps: Option<String>,
-}
-
-impl ProviderView {
-    /// Is this provider in the list?
-    pub fn lists(&self, p: &Provider) -> bool {
-        self.apps.is_none() || p.answers
-    }
 }
 
 pub struct TasksView {
@@ -915,12 +908,7 @@ impl App {
                 // An open list keeps its row: one may have come or gone above it.
                 let at = |sel: usize| self.providers.get(sel).and_then(|p| ps.iter().position(|n| n.name == p.name)).unwrap_or(0);
                 match &mut self.overlay {
-                    Overlay::Provider(v) => {
-                        v.sel = at(v.sel);
-                        if !ps.get(v.sel).is_some_and(|p| v.lists(p)) {
-                            v.sel = ps.iter().position(|p| v.lists(p)).unwrap_or(usize::MAX);
-                        }
-                    }
+                    Overlay::Provider(v) => v.sel = at(v.sel),
                     Overlay::New(n) => n.provider = at(n.provider),
                     _ => {}
                 }
@@ -1256,7 +1244,7 @@ impl App {
         self.load_models_for_sel();
     }
 
-    /// The same list for the model that answers apps, with the providers that can.
+    /// The same list for the model that answers apps.
     fn open_apps(&mut self) {
         let Some(home) = self.client.home.clone() else { return self.error("only on the PC where Relay runs") };
         let now = match crate::apps::current(&home) {
@@ -1264,9 +1252,10 @@ impl App {
             Err(e) => return self.error(err_text(e)),
         };
         let name = now.split(':').next().unwrap_or("");
-        let Some(sel) = self.providers.iter().position(|p| p.answers && p.name == name).or_else(|| self.providers.iter().position(|p| p.answers)) else {
-            return self.error("no provider here can answer apps");
-        };
+        if self.providers.is_empty() {
+            return self.error("no provider here yet");
+        }
+        let sel = self.providers.iter().position(|p| p.name == name).or_else(|| self.providers.iter().position(|p| p.answers)).unwrap_or(0);
         self.overlay = Overlay::Provider(ProviderView { sel, model: 0, test: None, apps: Some(now) });
         self.load_models_for_sel();
         self.refresh_models();
@@ -1822,17 +1811,16 @@ impl App {
             Overlay::None => {}
             Overlay::Help => close = true,
             Overlay::Provider(v) => {
-                let shown: Vec<usize> = (0..self.providers.len()).filter(|i| v.lists(&self.providers[*i])).collect();
-                let step = |by: usize| shown.get((shown.iter().position(|i| *i == v.sel).unwrap_or(0) + by) % shown.len().max(1)).copied().unwrap_or(0);
+                let n = self.providers.len().max(1);
                 match code {
                     KeyCode::Esc => close = true,
                     KeyCode::Up => {
-                        v.sel = step(shown.len().max(1) - 1);
+                        v.sel = (v.sel + n - 1) % n;
                         v.test = None;
                         after = Some(Box::new(|a| a.load_models_for_sel()));
                     }
                     KeyCode::Down => {
-                        v.sel = step(1);
+                        v.sel = (v.sel + 1) % n;
                         v.test = None;
                         after = Some(Box::new(|a| a.load_models_for_sel()));
                     }
@@ -2519,7 +2507,7 @@ mod tests {
         app.models.insert("claude".into(), vec!["claude-fable-5-2".into(), "claude-sonnet-5-5".into(), "claude-opus-5-5".into()]);
         let s = shot("provider", &mut app);
         assert!(s.contains("Provider and model") && s.contains("● claude-sonnet-5-5"), "{s}");
-        // the same list for apps, with only those that can answer them
+        // the same list for apps, with what is different for those without the answer-only mode
         let count = app.providers.len();
         assert!(count > 1);
         (0..count).for_each(|i| app.providers[i].answers = i == 0);
@@ -2527,9 +2515,13 @@ mod tests {
         app.align_model();
         let s = shot("apps", &mut app);
         assert!(s.contains("Model for apps") && s.contains("● claude-opus-5-5"), "{s}");
-        assert!(!s.contains(&app.providers[1].description), "{s}");
-        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert!(matches!(&app.overlay, Overlay::Provider(v) if v.sel == 0), "nothing else to go to");
+        assert!(s.contains(&app.providers[1].description) && !s.contains("full key"), "{s}");
+        let Overlay::Provider(v) = &mut app.overlay else { unreachable!() };
+        v.sel = 1;
+        let s = shot("apps, no answer mode", &mut app);
+        assert!(s.contains(crate::apps::NO_ANSWER), "{s}");
+        let Overlay::Provider(v) = &mut app.overlay else { unreachable!() };
+        v.sel = 0;
         let home = Paths::at(std::env::temp_dir().join(format!("relay-tui-apps-{}", uuid::Uuid::new_v4())));
         home.ensure().unwrap();
         std::sync::Arc::get_mut(&mut app.client).unwrap().home = Some(home.clone());

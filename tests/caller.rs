@@ -144,3 +144,41 @@ async fn a_team_has_what_the_ask_brought() {
     assert!(said.contains("mcp__look") && !said.contains("mcp__mine") && said.contains("hello"), "{said}");
     assert_eq!(with_key(&h.dir), Vec::<String>::new());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_files_own_servers_stay_out_or_are_told() {
+    let own = tmpdir("own-mcp").join("own.json");
+    std::fs::write(&own, r#"{"mcpServers": {"tracker": {"type": "http", "url": "http://127.0.0.1:9/t"}}}"#).unwrap();
+    let flags = ["--mcp-config", &*own.to_string_lossy().replace('\\', "/")];
+    let caller = CALLER.replace("mcp = [\"--caller-mcp\", \"{path}\"]", "mcp = [\"--mcp-config\", \"{path}\"]\nown_mcp = [\"--strict\"]");
+    let h = H::start(&[("full", json_provider("full", &flags, &caller)), ("plain", json_provider("plain", &flags, ""))], "").await;
+    let ask = |p: &str, more: Value| {
+        let mut a = json!({"provider": p, "prompt": "ARGS"});
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        h.call("ask", a)
+    };
+    let (_, v) = ask("full", json!({})).await;
+    assert!(v["answer"].as_str().unwrap().contains("own.json") && v["mcp_servers"] == json!(["tracker"]), "{v}");
+    for (more, had) in [(json!({"mcp_servers": {}}), json!([])), (json!({"clean": true}), json!([])), (json!({"mcp_servers": servers()}), json!(["mine"]))] {
+        let (ok, v) = ask("full", more).await;
+        let args = v["answer"].as_str().unwrap();
+        assert!(ok && !args.contains("own.json") && args.contains("--strict") && v["mcp_servers"] == had, "{v}");
+    }
+    // One without a way to leave them out.
+    for (more, why) in [(json!({"mcp_servers": {}}), "no_mcp_servers: plain"), (json!({"clean": true}), "no_clean_run: plain")] {
+        let (ok, v) = ask("plain", more.clone()).await;
+        assert!(!ok && v["error"]["message"].as_str().unwrap().starts_with(why), "{v}");
+        let mut more = more;
+        more["optional"] = json!(["mcp_servers", "clean"]);
+        let (ok, v) = ask("plain", more).await;
+        assert!(ok && v["mcp_servers"] == json!(["tracker"]) && v["clean"] == false, "{v}");
+    }
+    // An agent's turns too.
+    let (_, t) = h.call("run_task", json!({"provider": "full", "cwd": h.dir, "prompt": "ARGS", "notify": false, "mcp_servers": {}})).await;
+    for _ in 0..2 {
+        let v = done(&h, &t).await;
+        assert!(!v["answer"].as_str().unwrap().contains("own.json") && v["mcp_servers"] == json!([]), "{v}");
+        assert!(h.call("continue_task", json!({"task_id": t["task_id"], "prompt": "ARGS"})).await.0);
+    }
+    done(&h, &t).await;
+}

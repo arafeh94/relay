@@ -73,6 +73,8 @@ version = ["my-cli", "--version"]
               readonly = [...]  ask = [...]  auto = [...]  allow = [...]
 [answer]      run = [...]                     # whole command for ask's mode "answer": no tools, MCP servers, files or
               env = { ... }                   # user instructions. Leave out unless the CLI can really do that (check it)
+              check = { MY_API = "{check_url}" }   # or check_args = [...]: points it to Relay's stand-in for its API
+              # Only for a CLI that doesn't report its tools (see codex.toml): events, catalog, adds, images
 [needs_input] mode = "permission-prompt-tool"
               args = ["--permission-prompt-tool", "mcp__relay__approve", "--mcp-config", "{relay_mcp_config}"]
 [resume]      args = ["--resume", "{session}"]
@@ -97,6 +99,10 @@ version = ["my-cli", "--version"]
               allow = "--allowedTools"        # flags that take mcp__<server>__<tool>, with commas
               deny = "--disallowedTools"
               tools = "--tools"               # the flag that lists the built-in tools
+              own_mcp = ["--strict-mcp-config"]   # leaves the user's own servers out
+              server = ["-c", 'mcp.{name}.url="{url}"']   # instead of mcp: one by one (header, allow_all, allow_tool,
+                                              # deny_tools, server_readonly: see codex.toml)
+              clean_unless = ["~/.my-cli/AGENTS.md"]   # files it reads all the same: with one there, no clean run
               clean = ["--no-user-config"]    # a run without the user's instructions, skills, hooks and settings
               clean_env = { ... }             # leave out what the CLI can't do: Relay then says so to who asks for it
 [auth]        run = ["my-cli", "auth", "status"]

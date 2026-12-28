@@ -116,8 +116,22 @@ impl AgentsSec {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CallerSec {
-    /// Added for the caller's MCP servers; `{path}` is the file that has them.
+    /// Added for the caller's MCP servers; `{path}` is the file that has them. The first is also the flag with which `run`
+    /// may bring servers of its own.
     pub mcp: Vec<String>,
+    /// For a CLI that takes them one by one, in place of `mcp`: added for each server (`{name}`, `{url}`), and beside that
+    /// in mode readonly.
+    pub server: Vec<String>,
+    pub server_readonly: Vec<String>,
+    /// Then, for each header: `{header}`, and `{env}`, a variable that Relay sets to its value.
+    pub header: Vec<String>,
+    /// All its tools run without asking, one of them does (`{tool}`), these are taken away (`{tools}`, `["a","b"]`).
+    pub allow_all: Vec<String>,
+    pub allow_tool: Vec<String>,
+    pub deny_tools: Vec<String>,
+    /// Added when the caller says which servers there are, also none: the user's own stay out. Not when its first is
+    /// there already (in `run` or `clean`).
+    pub own_mcp: Vec<String>,
     /// The flag that lets tools run without asking, and the one that takes them away: `mcp__<server>__<tool>`, with commas.
     pub allow: Option<String>,
     pub deny: Option<String>,
@@ -128,6 +142,8 @@ pub struct CallerSec {
     /// Added, and set, for a run without the user's instructions, memory, skills, hooks, plugins and settings.
     pub clean: Vec<String>,
     pub clean_env: BTreeMap<String, String>,
+    /// Files of the user's that the CLI reads all the same, as in `[answer] adds`: with one there it can't run clean.
+    pub clean_unless: Vec<String>,
     /// With one of these in `run` the CLI drops the MCP servers it is given.
     pub not_with: Vec<String>,
 }
@@ -250,17 +266,58 @@ pub struct AnswerSec {
     /// Environment that sends the CLI to `{check_url}` instead of its model: an Anthropic API of Relay's own on this PC,
     /// which shows what the CLI adds to a prompt ([`crate::answer_check`]). Empty: not checked.
     pub check: BTreeMap<String, String>,
+    /// The same as arguments, in place of `{args}`, for a CLI that is pointed to an API with them.
+    pub check_args: Vec<String>,
+    /// For a CLI that doesn't say when it starts which tools it has: all it may write ([`crate::fieldpath`]). Anything
+    /// else stops it. Only with a check, which then is what vouches for it.
+    pub events: Vec<String>,
+    /// The CLI's own list of models, changed so that it has no tools for them: `{catalog}` is that file.
+    pub catalog: Option<CatalogSec>,
+    /// Files that the CLI gives the model by itself, whatever its options: with one there the mode is refused. Globs,
+    /// with `~` and `${NAME:-default}`; `*` doesn't match a leading dot.
+    pub adds: Vec<String>,
+    /// `[attach] images = "args"` works here too: the CLI itself sends the picture, and gives the model no tool for it.
+    pub images: bool,
     /// How long an answer may take in all, a second try for a schema included. Whoever asks doesn't wait for long.
     pub timeout_s: u64,
     /// What the CLI says (regexes) when it isn't signed in, whatever its `[auth]` command says.
     pub signed_out: Vec<String>,
 }
 
+/// `[answer] catalog`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CatalogSec {
+    /// Prints the list, as JSON.
+    pub run: Vec<String>,
+    /// Where it has the names, like `models[].slug`.
+    pub models: String,
+    /// A JSON object: these values replace the model's own.
+    pub set: String,
+}
+
+impl AnswerSec {
+    pub fn is_checked(&self) -> bool {
+        !self.check.is_empty() || !self.check_args.is_empty()
+    }
+}
+
 pub const ANSWER_TIMEOUT_S: u64 = 120;
 
 impl Default for AnswerSec {
     fn default() -> Self {
-        AnswerSec { run: vec![], env: Default::default(), check: Default::default(), timeout_s: ANSWER_TIMEOUT_S, signed_out: vec![] }
+        AnswerSec {
+            run: vec![],
+            env: Default::default(),
+            check: Default::default(),
+            check_args: vec![],
+            events: vec![],
+            catalog: None,
+            adds: vec![],
+            images: false,
+            timeout_s: ANSWER_TIMEOUT_S,
+            signed_out: vec![],
+        }
     }
 }
 
@@ -483,7 +540,7 @@ impl Default for Provider {
 pub const PLACEHOLDERS: &[&str] = &[
     "prompt", "prompt_file", "model", "cwd", "session", "path", "schema_file", "relay_mcp_config",
     "task", "endpoint", "pid", "args", "command", "schema_json", "cwd_name", "home", "agents",
-    "relay_mcp_url", "relay_key", "check_url",
+    "relay_mcp_url", "relay_key", "check_url", "catalog", "name", "url", "header", "env", "tool", "tools",
 ];
 
 impl Provider {
@@ -538,14 +595,78 @@ impl Provider {
         // Relay reads attachments itself; a CLI that would have to open them gets none.
         if let Some(a) = &mut p.attach {
             a.files = Some("inline".into());
-            a.images = a.images.take().filter(|i| i != "args");
+            a.images = a.images.take().filter(|i| i != "args" || sec.images);
         }
         Some(p)
     }
 
     /// Can a caller give it MCP servers for one run?
     pub fn takes_servers(&self) -> bool {
-        self.caller.as_ref().is_some_and(|c| !c.mcp.is_empty() && !c.not_with.iter().any(|f| self.run.contains(f)))
+        self.caller.as_ref().is_some_and(|c| (!c.mcp.is_empty() || !c.server.is_empty()) && !c.not_with.iter().any(|f| self.run.contains(f)))
+    }
+
+    /// The MCP servers that `run` itself brings, by name, and `run` without them.
+    pub fn own_servers(&self) -> (Vec<String>, Vec<String>) {
+        let sec = self.caller.clone().unwrap_or_default();
+        let flag = sec.mcp.first().map_or("--mcp-config", String::as_str);
+        // `-c mcp_servers.<name>...`
+        let one = match sec.server.as_slice() {
+            [f, setting, ..] => setting.split_once("{name}").map(|(before, _)| (f.as_str(), before)),
+            _ => None,
+        };
+        let vars = crate::template::Vars::new(&BTreeMap::new());
+        let (mut names, mut rest) = (vec![], vec![]);
+        let mut all = self.run.iter().peekable();
+        while let Some(a) = all.next() {
+            if let Some((_, before)) = one.filter(|(f, before)| a == f && !before.is_empty() && all.peek().is_some_and(|v| v.starts_with(before))) {
+                let name = all.next().unwrap()[before.len()..].split(['.', '=']).next().unwrap_or_default().trim().to_string();
+                names.push(name);
+                continue;
+            }
+            let joined = a.strip_prefix(flag).and_then(|v| v.strip_prefix('=')).map(String::from);
+            if a != flag && joined.is_none() {
+                rest.push(a.clone());
+                continue;
+            }
+            let mut values: Vec<String> = joined.into_iter().collect();
+            if values.is_empty() {
+                while let Some(v) = all.next_if(|v| !v.starts_with('-') && *v != "{args}" && !v.contains("{prompt")) {
+                    values.push(v.clone());
+                }
+            }
+            // Relay's own, for its agents.
+            let (relays, theirs): (Vec<String>, Vec<String>) = values.into_iter().partition(|v| v.contains("{relay_mcp_config}"));
+            if !relays.is_empty() {
+                rest.push(flag.into());
+                rest.extend(relays);
+            }
+            for v in theirs {
+                let v = vars.subst(&v).unwrap_or(v);
+                let text = if v.trim_start().starts_with('{') { Some(v.clone()) } else { std::fs::read_to_string(&v).ok() };
+                match text.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+                    Some(j) => names.extend(j["mcpServers"].as_object().into_iter().flatten().map(|(k, _)| k.clone())),
+                    None => names.push(Path::new(&v).file_stem().map_or(v.clone(), |s| s.to_string_lossy().into_owned())),
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        (names, rest)
+    }
+
+    /// Which of these files (as `[answer] adds` has them) is there. One that can't be looked at counts.
+    pub fn found<'a>(&self, patterns: &'a [String]) -> Option<&'a str> {
+        static VAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\$\{(\w+):-([^}]*)\}").unwrap());
+        let vars = crate::template::Vars::new(&BTreeMap::new());
+        let value = |name: &str| self.env.get(name).map(|v| vars.subst(v).unwrap_or_else(|_| v.clone())).or_else(|| std::env::var(name).ok()).filter(|v| !v.is_empty());
+        let home = dirs::home_dir().map(|h| h.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let options = glob::MatchOptions { require_literal_leading_dot: true, case_sensitive: cfg!(not(windows)), ..Default::default() };
+        let plain = |s: &str| glob::Pattern::escape(&s.replace('\\', "/"));
+        patterns.iter().map(String::as_str).find(|p| {
+            let p = VAR.replace_all(p, |c: &regex::Captures| value(&c[1]).map_or_else(|| c[2].to_string(), |v| plain(&v)));
+            let p = if let Some(rest) = p.strip_prefix("~/") { format!("{}/{rest}", plain(&home)) } else { p.into_owned() };
+            glob::glob_with(&p, options).map_or(true, |mut all| all.next().is_some())
+        })
     }
 
     /// Can a caller leave it fewer of its built-in tools? One that has none anyway always can.
@@ -555,7 +676,7 @@ impl Provider {
 
     /// Can it run without the user's own setup?
     pub fn runs_clean(&self) -> bool {
-        self.is_builtin_runner() || self.only_answers || self.caller.as_ref().is_some_and(|c| !c.clean.is_empty())
+        self.is_builtin_runner() || self.only_answers || self.caller.as_ref().is_some_and(|c| !c.clean.is_empty() && self.found(&c.clean_unless).is_none())
     }
 
     /// A path of this PC as the CLI sees it.
@@ -708,6 +829,19 @@ fn validate(p: &Provider, text: &str, file_stem: Option<&str>) -> Result<()> {
     }
     if p.answer.as_ref().is_some_and(|a| a.run.is_empty()) {
         bail!("[answer] needs `run`: the whole command that leaves the model without tools");
+    }
+    if let Some(a) = &p.answer {
+        if !a.events.is_empty() && !a.is_checked() {
+            bail!("[answer] `events` needs `check` or `check_args`: such a CLI doesn't say itself that it has no tools");
+        }
+        if let Some(c) = &a.catalog {
+            if !a.is_checked() {
+                bail!("[answer] `catalog` needs `check` or `check_args`: Relay makes the list when it checks the CLI");
+            }
+            if c.run.is_empty() || !c.models.contains("[].") || !serde_json::from_str::<serde_json::Value>(&c.set).is_ok_and(|v| v.is_object()) {
+                bail!("[answer] `catalog` needs `run`, `models` (like \"models[].id\") and `set`, a JSON object");
+            }
+        }
     }
     if p.permissions.as_ref().and_then(|p| p.max) == Some(Mode::Answer) {
         bail!("[permissions] max can't be \"answer\"");

@@ -974,6 +974,7 @@ async fn run_one(
         Some(row) if n == 1 => crate::team::with_first_messages(&app, &row, &p, crate::team::intro(&app, &row, &p, &prompt)),
         _ => prompt,
     };
+    let p = own.leave_out(&p, choice.mode);
     if let Err(e) = own.apply(&p, choice.mode, &dir, &mut section, &mut env) {
         return Outcome::fail(FailKind::Config, e);
     }

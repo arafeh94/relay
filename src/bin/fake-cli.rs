@@ -8,6 +8,9 @@
 //!   --init-tool T, --init-mcp S   what it says it has when it starts (jsonl)
 //!   --no-init, --init-bare        it doesn't say it, or leaves out the lists; --init-version V
 //!   --reads-mentions, --reads-memory   puts a file named as @path, or the folder's CLAUDE.md, into the prompt
+//!   --format items           Codex-like events, which don't say what it has. `--catalog F` is its list of models: one with
+//!                           a `tool` there gets it, and says so to the API at `--api URL` (OpenAI's Responses)
+//!   catalog                 print that list
 //!   auth [out]              print {"loggedIn": ...}
 //!   models                  print a model list
 //! Prompt keywords: LIMIT, FAIL, SLOW, TOOL, TOOL_THEN_FAIL, EDIT:<file>,
@@ -47,6 +50,10 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("models") {
         println!("fake/alpha-free\nfake/beta\nfake/gamma-free");
+        return;
+    }
+    if args.first().map(String::as_str) == Some("catalog") {
+        out(json!({"models": [{"slug": "m1", "tool": "shell"}, {"slug": "m2", "tool": "shell"}]}));
         return;
     }
     if args.first().map(String::as_str) == Some("usage") {
@@ -185,7 +192,7 @@ fn main() {
         for f in prompt.split_whitespace().filter_map(|w| w.strip_prefix('@')).filter(|_| flag("--reads-mentions")) {
             sent += &std::fs::read_to_string(f.trim_matches('"')).unwrap_or_default();
         }
-        answer = api_call(&url, json!({"model": model, "tools": [], "messages": [{"role": "user", "content": sent}]}));
+        answer = api_call(&format!("{url}/v1/messages"), json!({"model": model, "tools": [], "messages": [{"role": "user", "content": sent}]}));
     }
     let toolfail = prompt.contains("TOOL_THEN_FAIL") || flag("--force-toolfail");
     let mut tool = prompt.contains("TOOL") || toolfail;
@@ -214,6 +221,32 @@ fn main() {
         println!("{answer}");
         println!("(model {model}, mode {mode})");
         eprintln!("session {session} (continue it with --session {session})");
+        return;
+    }
+
+    if format == "items" {
+        let list = val("--catalog").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null);
+        if let Some(url) = val("--api") {
+            let mut input = vec![json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]})];
+            let has = list["models"].as_array().into_iter().flatten().find(|m| m["slug"] == model.as_str()).map_or(json!("shell"), |m| m["tool"].clone());
+            if !has.is_null() {
+                input.insert(0, json!({"type": "additional_tools", "tools": [has]}));
+            }
+            if flag("--wordy") {
+                input.push(json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Today is Monday"}]}));
+            }
+            answer = api_call(&format!("{url}/responses"), json!({"model": model, "input": input}));
+        }
+        if let Some(p) = val("--picture") {
+            answer = format!("picture {p} {}", std::fs::read(&p).map_or(0, |b| b.len()));
+        }
+        out(json!({"type": "thread.started", "thread_id": session}));
+        if tool {
+            out(json!({"type": "item.started", "item": {"type": "command_execution", "command": "dir"}}));
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        out(json!({"type": "item.completed", "item": {"type": "agent_message", "text": answer}}));
+        out(json!({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}));
         return;
     }
 
@@ -323,9 +356,12 @@ fn wait_eof(jsonl_in: bool) {
 fn api_call(url: &str, body: Value) -> String {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let r = reqwest::Client::new().post(format!("{url}/v1/messages")).json(&body).send().await.expect("the API");
-        let v: Value = r.json().await.unwrap_or_default();
-        v["content"][0]["text"].as_str().unwrap_or("").to_string()
+        let r = reqwest::Client::new().post(url).json(&body).send().await.expect("the API");
+        let text = r.text().await.unwrap_or_default();
+        // OpenAI's comes as a stream; its last event has the whole answer.
+        let last = text.lines().filter_map(|l| l.strip_prefix("data: ")).last().unwrap_or(&text);
+        let v: Value = serde_json::from_str(last).unwrap_or_default();
+        ["/content/0/text", "/response/output/0/content/0/text"].iter().find_map(|p| v.pointer(p)?.as_str()).unwrap_or("").to_string()
     })
 }
 

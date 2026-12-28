@@ -732,7 +732,7 @@ impl RelayServer {
         vars: Vec<(String, String)>,
         prep: &Prepared,
     ) -> crate::run::Outcome {
-        let p = t.provider.clone();
+        let p = prep.own.leave_out(&t.provider, choice.mode);
         let work = self.app.paths.tasks().join(format!("btw-{}", uuid::Uuid::new_v4().simple()));
         let (mut section, mut env) = (choice.args.clone(), Default::default());
         if let Err(e) = prep.own.apply(&p, choice.mode, &work, &mut section, &mut env) {

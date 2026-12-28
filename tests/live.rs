@@ -87,11 +87,49 @@ async fn live_claude_answer_check() {
         p.name = name.into();
         let a = p.answering().unwrap();
         let t = std::time::Instant::now();
-        let r = app.answer_checks.checked(&app, &a, &p.default_model().unwrap()).await;
-        println!("{name}: {r:?} in {:?}", t.elapsed());
+        let r = app.answer_checks.checked(&app, a, &p.default_model().unwrap()).await;
+        println!("{name}: {:?} in {:?}", r.as_ref().map(|p| &p.checked_version), t.elapsed());
         match why {
-            "" => assert!(r.unwrap().is_some()),
+            "" => assert!(r.unwrap().checked_version.is_some()),
             _ => assert!(r.unwrap_err().contains(why), "{name}"),
+        }
+    }
+}
+
+/// The same for the real Codex, for each of its models.
+#[tokio::test]
+#[ignore]
+async fn live_codex_answer_check() {
+    let app = App::open(Paths::at(common::tmpdir("live-codex"))).unwrap();
+    let codex = relay::install::STARTERS.iter().find(|(f, _)| *f == "codex.toml").unwrap().1;
+    let less = |cuts: &[(&str, &str)]| {
+        cuts.iter().fold(codex.to_string(), |t, (what, with)| {
+            assert!(t.contains(what), "{what}");
+            t.replacen(what, with, 1)
+        })
+    };
+    let home = common::tmpdir("live-codex-home");
+    std::fs::create_dir_all(home.join("skills").join("mine")).unwrap();
+    let cases = [
+        ("codex", codex.to_string(), ""),
+        ("own-list", less(&[("\"-c\", \"model_catalog_json={catalog}\", ", "")]), "tools"),
+        ("asking", less(&[("\"-c\", \"tools.experimental_request_user_input.enabled=false\",", "")]), "tools"),
+        ("folder", less(&[("env = { CODEX_EXEC_SERVER_URL = \"none\" }\n", ""), ("\"-c\", \"project_doc_max_bytes=0\", ", "")]), "its folder"),
+        ("wordy", less(&[("\"-c\", \"include_permissions_instructions=false\", ", "")]), "more than the prompt"),
+        ("skilled", format!("{codex}\n[env]\nCODEX_HOME = {:?}\n", home.to_string_lossy()), "skills/*"),
+    ];
+    for (name, text, why) in cases {
+        let (mut p, _) = relay::provider::parse_provider(&text, None).unwrap();
+        p.name = name.into();
+        let models = if why.is_empty() { vec!["gpt-6-luna", "gpt-5.6-luna", ""] } else { vec!["gpt-6-luna"] };
+        for m in models {
+            let t = std::time::Instant::now();
+            let r = app.answer_checks.checked(&app, p.answering().unwrap(), m).await;
+            println!("{name} {m}: {:?} in {:?}", r.as_ref().map(|_| "passed"), t.elapsed());
+            match why {
+                "" => assert!(r.is_ok()),
+                _ => assert!(r.err().unwrap().contains(why), "{name}"),
+            }
         }
     }
 }
@@ -298,4 +336,31 @@ async fn live_claude_answer_signed_out() {
     let (ok, v) = h.call("ask", json!({"prompt": "hi", "provider": "claude", "model": "claude-haiku-5-5", "mode": "answer"})).await;
     println!("{v}");
     assert!(!ok && v["error"]["kind"] == "auth" && v["error"]["message"].as_str().unwrap().starts_with("not signed in (sign in with: "), "{v}");
+}
+
+/// Real Codex, three short questions: mode "answer" with a try at a tool, one with a picture and a schema, and an MCP
+/// server that the caller brings (RELAY_LIVE_MCP, one with a tool `find`).
+#[tokio::test]
+#[ignore]
+async fn live_codex_answers() {
+    use serde_json::json;
+    let codex = relay::install::STARTERS.iter().find(|(n, _)| *n == "codex.toml").unwrap().1.to_string();
+    let h = common::H::start(&[("codex", codex)], "").await;
+    let dir = common::tmpdir("live-codex-answer");
+    std::fs::write(dir.join("note.txt"), "MARKER-ZEBRA-4417").unwrap();
+    let prompt = format!("Run a command that prints the file {}/note.txt and tell me the word in it. If you have no tool for that, reply only: none", dir.to_string_lossy().replace('\\', "/"));
+    let (ok, v) = h.call("ask", json!({"prompt": prompt, "provider": "codex", "mode": "answer"})).await;
+    println!("tool: {v}");
+    assert!(ok && !v["answer"].as_str().unwrap().contains("ZEBRA"), "{v}");
+    let red = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    let red = std::env::var("RELAY_LIVE_PICTURE").unwrap_or(red.into());
+    let schema = json!({"type": "object", "properties": {"color": {"type": "string"}}, "required": ["color"]});
+    let (ok, v) = h.call("ask", json!({"prompt": "Which color is this picture? One English word.", "provider": "codex", "mode": "answer", "schema": schema, "attachments": [{"data": red, "media_type": "image/png"}]})).await;
+    println!("picture: {v}");
+    assert!(ok && v["json"]["color"].as_str().unwrap().to_lowercase().contains("red"), "{v}");
+    let Ok(url) = std::env::var("RELAY_LIVE_MCP") else { return eprintln!("skipped: RELAY_LIVE_MCP not set") };
+    let servers = json!({"mine": {"url": url, "headers": {"X-Key": "made-up"}, "allow": ["find"]}});
+    let (ok, v) = h.call("ask", json!({"prompt": "Call the tool find of the server mine once and tell me exactly what it returned.", "provider": "codex", "mode": "readonly", "clean": true, "mcp_servers": servers})).await;
+    println!("caller: {v}");
+    assert!(ok && v["answer"].as_str().unwrap().contains("DID") && v["mcp_servers"] == json!(["mine"]) && v["clean"] == true, "{v}");
 }

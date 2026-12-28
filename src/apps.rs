@@ -1,5 +1,5 @@
-//! The model that answers apps (the My Apps SDK on Windows): `[route.apps]` in routes.toml, which they ask with in
-//! mode "answer". `relay apps` and `/apps` change its chain here, and nothing else in the file.
+//! The model that answers apps: `[route.apps]` in routes.toml, which they ask with. `relay apps` and `/apps` change its
+//! chain here, and nothing else in the file.
 
 use crate::client::Client;
 use crate::paths::Paths;
@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
 
 pub const ROUTE: &str = "apps";
-/// Until the person picks one, as My Apps has it.
+/// Until the person picks one.
 pub const USUAL: &str = "claude:claude-haiku-5-5";
+/// What is different with a provider that has no mode "answer".
+pub const NO_ANSWER: &str = "no answer-only mode: apps need a full key and ask in readonly or auto";
 
 #[derive(serde::Deserialize)]
 struct Chains {
@@ -126,19 +128,19 @@ pub fn add_route(paths: &Paths) -> Option<String> {
 pub async fn command(c: &Client, paths: &Paths, pick: Option<String>, as_json: bool) -> Result<()> {
     let before = current(paths)?;
     let providers = c.call("providers", json!({})).await?;
-    let can = |p: &&Value| p["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "answer"));
     let all: Vec<&Value> = providers["providers"].as_array().into_iter().flatten().collect();
-    let mut models = vec![]; // (provider, model, note)
+    let mut models = vec![];
     let mut errors = vec![];
     let listed = c.call("models", json!({})).await?;
-    for p in all.iter().filter(|p| can(p)) {
+    for p in &all {
         let name = p["name"].as_str().unwrap_or("");
-        let note = if p["reachable"] == false { "unreachable" } else if p["auth"]["state"] == "signed_out" { "signed out" } else { "" };
+        let answers = p["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "answer"));
+        let problem = if p["reachable"] == false { "unreachable" } else if p["auth"]["state"] == "signed_out" { "signed out" } else { "" };
         let Some(l) = listed.as_array().into_iter().flatten().find(|l| l["provider"] == name) else { continue };
         if let Some(e) = l["error"].as_str() {
             errors.push((name.to_string(), e.to_string()));
         }
-        models.extend(l["models"].as_array().into_iter().flatten().filter_map(|m| m["model"].as_str()).map(|m| (name.to_string(), m.to_string(), note)));
+        models.extend(l["models"].as_array().into_iter().flatten().filter_map(|m| m["model"].as_str()).map(|m| Choice { provider: name.into(), model: m.into(), answers, problem }));
     }
     let chosen = match pick {
         Some(want) => Some(find(&want, &all, &models, &errors)?),
@@ -149,39 +151,49 @@ pub async fn command(c: &Client, paths: &Paths, pick: Option<String>, as_json: b
                 eprintln!("{p}: the model list failed: {}", crate::client::one_line(e, 100));
             }
             if models.is_empty() {
-                bail!("no provider here can answer apps (`relay providers --json` lists \"answer\" among the features of those that can)");
+                bail!("no provider here has a model to choose (`relay providers` shows them)");
             }
             if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) { None } else { ask(models.len())? }
         }
     };
     if let Some(i) = chosen {
-        let (p, m, _) = &models[i];
+        let Choice { provider: p, model: m, answers, .. } = &models[i];
         set(paths, p, m)?;
         if !as_json {
             println!("Apps are answered by {p}:{m} from the next question on");
+            if !answers {
+                println!("{p} has {NO_ANSWER}");
+            }
         }
     }
     if as_json {
-        let list: Vec<Value> = models.iter().map(|(p, m, note)| json!({"provider": p, "model": m, "problem": Some(note).filter(|n| !n.is_empty())})).collect();
+        let list: Vec<Value> = models.iter().map(|c| json!({"provider": c.provider, "model": c.model, "answer": c.answers, "problem": Some(c.problem).filter(|n| !n.is_empty())})).collect();
         println!("{}", serde_json::to_string_pretty(&json!({"route": ROUTE, "chain": current(paths)?, "changed": chosen.is_some(), "models": list}))?);
     }
     Ok(())
 }
 
+/// A model that can be picked.
+struct Choice {
+    provider: String,
+    model: String,
+    /// Its provider has the mode "answer".
+    answers: bool,
+    /// Why it can't be used now; "" when it can.
+    problem: &'static str,
+}
+
 /// Which of `models` is meant by `provider:model`, or why none is.
-fn find(want: &str, providers: &[&Value], models: &[(String, String, &str)], errors: &[(String, String)]) -> Result<usize> {
+fn find(want: &str, providers: &[&Value], models: &[Choice], errors: &[(String, String)]) -> Result<usize> {
     let want = want.trim();
     let Some((p, m)) = want.split_once(':').filter(|(p, m)| !p.is_empty() && !m.is_empty()) else {
         bail!("give provider:model, such as {USUAL} (`relay apps` lists them); nothing was changed");
     };
-    if let Some(i) = models.iter().position(|(a, b, _)| a == p && b == m) {
+    if let Some(i) = models.iter().position(|c| c.provider == p && c.model == m) {
         return Ok(i);
     }
-    let Some(known) = providers.iter().find(|x| x["name"] == p) else {
+    if !providers.iter().any(|x| x["name"] == p) {
         bail!("there is no provider '{p}' here; nothing was changed");
-    };
-    if !known["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "answer")) {
-        bail!("{p} can't answer apps: it has no answer-only mode; nothing was changed");
     }
     if let Some((_, e)) = errors.iter().find(|(n, _)| n == p) {
         bail!("can't tell whether {p} has '{m}', its model list failed: {e}; nothing was changed");
@@ -189,18 +201,21 @@ fn find(want: &str, providers: &[&Value], models: &[(String, String, &str)], err
     bail!("{p} has no model '{m}' (`relay models {p} --refresh` looks again); nothing was changed")
 }
 
-fn show(chain: &[String], models: &[(String, String, &str)]) -> String {
+fn show(chain: &[String], models: &[Choice]) -> String {
     let mut out = match chain {
         [] => "Apps have no model yet".to_string(),
         c => format!("Apps are answered by {}", c.join(" → ")),
     };
     out.push('\n');
     let w = models.len().to_string().len();
-    for (i, (p, m, note)) in models.iter().enumerate() {
+    for (i, Choice { provider: p, model: m, answers, problem }) in models.iter().enumerate() {
         let now = chain.first().is_some_and(|c| *c == entry(p, m));
-        let tags: Vec<&str> = [if now { "now" } else { "" }, note].into_iter().filter(|t| !t.is_empty()).collect();
+        let tags: Vec<&str> = [if now { "now" } else { "" }, problem, if *answers { "" } else { "full key" }].into_iter().filter(|t| !t.is_empty()).collect();
         let tags = if tags.is_empty() { String::new() } else { format!("  ({})", tags.join(", ")) };
         out.push_str(&format!("\n  {:>w$}  {p}:{m}{tags}", i + 1));
+    }
+    if models.iter().any(|c| !c.answers) {
+        out.push_str(&format!("\n\nfull key: {NO_ANSWER}; an answer-only key gets no_answer_mode"));
     }
     out
 }
@@ -254,7 +269,7 @@ mod tests {
         set(&p, "claude", "opus[1m]").unwrap();
         let c = current(&p).unwrap().remove(0);
         assert!(glob::Pattern::new(c.split_once(':').unwrap().1).unwrap().matches("opus[1m]"), "{c}");
-        assert!(show(std::slice::from_ref(&c), &[("claude".into(), "opus[1m]".into(), "")]).contains("(now)"));
+        assert!(show(std::slice::from_ref(&c), &[Choice { provider: "claude".into(), model: "opus[1m]".into(), answers: true, problem: "" }]).contains("(now)"));
         let _ = std::fs::remove_dir_all(&p.root);
     }
 

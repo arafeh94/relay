@@ -13,8 +13,8 @@ use toml_edit::{DocumentMut, Item};
 
 /// What earlier versions shipped, oldest first; one that stayed the same is here once.
 const SHIPPED: &[(&str, &[&str])] = &[
-    ("claude-ollama.toml", &[include_str!("../starters/shipped/v0.1.0/claude-ollama.toml"), include_str!("../starters/shipped/v0.3.1-dev/claude-ollama.toml")]),
-    ("claude.toml", &[include_str!("../starters/shipped/v0.1.0/claude.toml"), include_str!("../starters/shipped/v0.3.1-dev/claude.toml")]),
+    ("claude-ollama.toml", &[include_str!("../starters/shipped/v0.1.0/claude-ollama.toml"), include_str!("../starters/shipped/v0.3.1-dev/claude-ollama.toml"), include_str!("../starters/shipped/v0.3.1-dev2/claude-ollama.toml")]),
+    ("claude.toml", &[include_str!("../starters/shipped/v0.1.0/claude.toml"), include_str!("../starters/shipped/v0.3.1-dev/claude.toml"), include_str!("../starters/shipped/v0.3.1-dev2/claude.toml")]),
     ("codex.toml", &[include_str!("../starters/shipped/v0.1.0/codex.toml"), include_str!("../starters/shipped/v0.3.1-dev/codex.toml")]),
     ("deepcode.toml", &[include_str!("../starters/shipped/v0.1.0/deepcode.toml"), include_str!("../starters/shipped/v0.3.1-dev/deepcode.toml")]),
     ("ollama.toml", &[include_str!("../starters/shipped/v0.1.0/ollama.toml")]),
@@ -267,7 +267,8 @@ mod tests {
     #[test]
     fn edits_stay_and_the_rest_is_todays() {
         let all = older("claude.toml");
-        let old = all.last().unwrap();
+        // The last one that had another `run` than today's.
+        let old = &all[1];
         let text = old
             .replace("\"--include-partial-messages\"]\nprompt", "\"--include-partial-messages\",\n           # mine\n           \"--strict-mcp-config\", \"--mcp-config\", \"mine.json\"]\nprompt")
             .replace("concurrency = 4", "concurrency = 9 # my PC is fast");

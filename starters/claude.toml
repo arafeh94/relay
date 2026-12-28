@@ -112,6 +112,7 @@ team     = ["--mcp-config", "{relay_mcp_config}", "--allowedTools", "mcp__relay_
 # Claude Code takes `--mcp-config` as often as it is given; `{path}` is the file with the caller's servers.
 [caller]
 mcp       = ["--mcp-config", "{path}"]
+own_mcp   = ["--strict-mcp-config"]
 allow     = "--allowedTools"
 deny      = "--disallowedTools"
 tools     = "--tools"

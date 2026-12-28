@@ -242,8 +242,10 @@ struct OutState {
     agents: crate::agents::Agents,
     /// In mode "answer": the CLI may have no tools, and says so before anything it writes counts.
     only_answers: bool,
-    /// It said so.
+    /// It said so, or it is one that was checked for it.
     unarmed: bool,
+    /// Then all that it may write.
+    events: Vec<FieldSpec>,
     /// What it had or did all the same.
     armed: Option<String>,
     /// The version of the CLI that was checked for this mode, and whether another one ran.
@@ -286,7 +288,8 @@ impl OutState {
             holding: false,
             agents: Default::default(),
             only_answers: p.only_answers,
-            unarmed: false,
+            unarmed: p.only_answers && p.answer.as_ref().is_some_and(|a| !a.events.is_empty()),
+            events: p.answer.as_ref().map(|a| fieldpath::specs(&a.events)).unwrap_or_default(),
             armed: None,
             checked_version: p.checked_version.clone(),
             unchecked: false,
@@ -332,6 +335,11 @@ impl OutState {
     /// with no tool and no MCP server in it, before it writes anything; and use no tool. StructuredOutput is how a
     /// schema'd answer is given.
     fn why_armed(&mut self, ev: &Value) -> Option<String> {
+        if !self.events.is_empty() {
+            // One that doesn't say what it has: the check vouches for that, and it does nothing but answer.
+            let did = ev.pointer("/item/type").or_else(|| ev.get("type")).and_then(Value::as_str).unwrap_or("?");
+            return (!fieldpath::any_match(&self.events, ev)).then(|| format!("its CLI did something else than answer ({did})"));
+        }
         let kind = ev.get("type").and_then(Value::as_str);
         let schema = self.structured_spec.is_some();
         let is_answer = |t: &Value| schema && t.as_str() == Some("StructuredOutput");

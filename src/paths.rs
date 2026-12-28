@@ -52,6 +52,10 @@ impl Paths {
     pub fn scratch(&self) -> PathBuf {
         self.root.join("scratch")
     }
+    /// The model lists that `[answer] catalog` made.
+    pub fn catalogs(&self) -> PathBuf {
+        self.root.join("catalogs")
+    }
     pub fn stdio_key(&self) -> PathBuf {
         self.root.join("stdio.key")
     }
