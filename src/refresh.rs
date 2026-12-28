@@ -153,6 +153,9 @@ fn updated(text: &str, older: &[&str], new: &str) -> Result<Update, &'static str
                 continue;
             }
             let more: Vec<Value> = m[b.len()..].iter().filter(|x| !n[b.len()..].contains(x)).cloned().collect();
+            if !more.is_empty() {
+                kept.push("what you added to run".into());
+            }
             let all: Vec<Value> = n.into_iter().chain(more).collect();
             let mut array = toml_edit::Array::new();
             for x in &all {
@@ -271,7 +274,7 @@ mod tests {
         let (new, kept) = updated(&text, all, ours("claude.toml")).unwrap().unwrap();
         let new = new.unwrap();
         let (p, _) = parse_provider(&new, None).unwrap();
-        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(kept, ["what you added to run"]);
         assert_eq!(p.run[p.run.len() - 3..], ["--strict-mcp-config", "--mcp-config", "mine.json"]);
         assert!(new.contains("concurrency = 9 # my PC is fast") && new.contains("[caller]") && new.contains("# What an app brings"));
         assert!(p.takes_servers() && p.permissions.unwrap().readonly.unwrap()[1].contains("Bash"));
