@@ -76,13 +76,13 @@ async fn apps_changes_who_answers_apps() {
         json_provider(n, &[], &more).replacen("[models]\n", "[models]\nstatic = [\"m1\", \"m2\"]\n", 1)
     };
     let routes = "# mine\r\n[route.main] # first\r\nchain = [\"plain\"]\r\n";
-    let h = H::start(&[("safe", safe("safe")), ("plain", json_provider("plain", &[], ""))], routes).await;
+    let h = H::start(&[("safe", safe("safe")), ("plain", json_provider("plain", &[], "").replacen("[models]\n", "[models]\nstatic = [\"p1\"]\n", 1))], routes).await;
     wire(&h);
     let file = h.app.paths.routes_toml();
     let text = || std::fs::read_to_string(&file).unwrap();
 
     let o = relay(&h, &["apps"]).await;
-    assert!(o.ok && o.stdout.starts_with("Apps have no model yet") && o.stdout.contains("  safe:m1\n") && !o.stdout.contains("plain"), "{}{}", o.stdout, o.stderr);
+    assert!(o.ok && o.stdout.starts_with("Apps have no model yet") && o.stdout.contains("  safe:m1\n") && o.stdout.contains("  plain:p1  (full key)\n") && o.stdout.contains("no answer-only mode"), "{}{}", o.stdout, o.stderr);
     assert_eq!(text(), routes, "looking changes nothing");
 
     let asked = async |h: &H| h.call("ask", serde_json::json!({"prompt": "ARGS", "route": "apps", "mode": "answer"})).await.1;
@@ -100,11 +100,21 @@ async fn apps_changes_who_answers_apps() {
     assert!(v["chain"][0] == "safe:m2" && v["changed"] == true && v["models"].as_array().unwrap().iter().any(|m| m["model"] == "m1"), "{v}");
 
     let before = text();
-    for (bad, why) in [("safe:nope", "has no model 'nope'"), ("nobody:m1", "no provider 'nobody'"), ("plain:m1", "no answer-only mode"), ("safe", "give provider:model"), ("safe:", "give provider:model"), ("safe:*", "has no model"), ("2", "give provider:model")] {
+    for (bad, why) in [("safe:nope", "has no model 'nope'"), ("nobody:m1", "no provider 'nobody'"), ("plain:m1", "has no model 'm1'"), ("safe", "give provider:model"), ("safe:", "give provider:model"), ("safe:*", "has no model"), ("2", "give provider:model")] {
         let o = relay(&h, &["apps", bad]).await;
         assert!(!o.ok && o.stderr.starts_with("relay: ") && o.stderr.contains(why), "{bad}: {}{}", o.stdout, o.stderr);
         assert_eq!(text(), before, "{bad}");
     }
+    // One without the mode "answer" can be chosen too: a full key asks it in another mode, "answer" stays refused.
+    let o = relay(&h, &["apps", "plain:p1"]).await;
+    assert!(o.ok && o.stdout.contains("no answer-only mode"), "{}{}", o.stdout, o.stderr);
+    let v = h.call("ask", serde_json::json!({"prompt": "hi", "route": "apps", "mode": "readonly"})).await.1;
+    assert!(v["provider"] == "plain" && v["model"] == "p1", "{v}");
+    let (ok, v) = h.call("ask", serde_json::json!({"prompt": "hi", "route": "apps", "mode": "answer"})).await;
+    assert!(!ok && v.as_str().unwrap().contains("no_answer_mode: plain"), "{v}");
+    let v: serde_json::Value = serde_json::from_str(&relay(&h, &["--json", "apps"]).await.stdout).unwrap();
+    let can = |m: &str| v["models"].as_array().unwrap().iter().find(|x| x["model"] == m).unwrap()["answer"].clone();
+    assert!(can("p1") == false && can("m1") == true, "{v}");
     // Two at once: one of them, whole.
     let (a, b) = tokio::join!(relay(&h, &["apps", "safe:m1"]), relay(&h, &["apps", "safe:m2"]));
     assert!(a.ok && b.ok && text().starts_with(routes) && text().matches("[route.apps]").count() == 1, "{}", text());

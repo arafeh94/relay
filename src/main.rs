@@ -55,7 +55,7 @@ enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
-    /// The model that answers apps (the My Apps SDK): shows it and lets you pick another
+    /// The model that answers apps: shows it and lets you pick another
     Apps {
         /// provider:model to change it to, without asking
         model: Option<String>,

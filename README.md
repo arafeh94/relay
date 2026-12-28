@@ -255,16 +255,18 @@ and `clean`. Named agents (`team`) get the ask's servers, each for its own mode.
 
 ## The model for apps
 
-Apps that use the My Apps SDK on Windows ask with the route `apps` in mode `answer`. You choose who answers them:
+Apps ask with the route `apps`. You choose who answers them, with any provider here:
 
 ```
 relay apps                            # shows the model and a numbered list, and takes a number
 relay apps claude:claude-haiku-5-5    # sets it, also without a terminal
 ```
 
-`/apps` in the chat screen does the same. Only models of providers with the mode `answer` can be chosen. It is the chain of
-`[route.apps]` in `routes.toml`: nothing else in that file changes, and the next question goes to the new model. `relay install`
-adds the route when it is missing.
+`/apps` in the chat screen does the same. The list marks a model with `full key` when its provider has no mode `answer`
+(see "Answer only"): an app can use it with a full key, in `readonly` or `auto`, while an ask in mode `answer`, and so
+every ask with an answer-only key, gets `no_answer_mode`. What you choose is the chain of `[route.apps]` in `routes.toml`:
+nothing else in that file changes, and the next question goes to the new model. `relay install` adds the route when it is
+missing.
 
 ## Carrying on an ask
 
