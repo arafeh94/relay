@@ -1,6 +1,9 @@
-// The version is the one in Relay's Cargo.toml, so the two can't differ.
+// The version is the one in Relay's Cargo.toml, so the two can't differ. The icon is Relay's too: the
+// Start menu and the list of installed apps show the one of Relay.exe.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../Cargo.toml");
+    println!("cargo:rerun-if-changed=../store");
     let toml = std::fs::read_to_string("../Cargo.toml").expect("../Cargo.toml");
     let version = toml.lines().find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"')).expect("version in ../Cargo.toml");
     println!("cargo:rustc-env=RELAY_VERSION={version}");
@@ -23,5 +26,6 @@ fn main() {
 <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness></windowsSettings></application>
 </assembly>"#,
         );
+    res.set_icon("../store/icon.ico");
     res.compile().expect("version resource");
 }

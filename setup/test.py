@@ -194,6 +194,17 @@ def port(p):
 def choices(p):
     p.script(NEW); subprocess.run([str(p.t / "reg.exe"), "delete", "HKCU\\" + RUN, "/v", "Relay", "/f"], env=p.env, capture_output=True); ok("updated", p.setup() == 0); ok("not started with Windows", value(p.key + "\\" + RUN, "Relay") is None)
 
+@case("the build for people, as far as it stays inside the test's folder")
+def normal(p):
+    """It would write the real registry and Start menu, so only what comes before that, and /finish, which writes neither."""
+    people = HERE / "out/RelaySetup.exe"; log = lambda: p.log() if (p.root / "logs/setup.log").exists() else ""
+    p.bin.write_text("no folder")  # `relay install` would stop here, before it writes anything outside
+    damaged = p.t / "damaged.exe"; b = bytearray(people.read_bytes()); b[len(b) // 2] ^= 255; damaged.write_bytes(b); ok("a damaged download", p.setup(exe=damaged) == 1 and "damaged" in log(), log()[-300:])
+    with socket.socket() as s: s.bind(("127.0.0.1", p.port)); s.listen(); ok("unpacks, starts the new version, then finds the port taken", p.setup(exe=people) == 1 and f"Port {p.port} is used by" in log() and "installing over" not in log(), log()[-300:])
+    p.bin.unlink(); p.script(OLD); s = p.service(); p.fakes()
+    for f in ("relay.exe", "relayw.exe"): (p.bin / f).rename(p.bin / (f + ".old-1")); shutil.copy(NEW / f, p.bin / f)
+    ok("the change to the new version", p.setup("/finish", exe=people) == 0); p.runs_new(s); ok("the copy that stays only removes", p.setup(exe=HERE / "target/release/RelaySetup.exe") == 1 and "can only remove" in log())
+
 @case("uninstall")
 def uninstall(p):
     p.setup(); p.fakes(); s = p.service(); shutil.copy(p.bin / "relay.exe", p.t / "kept.exe"); (p.bin / "relay.exe").rename(p.bin / "relay.exe.old-7"); shutil.copy(TOOLS / "fake.exe", p.bin / "relay.exe"); (p.t / "busy").touch()
