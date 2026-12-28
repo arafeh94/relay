@@ -579,11 +579,10 @@ pub async fn finish_turn(app: Arc<App>, task: String, n: i64, row: TaskRow, res:
     // A question whose agent is gone has nobody left to answer to.
     app.ext.pending.lock().unwrap().remove(&task);
     if let Some(l) = app.ext.get_live(&task) {
-        *l.steer_tx.lock().unwrap() = None;
         *l.pid.lock().unwrap() = None;
     }
 
-    crate::team::unread_again(&app, &task, n);
+    crate::team::close_steering(&app, &task, n);
 
     let schema: Option<Value> = row.schema.as_deref().and_then(|s| serde_json::from_str(s).ok());
     let mut retry_with: Option<String> = None;

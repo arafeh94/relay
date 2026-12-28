@@ -123,6 +123,10 @@ impl Db {
             c.query_row("SELECT count(*) FROM inbox WHERE task_id = ?1 AND delivered IS NULL AND wake >= ?2", params![task, waking_only as i64], |r| r.get(0))
         })
     }
+    fn inbox_steered(&self, task: &str, turn: i64) -> anyhow::Result<usize> {
+        self.with(|c| c.query_row("SELECT count(*) FROM inbox WHERE task_id = ?1 AND via = 'steer' AND turn = ?2", params![task, turn], |r| r.get::<_, i64>(0)))
+            .map(|n| n as usize)
+    }
     /// The last `k` messages steered into a turn were never read by its CLI: unread again.
     fn inbox_unsteer(&self, task: &str, turn: i64, k: usize) -> anyhow::Result<()> {
         self.with(|c| {
@@ -474,11 +478,17 @@ fn wake_locked(app: &Arc<App>, row: &TaskRow, limited: bool) -> Result<Option<i6
     start_turn_locked(app, row, String::new(), "message").map(Some).map_err(|e| format!("it can't be woken: {e}"))
 }
 
-/// Messages steered into a turn after its CLI stopped reading are unread again.
-pub fn unread_again(app: &App, task: &str, n: i64) {
+/// A turn takes no more messages. Those steered into it that its CLI never read are unread again: also one that was
+/// accepted when the CLI had just ended, which is in no file. Under `turn_lock`, so a message is either counted here or
+/// finds the turn closed.
+pub fn close_steering(app: &App, task: &str, n: i64) {
+    let _g = app.ext.turn_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = app.ext.get_live(task) {
+        *l.steer_tx.lock().unwrap() = None;
+    }
     let host = app.paths.task_dir(task).join(format!("turn-{n}")).join("host");
     if let Some(read) = std::fs::read_to_string(host.join("steer.read")).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
-        let sent = std::fs::read_to_string(host.join("steer.jsonl")).map(|s| s.lines().count()).unwrap_or(0);
+        let sent = app.db.inbox_steered(task, n).unwrap_or(0);
         if sent > read {
             let _ = app.db.inbox_unsteer(task, n, sent - read);
         }
@@ -798,5 +808,34 @@ impl RelayServer {
         let owner = if a.state == "open" { None } else { t.owner.as_deref() };
         app.db.todo_set(&job, a.n, &a.state, owner, a.note.as_deref()).map_err(|e| e.to_string())?;
         to_json(app.db.todo_get(&job, a.n).map_err(|e| e.to_string())?.as_ref().map(todo_json))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_accepted_as_the_cli_ended_is_unread_again() {
+        let data = std::env::temp_dir().join(format!("relay-steer-{}", uuid::Uuid::new_v4().simple()));
+        let app = App::open(crate::paths::Paths::at(&data)).unwrap();
+        app.db.task_insert(&TaskRow { id: "lead".into(), state: "running".into(), ..Default::default() }).unwrap();
+        let host = app.paths.task_dir("lead").join("turn-1").join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        let steered = |text: &str| {
+            let m = app.db.msg_add("lead", None, "x", "lead", text, "message", &["lead".to_string()], true).unwrap();
+            app.db.msg_delivered(m.id, "lead", "steer", Some(1)).unwrap();
+        };
+        steered("read by the CLI");
+        std::fs::write(host.join("steer.jsonl"), "\"read by the CLI\"\n").unwrap();
+        std::fs::write(host.join("steer.read"), "1").unwrap();
+        close_steering(&app, "lead", 1);
+        assert_eq!(app.db.inbox_unread("lead", true).unwrap(), 0);
+        steered("in no file");
+        close_steering(&app, "lead", 1);
+        let left = app.db.inbox_take("lead", "turn", Some(2)).unwrap();
+        assert_eq!(left.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["in no file"]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
