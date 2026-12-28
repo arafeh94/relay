@@ -427,7 +427,9 @@ relay sessions [-p claude] [--here]   # past sessions, including ones started in
 relay resume <session> "message" [-p claude]   relay transcript <task> | <session> -p claude
 ```
 
-A prompt can come from stdin too: `git diff | relay ask -p claude "review this"`.
+A prompt can come from stdin too: `git diff | relay ask -p claude "review this"`. Relay waits for that input to end. A script
+that starts `relay` with an open input it never closes should pass `< /dev/null` (in PowerShell `$null | relay ...`): next to a
+prompt in the arguments, input that is silent for 120 seconds is an error (`RELAY_INPUT_WAIT_S` changes the time).
 
 ## Tests
 

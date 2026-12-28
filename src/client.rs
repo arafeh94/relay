@@ -624,16 +624,70 @@ pub async fn result(c: &Client, id: &str, wait: Option<u64>, as_json: bool) -> R
     Ok(())
 }
 
+/// How long piped input may be silent when there is a prompt without it.
+const INPUT_WAIT: Duration = Duration::from_secs(120);
+
 /// The prompt: the arguments, plus whatever is piped in (`git diff | relay ask "review this"`).
+/// A script or an agent often starts a command with an input that is open but never gets anything, nor ends. Next to a
+/// prompt that is waited for only so long, and then it is an error: leaving it out could drop what a slow command
+/// before the `|` still had to say. Without a prompt in the arguments the input is all there is, so it has no limit.
 pub fn prompt_from(words: Vec<String>) -> Result<String> {
-    use std::io::{IsTerminal, Read};
+    use std::io::IsTerminal;
     let joined = words.join(" ");
     let args = if joined.trim() == "-" { "" } else { joined.trim() };
     let mut piped = String::new();
     if !std::io::stdin().is_terminal() {
-        std::io::stdin().read_to_string(&mut piped)?;
+        let wait = std::env::var("RELAY_INPUT_WAIT_S").ok().and_then(|s| s.parse().ok()).map_or(INPUT_WAIT, Duration::from_secs);
+        piped = read_piped(std::io::stdin(), (!args.is_empty()).then_some(wait), || eprintln!("relay: waiting for the piped input to end (nothing to pipe? add `< /dev/null`, in PowerShell `$null |`)"))?;
     }
     combine_prompt(args, &piped)
+}
+
+/// All of `input`; an error when it is silent for `limit`. `note` is called once when nothing came for 3 seconds.
+fn read_piped(mut input: impl std::io::Read + Send + 'static, limit: Option<Duration>, note: impl FnOnce()) -> Result<String> {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Left behind when the input stays silent: nothing can end a read of a pipe, but the process ends with the error.
+    std::thread::spawn(move || {
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let r = match input.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                r => r.map(|n| buf[..n].to_vec()),
+            };
+            let last = r.as_ref().map_or(true, |b| b.is_empty());
+            if tx.send(r).is_err() || last {
+                return;
+            }
+        }
+    });
+    let mut all = Vec::new();
+    let mut note = Some(note);
+    let mut heard = std::time::Instant::now();
+    loop {
+        let quiet = heard.elapsed();
+        if limit.is_some_and(|l| quiet >= l) {
+            bail!("the piped input was silent for {} and didn't end, so nothing was asked. Nothing to pipe? Add `< /dev/null` (in PowerShell `$null |`)", duration(quiet.as_secs() as i64));
+        }
+        let first = Duration::from_secs(3).saturating_sub(quiet);
+        let left = limit.map_or(Duration::from_secs(3600), |l| l - quiet);
+        match rx.recv_timeout(if note.is_some() { left.min(first) } else { left }) {
+            Ok(Ok(b)) if b.is_empty() => break,
+            Ok(Ok(b)) => {
+                all.extend(b);
+                heard = std::time::Instant::now();
+            }
+            Ok(Err(e)) => return Err(e).context("can't read the piped input"),
+            Err(Timeout) if heard.elapsed() >= Duration::from_secs(3) => {
+                if let Some(n) = note.take() {
+                    n();
+                }
+            }
+            Err(Timeout) => {}
+            Err(_) => bail!("can't read the piped input"),
+        }
+    }
+    String::from_utf8(all).context("the piped input is not UTF-8 text")
 }
 
 pub fn combine_prompt(args: &str, piped: &str) -> Result<String> {

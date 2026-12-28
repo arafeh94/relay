@@ -116,3 +116,44 @@ async fn apps_changes_who_answers_apps() {
     let o = relay(&h, &["apps", "safe:m1"]).await;
     assert!(o.ok && text().contains("[route.quick]") && asked(&h).await["model"] == "m1", "{}{}", o.stdout, o.stderr);
 }
+
+/// An agent or a script starts it with an input that is open, says nothing and never ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_that_never_ends_is_an_error() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let h = H::start(&[("fj", json_provider("fj", &[], ""))], "[route.main]\nchain = [\"fj\"]\n").await;
+    wire(&h);
+    let start = |wait: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_relay"))
+            .args(args)
+            .env("RELAY_HOME", &h.dir)
+            .env("RELAY_INPUT_WAIT_S", wait)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let begun = std::time::Instant::now();
+    for args in [["ask", "-r", "main", "ready"], ["ask", "-p", "fj", "ready"], ["run", "-p", "fj", "ready"]] {
+        let mut c = start("1", &args);
+        let open = c.stdin.take();
+        let o = tokio::task::spawn_blocking(move || c.wait_with_output().unwrap()).await.unwrap();
+        let e = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success() && e.starts_with("relay: the piped input was silent for 1s") && o.stdout.is_empty(), "{args:?}: {e}");
+        drop(open);
+    }
+    assert!(begun.elapsed().as_secs() < 30);
+    // A slow one is waited for, and all of it is asked.
+    let mut c = start("20", &["ask", "-p", "fj", "review"]);
+    let mut pipe = c.stdin.take().unwrap();
+    for part in ["one ", "two"] {
+        tokio::time::sleep(std::time::Duration::from_millis(1700)).await;
+        pipe.write_all(part.as_bytes()).unwrap();
+    }
+    drop(pipe);
+    let o = tokio::task::spawn_blocking(move || c.wait_with_output().unwrap()).await.unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success() && out.contains("review") && out.contains("one two"), "{out}{}", String::from_utf8_lossy(&o.stderr));
+}
