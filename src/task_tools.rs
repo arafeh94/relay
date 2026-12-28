@@ -36,6 +36,8 @@ pub struct RunTaskArgs {
     pub auto_compact: Option<bool>,
     /// false = no Windows toast for this task.
     pub notify: Option<bool>,
+    #[serde(flatten)]
+    pub own: crate::brought::Own,
 }
 
 #[derive(Default)]
@@ -53,6 +55,8 @@ pub struct NewTask {
     pub id: Option<String>,
     /// Works in its own copy of `cwd` ([`crate::copies`]): the copy, and where to work in it.
     pub copy: Option<(PathBuf, PathBuf)>,
+    /// In place of what `args` and its parent have: already checked.
+    pub own: Option<crate::brought::Own>,
 }
 
 fn short_id() -> String {
@@ -68,6 +72,9 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
         return Err(format!("cwd does not exist or is not a folder: {}", a.cwd));
     }
     let mode = parse_mode(a.mode.as_deref())?;
+    if nt.own.is_none() {
+        a.own.check(nt.caller.as_ref())?;
+    }
     let cfg = app.config();
     let (targets, skips, direct) = app.targets(&cfg, a.provider.as_deref(), a.model.as_deref(), a.route.as_deref()).await?;
     if targets.is_empty() && !skips.is_empty() {
@@ -76,6 +83,17 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
     }
     let parent = nt.parent_override.clone().or_else(|| nt.caller.as_ref().and_then(|c| c.task_id.clone()));
     let id = nt.id.clone().unwrap_or_else(short_id);
+    let own = match (nt.own, &parent) {
+        (Some(o), _) => o,
+        // An agent's own tasks have its limits too, or it could start one that has none.
+        (None, Some(par)) => a.own.clone().within(&crate::brought::of(app, par).0),
+        (None, None) => a.own.clone(),
+    };
+    if let (true, Some(t)) = (direct, targets.first()) {
+        if let Ok(choice) = crate::perms::resolve(&t.provider, mode) {
+            own.supports(&t.provider, choice.mode)?;
+        }
+    }
     // A child on a provider that can't run twice, whose ancestor holds it: refuse now.
     if let (Some(par), true) = (&parent, direct) {
         let p = &targets[0].provider;
@@ -128,6 +146,10 @@ pub async fn start_task(app: &Arc<App>, nt: NewTask) -> Result<Value, String> {
         row.worktree = Some(copy.to_string_lossy().into());
         row.repo = changes::git_root(&cwd).map(|r| r.to_string_lossy().into());
     }
+    if !own.is_empty() {
+        crate::brought::keep(app, &id, own);
+        crate::brought::open(app, &id)?;
+    }
     app.db.task_insert(&row).map_err(|e| e.to_string())?;
     app.db.turn_insert(&id, 1, &a.prompt, "turn").map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(app.paths.task_dir(&id));
@@ -170,6 +192,7 @@ pub fn start_turn_locked(app: &Arc<App>, row: &TaskRow, prompt: String, kind: &s
             _ => format!("task {} has no session id and {pname} has no [continue], so it can't continue (try handoff)", row.id),
         });
     }
+    crate::brought::open(app, &row.id)?;
     let n = app.db.turns(&row.id).map_err(|e| e.to_string())?.iter().map(|t| t.n).max().unwrap_or(0) + 1;
     app.ext.reset_live(&row.id);
     // A slash command or a retry is the whole prompt; anything else brings the unread messages along.
@@ -247,6 +270,13 @@ fn worktree_gone(app: &App, row: &TaskRow) {
     let _ = app.db.task_set(&row.id, "worktree", None);
 }
 
+/// What the task runs with of what its caller brought.
+fn with_own(app: &App, row: &TaskRow, body: &mut Value) {
+    let mode = row.mode.as_deref().and_then(|m| Mode::parse(m).ok());
+    let p = row.provider.as_deref().and_then(|p| app.ran(p, mode));
+    crate::brought::of(app, &row.id).0.report(p.as_ref(), mode, body);
+}
+
 fn cap(list: &[String]) -> Value {
     if list.len() > 50 {
         json!({"count": list.len(), "first": &list[..50]})
@@ -306,6 +336,9 @@ pub struct TasksArgs {
 pub struct ContinueArgs {
     pub task_id: String,
     pub prompt: String,
+    /// `mcp_servers` replace the task's; `tools` and `clean` can only limit it more.
+    #[serde(flatten)]
+    pub own: crate::brought::Own,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -340,13 +373,15 @@ impl RelayServer {
         let elapsed = crate::db::parse_time(&row.created).map(|t| (chrono::Utc::now() - t).num_seconds());
         let children: Vec<Value> = self.app.db.task_children(&row.id).unwrap_or_default().iter().map(|c| json!({"task_id": c.id, "state": c.state})).collect();
         let last = turns.last();
-        to_json(json!({
+        let mut body = json!({
             "task_id": row.id, "state": row.state, "provider": row.provider, "model": row.model, "mode": row.mode, "mode_requested": row.mode_req,
             "cwd": row.cwd, "branch": row.branch, "session": row.session, "parent": row.parent, "children": children, "caller": row.caller,
             "elapsed_s": elapsed, "turns": turns.len(), "turn_state": last.map(|t| &t.state),
             "queue_position": position, "context": context_meter(&self.app, &row, &turns),
             "pending_question": pending, "error": row.error,
-        }))
+        });
+        with_own(&self.app, &row, &mut body);
+        to_json(body)
     }
 
     #[tool(description = "Final answer of a task (or its JSON), tokens and a summary of files changed. wait_s waits for it to finish; returns early if it needs input, or (for an agent) when another agent sends you a message.")]
@@ -394,6 +429,7 @@ impl RelayServer {
         if let Some(m) = messages {
             body["messages"] = json!(m);
         }
+        with_own(&self.app, &row, &mut body);
         to_json(body)
     }
 
@@ -498,6 +534,8 @@ impl RelayServer {
         if crate::named::is_ask(&row.id) {
             return Err("that was an ask: carry it on with `ask` and its `session`".into());
         }
+        a.own.check(caller(&parts).as_ref())?;
+        crate::brought::go_on(&self.app, &row, a.own)?;
         let prompt = crate::team::labelled(&self.app, caller(&parts).as_ref(), &row.id, a.prompt);
         let n = start_turn(&self.app, &row, prompt, "turn")?;
         to_json(json!({"task_id": row.id, "turn": n, "state": "queued"}))
@@ -608,6 +646,7 @@ impl RelayServer {
             self.app.db.task_delete(&r.id).map_err(|e| e.to_string())?;
             let _ = self.app.db.team_delete(&r.id);
             let _ = std::fs::remove_dir_all(self.app.paths.task_dir(&r.id));
+            crate::brought::forget(&self.app, &r.id);
             deleted.push(r.id.clone());
         }
         deleted.reverse();

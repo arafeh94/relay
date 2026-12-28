@@ -106,6 +106,9 @@ pub struct App {
     pub teams: Mutex<HashMap<String, Arc<crate::named::Team>>>,
     /// What the agents of ended asks last worked on, for the next ask of their conversation.
     pub team_past: Mutex<HashMap<crate::named::Known, crate::named::Past>>,
+    /// What the callers of tasks brought, with its keys ([`crate::brought`]).
+    pub brought: Mutex<HashMap<String, crate::brought::Own>>,
+    pub opened: std::time::SystemTime,
     /// The questions being answered, as a restart names them.
     pub asks: Mutex<HashMap<uuid::Uuid, String>>,
     auth_cache: Mutex<HashMap<String, (Instant, AuthStatus)>>,
@@ -123,6 +126,12 @@ pub fn bench_duration(strikes: i64) -> CDuration {
 }
 
 impl App {
+    /// The provider as it runs in a mode.
+    pub fn ran(&self, provider: &str, mode: Option<Mode>) -> Option<Provider> {
+        let p = self.config().providers.get(provider).cloned()?;
+        if mode == Some(Mode::Answer) { p.answering() } else { Some((*p).clone()) }
+    }
+
     pub fn open(paths: Paths) -> anyhow::Result<Arc<App>> {
         paths.ensure()?;
         let db = Db::open(&paths.db())?;
@@ -136,6 +145,8 @@ impl App {
             agent_stops: Mutex::new(HashMap::new()),
             teams: Mutex::new(HashMap::new()),
             team_past: Mutex::new(HashMap::new()),
+            brought: Mutex::new(HashMap::new()),
+            opened: std::time::SystemTime::now(),
             asks: Mutex::new(HashMap::new()),
             auth_cache: Mutex::new(HashMap::new()),
             answer_checks: Default::default(),

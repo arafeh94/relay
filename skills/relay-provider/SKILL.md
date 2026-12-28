@@ -93,6 +93,12 @@ version = ["my-cli", "--version"]
               env = { MY_KEY = "{relay_key}" }         # job; not needed when [needs_input] has {relay_mcp_config}
               shell = true                    # instead: the CLI takes no MCP server for one run, so its agent runs
                                               # `relay team ...` in its shell (needs a mode that lets it)
+[caller]      mcp = ["--mcp-config", "{path}"]   # MCP servers a caller sends with a request (a file)
+              allow = "--allowedTools"        # flags that take mcp__<server>__<tool>, with commas
+              deny = "--disallowedTools"
+              tools = "--tools"               # the flag that lists the built-in tools
+              clean = ["--no-user-config"]    # a run without the user's instructions, skills, hooks and settings
+              clean_env = { ... }             # leave out what the CLI can't do: Relay then says so to who asks for it
 [auth]        run = ["my-cli", "auth", "status"]
               ok = "json:loggedIn=true"       # exit0 | regex:<re> | json:<path>=<value> | env:<NAME>
               login_hint = "my-cli login"

@@ -173,6 +173,8 @@ pub struct AskArgs {
     /// started twice: the call goes on with it, from its start, as `follow`
     /// does. Not with `btw`.
     pub job: Option<String>,
+    #[serde(flatten)]
+    pub own: crate::brought::Own,
 }
 
 impl AskArgs {
@@ -191,6 +193,7 @@ impl AskArgs {
             ("questions", yes(self.questions)),
             ("isolate", yes(self.isolate)),
             ("job", self.job.is_some()),
+            ("mcp_servers", self.own.mcp_servers.as_ref().is_some_and(|s| !s.is_empty())),
         ];
         match more.iter().find(|(_, given)| *given) {
             Some((name, _)) => Err(format!("mode \"answer\" can't be used with `{name}`")),
@@ -401,7 +404,10 @@ impl RelayServer {
         let p = t.provider.clone();
         let work = self.app.paths.tasks().join(format!("ask-{}", uuid::Uuid::new_v4().simple()));
         let mut section = choice.args.clone();
-        let mut vars = live.vars;
+        let (mut vars, mut env) = (live.vars, live.env);
+        if let Err(e) = prep.own.apply(&p, choice.mode, &work, &mut section, &mut env) {
+            return run::Outcome::fail(run::FailKind::Config, e);
+        }
         let (prompt, blocks) = match prep.apply(&p, &prompt, &work, &mut section, &mut vars) {
             Ok(x) => x,
             Err(e) => return run::Outcome::fail(run::FailKind::Config, e),
@@ -414,15 +420,18 @@ impl RelayServer {
             section_args: section,
             vars,
             extra_blocks: blocks,
-            env: live.env,
+            env,
             work_dir: work.clone(),
             timeout: timeout.unwrap_or(Duration::from_secs(p.timeout_s)),
             structured_spec: prep.structured_spec(&p),
             host_dir: None,
             meta: serde_json::Value::Null,
         };
-        let out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, lines: live.lines, extend: live.extend, ..Default::default() }).await;
+        let mut out = run::run(req, RunControl { log: live.log, cancel: live.cancel, on_session: live.on_session, lines: live.lines, extend: live.extend, ..Default::default() }).await;
         let _ = std::fs::remove_dir_all(&work);
+        if let Some(f) = &mut out.failure {
+            prep.own.redact(&mut f.message);
+        }
         out
     }
 
@@ -458,7 +467,8 @@ impl RelayServer {
                 return Err("session is not a session id".into());
             }
         }
-        let prep = crate::features::Prepared::new(a.attachments.clone().unwrap_or_default(), a.schema.clone())?;
+        let mut prep = crate::features::Prepared::new(a.attachments.clone().unwrap_or_default(), a.schema.clone())?;
+        prep.own = a.own.clone();
         let (targets, skips, direct) = self.app.targets(&cfg, a.provider.as_deref(), a.model.as_deref(), a.route.as_deref()).await?;
         let mut prompt = a.prompt.clone();
         // Not a command to the CLI, whatever the text begins with.
@@ -474,6 +484,8 @@ impl RelayServer {
             Some(t) => {
                 let t = crate::named::Setup { members: t, by: live.by.clone(), conversation: a.conversation.clone(), cwd: cwd.to_string_lossy().into(), mode, questions: a.questions == Some(true), copies: a.isolate == Some(true) }
                     .team(&crate::named::new_id(), live.log.clone(), None)?;
+                // Its agents get them too.
+                crate::brought::keep(&self.app, &t.id, a.own.clone());
                 Some(Arc::new(crate::named::Running::start(self.app.clone(), t)))
             }
             None => None,
@@ -485,7 +497,7 @@ impl RelayServer {
                 let (session, team) = (session.clone(), team.clone());
                 let mut prompt = prompt;
                 Box::pin(async move {
-                    if let Err(e) = prep.supports(&t.provider) {
+                    if let Err(e) = prep.supports(&t.provider).and_then(|_| prep.own.supports(&t.provider, choice.mode)) {
                         return run::Outcome::fail(run::FailKind::Config, e);
                     }
                     if let Some(s) = &session {
@@ -622,6 +634,13 @@ impl RelayServer {
     async fn ask(&self, Parameters(a): Parameters<AskArgs>, Extension(parts): Extension<Parts>, ctx: RequestContext<RoleServer>) -> Result<String, String> {
         let a = if caller(&parts).is_some_and(|c| c.only_answers()) { a.answer_only()? } else { a };
         let answer_only = a.checked_mode()? == Some(Mode::Answer);
+        a.own.check(caller(&parts).as_ref())?;
+        let mut a = a;
+        // An agent's question has the agent's own limits.
+        if let Some(agent) = caller(&parts).and_then(|c| c.task_id) {
+            a.own = a.own.within(&crate::brought::of(&self.app, &agent).0);
+        }
+        let own = a.own.clone();
         let wanted = a.agents.map(|n| n.min(MOST_AGENTS));
         let events = a.events == Some(true);
         let progress = Progress::new(a.stream == Some(true), events, &ctx);
@@ -664,7 +683,8 @@ impl RelayServer {
             }
         };
         let agents = wanted.filter(|_| self.has_agents(&res.provider));
-        let body = crate::jobs::body(&res, structured, agents);
+        let mut body = crate::jobs::body(&res, structured, agents);
+        own.report(self.app.ran(&res.provider, res.mode).as_ref(), res.mode, &mut body);
         if res.outcome.ok() { to_json(body) } else { Err(to_json(body)?) }
     }
 

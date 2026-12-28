@@ -29,6 +29,8 @@ pub struct Prepared {
     pub sent: Vec<(&'static str, &'static str, Vec<u8>)>,
     pub files: Vec<PathBuf>,
     pub schema: Option<Value>,
+    /// What the caller of an ask brings; a task's is kept with it.
+    pub own: crate::brought::Own,
 }
 
 fn media_type(p: &Path) -> Option<&'static str> {
@@ -96,11 +98,11 @@ impl Prepared {
         if let Some(s) = &schema {
             jsonschema::validator_for(s).map_err(|e| format!("schema is not a valid JSON Schema: {e}"))?;
         }
-        Ok(Prepared { images, sent, files, schema })
+        Ok(Prepared { images, sent, files, schema, own: Default::default() })
     }
 
     pub fn none() -> Prepared {
-        Prepared { images: vec![], sent: vec![], files: vec![], schema: None }
+        Prepared { images: vec![], sent: vec![], files: vec![], schema: None, own: Default::default() }
     }
 
     fn image_mode(p: &Provider) -> Option<&str> {

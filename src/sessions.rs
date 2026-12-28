@@ -444,6 +444,8 @@ pub struct ResumeArgs {
     pub mode: Option<String>,
     /// false = no Windows toast for this task.
     pub notify: Option<bool>,
+    #[serde(flatten)]
+    pub own: crate::brought::Own,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -516,7 +518,7 @@ impl RelayServer {
                 .and_then(|s| s.cwd)
                 .ok_or("give `cwd`: the session's folder isn't known")?,
         };
-        let args = RunTaskArgs { prompt: a.prompt, cwd, provider: Some(a.provider), mode: a.mode, notify: a.notify, ..Default::default() };
+        let args = RunTaskArgs { prompt: a.prompt, cwd, provider: Some(a.provider), mode: a.mode, notify: a.notify, own: a.own, ..Default::default() };
         to_json(start_task(&self.app, NewTask { args, caller: caller(&parts), resume_session: Some(a.session), adopted: true, ..Default::default() }).await?)
     }
 
@@ -540,11 +542,15 @@ impl RelayServer {
         let cfg = self.app.config();
         let p = row.provider.as_ref().and_then(|n| cfg.providers.get(n).cloned());
         let cwd = PathBuf::from(&row.cwd);
+        // It may do no more than the task; what the task's caller lets it reach is the task's.
+        let limits = crate::brought::of(&self.app, &row.id).0.limits();
         if let (Some(p), Some(session)) = (p.clone(), row.session.clone()) {
             if let Some(b) = &p.btw {
                 let mut choice = crate::perms::resolve(&p, Some(Mode::Readonly)).or_else(|_| crate::perms::resolve(&p, None))?;
                 choice.args.extend(b.args.iter().cloned());
-                let prep = Prepared::none();
+                let mut prep = Prepared::none();
+                prep.own = limits.clone();
+                prep.own.supports(&p, choice.mode)?;
                 let t = Target { provider: p.clone(), model: row.model.clone() };
                 let out = self.one_shot_vars(&t, &choice, a.question.clone(), cwd, vec![("session".into(), session)], &prep).await;
                 return match out.failure {
@@ -573,12 +579,12 @@ impl RelayServer {
             agents: None,
             events: None,
             btw: None,
-            team: None, conversation: None, questions: None, isolate: None, job: None,
+            team: None, conversation: None, questions: None, isolate: None, job: None, own: limits.clone(),
         };
         let (r, _) = match self.ask_inner(ask).await {
             Ok(x) => x,
             Err(_) => {
-                let ask = crate::tools::AskArgs { prompt: a.question.clone(), provider: None, model: None, route: Some(cfg.relay.summary_route.clone()), cwd: None, mode: None, attachments: None, schema: None, stream: None, session: None, agents: None, events: None, btw: None, team: None, conversation: None, questions: None, isolate: None, job: None };
+                let ask = crate::tools::AskArgs { prompt: a.question.clone(), provider: None, model: None, route: Some(cfg.relay.summary_route.clone()), cwd: None, mode: None, attachments: None, schema: None, stream: None, session: None, agents: None, events: None, btw: None, team: None, conversation: None, questions: None, isolate: None, job: None, own: Default::default() };
                 self.ask_inner(ask).await?
             }
         };
@@ -650,7 +656,7 @@ impl RelayServer {
             agents: None,
             events: None,
             btw: None,
-            team: None, conversation: None, questions: None, isolate: None, job: None,
+            team: None, conversation: None, questions: None, isolate: None, job: None, own: Default::default(),
         };
         let (summary, via) = match self.ask_inner(ask).await {
             Ok((r, _)) if r.outcome.ok() => (r.outcome.answer, format!("{} ({})", r.provider, r.model.unwrap_or_default())),
@@ -670,10 +676,16 @@ impl RelayServer {
             route: a.route,
             mode: a.mode.or(row.mode_req.clone()),
             notify: Some(row.notify),
+            // The same work goes on, with what its caller brought.
+            own: match caller(&parts).and_then(|c| c.task_id) {
+                Some(agent) => crate::brought::of(&self.app, &row.id).0.handed_on().within(&crate::brought::of(&self.app, &agent).0),
+                None => crate::brought::of(&self.app, &row.id).0.handed_on(),
+            },
             ..Default::default()
         };
         parse_mode(args.mode.as_deref())?;
-        let mut r = start_task(&self.app, NewTask { args, caller: caller(&parts), resume_session: None, adopted: false, parent_override: Some(row.id.clone()), ..Default::default() }).await?;
+        let own = Some(args.own.clone());
+        let mut r = start_task(&self.app, NewTask { own, args, caller: caller(&parts), resume_session: None, adopted: false, parent_override: Some(row.id.clone()), ..Default::default() }).await?;
         r["handoff_from"] = json!(row.id);
         r["summary_by"] = json!(via);
         if row.worktree.is_some() {
@@ -722,15 +734,19 @@ impl RelayServer {
     ) -> crate::run::Outcome {
         let p = t.provider.clone();
         let work = self.app.paths.tasks().join(format!("btw-{}", uuid::Uuid::new_v4().simple()));
+        let (mut section, mut env) = (choice.args.clone(), Default::default());
+        if let Err(e) = prep.own.apply(&p, choice.mode, &work, &mut section, &mut env) {
+            return crate::run::Outcome::fail(crate::run::FailKind::Config, e);
+        }
         let req = crate::run::RunRequest {
             provider: p.clone(),
             model: t.model.clone(),
             prompt,
             cwd,
-            section_args: choice.args.clone(),
+            section_args: section,
             vars,
             extra_blocks: vec![],
-            env: Default::default(),
+            env,
             work_dir: work.clone(),
             timeout: Duration::from_secs(p.timeout_s.min(900)),
             structured_spec: prep.structured_spec(&p),

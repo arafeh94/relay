@@ -575,6 +575,7 @@ pub async fn finish_turn(app: Arc<App>, task: String, n: i64, row: TaskRow, res:
     }
     let _ = app.db.revoke_task_keys(&task);
     let _ = std::fs::remove_file(app.paths.task_dir(&task).join("relay-mcp.json"));
+    crate::brought::close(&app, &task);
     // A question whose agent is gone has nobody left to answer to.
     app.ext.pending.lock().unwrap().remove(&task);
     if let Some(l) = app.ext.get_live(&task) {
@@ -646,6 +647,7 @@ Reply again with only the corrected JSON value."));
     }
     if crate::named::is_ask(&task) {
         crate::named::over(&app, &task);
+        crate::brought::forget(&app, &task);
     }
     crate::team::turn_ended(&app, &row, n, state, res.as_ref().ok().map(|r| r.outcome.answer.as_str()));
     if state == "done" && crate::sessions::maybe_auto_compact(&app, &task).await {
@@ -668,6 +670,7 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
         .filter(|v| v.starts_with("cred:"))
         .filter_map(|v| crate::secrets::resolve(v).ok())
         .filter(|s| s.len() >= 4)
+        .chain(crate::brought::of(app, task).0.secrets())
         .collect();
     let redact = move |s: &str| -> String {
         let mut s = s.to_string();
@@ -863,7 +866,8 @@ async fn run_one(
     choice: ModeChoice,
 ) -> Outcome {
     let p = t.provider.clone();
-    if let Err(e) = prep.supports(&p) {
+    let own = crate::brought::of(&app, &task).0;
+    if let Err(e) = prep.supports(&p).and_then(|_| own.supports(&p, choice.mode)) {
         return Outcome::fail(FailKind::Config, e);
     }
     let _ = app.db.task_set(&task, "provider", Some(&p.name));
@@ -971,6 +975,9 @@ async fn run_one(
         Some(row) if n == 1 => crate::team::with_first_messages(&app, &row, &p, crate::team::intro(&app, &row, &p, &prompt)),
         _ => prompt,
     };
+    if let Err(e) = own.apply(&p, choice.mode, &dir, &mut section, &mut env) {
+        return Outcome::fail(FailKind::Config, e);
+    }
     let work = dir.join(format!("turn-{n}"));
     let (prompt, blocks) = match prep.apply(&p, &prompt, &work, &mut section, &mut vars) {
         Ok(x) => x,
@@ -1000,7 +1007,10 @@ async fn run_one(
         host_dir: Some(work.join("host")),
         meta: json!({"mode": choice.mode, "turn": n}),
     };
-    let out = run::run(req, ctl).await;
+    let mut out = run::run(req, ctl).await;
+    if let Some(f) = &mut out.failure {
+        own.redact(&mut f.message);
+    }
     let pid = *live.pid.lock().unwrap();
     drop(slot);
     append(&dir.join("output.log"), "\n");
@@ -1046,6 +1056,10 @@ pub async fn on_start(app: &Arc<App>) {
     for st in ACTIVE {
         let Ok(rows) = app.db.task_list(Some(st), 10_000) else { continue };
         for r in rows {
+            let own = crate::brought::of(app, &r.id).0;
+            if !own.is_empty() {
+                crate::brought::keep(app, &r.id, own);
+            }
             let turns = app.db.turns(&r.id).unwrap_or_default();
             let Some(last) = turns.iter().max_by_key(|t| t.n).cloned() else {
                 let _ = app.db.task_set(&r.id, "error", Some("relay restarted before the task had a turn"));
@@ -1085,6 +1099,7 @@ pub async fn on_start(app: &Arc<App>) {
     for r in jobs.iter().filter(|r| app.db.task_get(&r.id).ok().flatten().is_none_or(|r| !ACTIVE.contains(&r.state.as_str()))) {
         crate::named::over(app, &r.id);
     }
+    crate::brought::sweep(app);
     crate::named::back_to_work(app);
     crate::cleanup::start(app.clone());
     crate::extras::start_scheduler(app.clone());

@@ -529,6 +529,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         over(&self.app, &self.team.id);
+        crate::brought::forget(&self.app, &self.team.id);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -698,6 +699,11 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
         }
         team.know(&event, &r.id, 1);
     }
+    // What the ask's caller brought is its agents' too, each in its own mode; what one had from an earlier ask isn't.
+    let own = crate::brought::of(app, &team.id).0.handed_on();
+    if let Some(r) = &again {
+        crate::brought::keep(app, &r.id, own.clone());
+    }
     let task_for = |r: &TaskRow| if r.worktree.is_some() { in_copy(&x.task, &team.cwd, &r.cwd) } else { x.task.clone() };
     let went = match again.map(|r| (r.id.clone(), start_turn(app, &r, format!("[Relay: the lead has another part for you.{note}]\n\n{}", task_for(&r)), "turn"))) {
         Some((id, Ok(n))) => Ok((id, n)),
@@ -723,12 +729,14 @@ async fn begin(app: &Arc<App>, team: &Arc<Team>, i: usize, x: Assignment) {
                 notify: Some(false),
                 ..Default::default()
             };
+            // Checked when the ask came: this is Relay's own doing, not the agent's.
+            let own = own.clone();
             let by = Caller { name: format!("task:{}", team.id), kind: "task".into(), task_id: Some(team.id.clone()) };
             let (team2, event2) = (team.clone(), event.clone());
             // Known before it runs: its first prompt says who it is.
             let known = move |id: &str| team2.know(&event2, id, 1);
             let made = copy.clone();
-            let went = start_task(app, NewTask { args, caller: Some(by), known: Some(Box::new(known)), copy, ..Default::default() }).await;
+            let went = start_task(app, NewTask { args, caller: Some(by), known: Some(Box::new(known)), copy, own: Some(own), ..Default::default() }).await;
             if let (Err(_), Some((copy, _)), Some(repo)) = (&went, made, crate::changes::git_root(team.cwd.as_ref())) {
                 let _ = with_copy(move || crate::copies::remove(&repo, &copy)).await;
             }

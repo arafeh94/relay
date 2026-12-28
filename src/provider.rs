@@ -111,6 +111,27 @@ impl AgentsSec {
     }
 }
 
+/// `[caller]`: how the CLI is given what a caller brings with its request ([`crate::brought`]). A provider without it, or
+/// without one of its parts, says that it can't.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CallerSec {
+    /// Added for the caller's MCP servers; `{path}` is the file that has them.
+    pub mcp: Vec<String>,
+    /// The flag that lets tools run without asking, and the one that takes them away: `mcp__<server>__<tool>`, with commas.
+    pub allow: Option<String>,
+    pub deny: Option<String>,
+    /// The flag that lists the built-in tools, with commas. It isn't in `run`: Relay couldn't make that list shorter.
+    pub tools: Option<String>,
+    /// Tools that stay when the mode has them: they do nothing by themselves (looking up the tools of MCP servers).
+    pub tools_keep: Vec<String>,
+    /// Added, and set, for a run without the user's instructions, memory, skills, hooks, plugins and settings.
+    pub clean: Vec<String>,
+    pub clean_env: BTreeMap<String, String>,
+    /// With one of these in `run` the CLI drops the MCP servers it is given.
+    pub not_with: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ModelSec {
@@ -407,6 +428,7 @@ pub struct Provider {
     pub cancel: Option<RunSec>,
     pub agents: Option<AgentsSec>,
     pub team: Option<TeamSec>,
+    pub caller: Option<CallerSec>,
 }
 
 impl Default for Provider {
@@ -453,6 +475,7 @@ impl Default for Provider {
             cancel: None,
             agents: None,
             team: None,
+            caller: None,
         }
     }
 }
@@ -511,13 +534,35 @@ impl Provider {
         p.timeout_s = sec.timeout_s;
         p.env.extend(sec.env.clone());
         p.only_answers = true;
-        (p.permissions, p.needs_input, p.resume, p.continue_, p.btw, p.steer, p.agents, p.team) = Default::default();
+        (p.permissions, p.needs_input, p.resume, p.continue_, p.btw, p.steer, p.agents, p.team, p.caller) = Default::default();
         // Relay reads attachments itself; a CLI that would have to open them gets none.
         if let Some(a) = &mut p.attach {
             a.files = Some("inline".into());
             a.images = a.images.take().filter(|i| i != "args");
         }
         Some(p)
+    }
+
+    /// Can a caller give it MCP servers for one run?
+    pub fn takes_servers(&self) -> bool {
+        self.caller.as_ref().is_some_and(|c| !c.mcp.is_empty() && !c.not_with.iter().any(|f| self.run.contains(f)))
+    }
+
+    /// Can a caller leave it fewer of its built-in tools? One that has none anyway always can.
+    pub fn limits_tools(&self) -> bool {
+        self.is_builtin_runner() || self.only_answers || self.caller.as_ref().and_then(|c| c.tools.as_ref()).is_some_and(|f| !self.run.contains(f))
+    }
+
+    /// Can it run without the user's own setup?
+    pub fn runs_clean(&self) -> bool {
+        self.is_builtin_runner() || self.only_answers || self.caller.as_ref().is_some_and(|c| !c.clean.is_empty())
+    }
+
+    /// A path of this PC as the CLI sees it.
+    pub fn path_map_of(&self, path: &str) -> String {
+        let mut v = crate::template::Vars::new(&self.path_map);
+        v.set("path", path);
+        v.subst("{path}").unwrap_or_else(|_| path.into())
     }
 
     pub fn default_model(&self) -> Option<String> {
@@ -553,6 +598,9 @@ impl Provider {
         has(self.agents.is_some(), "agents", &mut f);
         has(self.agents.as_ref().is_some_and(|a| !a.team.is_empty()), "named_agents", &mut f);
         has(crate::team::reach(self, None) != crate::team::Reach::Answer, "team", &mut f);
+        has(self.takes_servers(), "mcp_servers", &mut f);
+        has(self.limits_tools(), "tools", &mut f);
+        has(self.runs_clean(), "clean", &mut f);
         f
     }
 

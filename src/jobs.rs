@@ -102,7 +102,11 @@ pub fn body(res: &ExecResult, structured: Option<Value>, agents: Option<u32>) ->
 
 pub fn ended(app: &App, id: &str, res: &Result<ExecResult, String>, structured: Option<Value>) {
     let v = match res {
-        Ok(r) => body(r, structured, None),
+        Ok(r) => {
+            let mut v = body(r, structured, None);
+            crate::brought::of(app, id).0.report(app.ran(&r.provider, r.mode).as_ref(), r.mode, &mut v);
+            v
+        }
         Err(e) => json!({"answer": null, "error": {"kind": "error", "message": e}}),
     };
     let _ = std::fs::write(result_file(app, id), v.to_string());
@@ -191,6 +195,7 @@ pub async fn start(app: &Arc<App>, job: &str, a: AskArgs, by: Option<crate::serv
         attachments: a.attachments,
         schema: a.schema,
         notify: Some(false),
+        own: a.own,
         ..Default::default()
     };
     match start_task(app, NewTask { args, caller: by, resume_session: a.session, id: Some(id.clone()), ..Default::default() }).await {

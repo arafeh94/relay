@@ -93,6 +93,7 @@ fn expired(app: &App, now: DateTime<Utc>, keep: Duration) -> usize {
             let _ = app.db.task_delete(&r.id);
             let _ = app.db.team_delete(&r.id);
             let _ = std::fs::remove_dir_all(app.paths.task_dir(&r.id));
+            crate::brought::forget(app, &r.id);
             gone += 1;
         }
     }

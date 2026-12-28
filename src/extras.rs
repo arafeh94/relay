@@ -156,6 +156,11 @@ impl RelayServer {
             }
         }
         crate::tools::parse_mode(a.task.mode.as_deref())?;
+        a.task.own.check(caller(&parts).as_ref())?;
+        // They would lie in relay.db, keys and all, until long after the key is any good.
+        if a.task.own.mcp_servers.as_ref().is_some_and(|s| !s.is_empty()) {
+            return Err("a schedule can't bring `mcp_servers`: their keys would have to be kept".into());
+        }
         crate::tools::Attachment::paths(a.task.attachments.as_deref().unwrap_or_default())?;
         let id = format!("s{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let args = serde_json::to_string(&serde_json::to_value(TaskArgsSer::from(&a.task)).unwrap()).unwrap();
@@ -235,6 +240,8 @@ struct TaskArgsSer {
     schema: Option<Value>,
     auto_compact: Option<bool>,
     notify: Option<bool>,
+    #[serde(flatten)]
+    own: crate::brought::Own,
 }
 
 impl From<&RunTaskArgs> for TaskArgsSer {
@@ -251,6 +258,7 @@ impl From<&RunTaskArgs> for TaskArgsSer {
             schema: a.schema.clone(),
             auto_compact: a.auto_compact,
             notify: a.notify,
+            own: a.own.clone(),
         }
     }
 }
