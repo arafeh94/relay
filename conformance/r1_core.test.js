@@ -339,6 +339,7 @@ test('starter_files_parse', async (t) => {
   assert.ok(Object.hasOwn(v.routes, 'quick'), j(v.routes));
   const routes = fs.readFileSync(path.join(home, 'routes.toml'), 'utf8');
   assert.match(routes, /\[route\.quick\]/);
+  assert.match(routes, /\[route\.apps\]/);
   assert.ok(fs.existsSync(path.join(home, 'stdio.key')), 'serve writes the stdio key');
 });
 

@@ -5,5 +5,9 @@ chain = ["opencode:opencode/*-free", "ori:*:free", "claude:claude-haiku-5-5"]
 [route.code]
 chain = ["claude:claude-opus-5-5", "claude:claude-sonnet-5-5", "deepcode"]
 
+# The model that answers apps. Change it with `relay apps`, or /apps in the chat screen.
+[route.apps]
+chain = ["claude:claude-haiku-5-5"]
+
 [route.cheap]
 chain = ["opencode", "deepcode"]

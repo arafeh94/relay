@@ -216,6 +216,19 @@ other tool or mode, no `/events` or `/admin`, and no attachment by `path`, which
 attaches a picture as data: `{"data": "<base64>", "media_type": "image/png"}` (png, jpeg, gif or webp; at most 5, 5 MB
 each and 10 MB together). Any key can send pictures so, in every mode of a plain `ask`.
 
+## The model for apps
+
+Apps that use the My Apps SDK on Windows ask with the route `apps` in mode `answer`. You choose who answers them:
+
+```
+relay apps                            # shows the model and a numbered list, and takes a number
+relay apps claude:claude-haiku-5-5    # sets it, also without a terminal
+```
+
+`/apps` in the chat screen does the same. Only models of providers with the mode `answer` can be chosen. It is the chain of
+`[route.apps]` in `routes.toml`: nothing else in that file changes, and the next question goes to the new model. `relay install`
+adds the route when it is missing.
+
 ## Carrying on an ask
 
 An `ask` result has the `session` it ran in. Pass it back as `session`, with the same `provider` and `cwd`, and the
@@ -395,7 +408,7 @@ relay --version                       # "relay 0.2.0 (rust)"
 Every conversation is a Relay task (a real provider session) in its own folder, listed in a sidebar: click one
 (or `alt+↑/↓`) to switch. Each shows its folder's git branch, ahead/behind and changed files; `/git` (`ctrl+g`)
 opens branches, changes with diffs, log and worktrees. `ctrl+n` starts a session in another folder (or in a new git
-worktree), or resumes one started in a terminal. `/provider` picks provider and model, `/tasks` lists every task,
+worktree), or resumes one started in a terminal. `/provider` picks provider and model, `/apps` the model that answers apps, `/tasks` lists every task,
 `/help` the rest. Answers stream in, tool steps show one line each, permission questions are answered in place,
 `esc esc` stops a turn, and leaving (`ctrl+c` twice) keeps sessions running in Relay.
 
@@ -405,6 +418,7 @@ with the install's own key; add `--json` to any of them for the tool's raw JSON.
 
 ```
 relay providers                       relay models [provider] [--refresh]
+relay apps [provider:model]           # the model that answers apps
 relay ask "question" [-p provider] [-m model] [-r route] [--here | --cwd dir]   # answer streams in
 relay run "task" [-p ..] [--cwd dir] [--isolate] [-f]                          # background task (this folder)
 relay tasks [--state running]         relay status|result|log|cancel <task>    # result --wait 600, log -f

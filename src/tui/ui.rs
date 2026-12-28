@@ -650,20 +650,25 @@ fn help(f: &mut Frame, r: Rect) {
 }
 
 fn provider(f: &mut Frame, app: &App, v: &ProviderView, r: Rect) {
-    let n = app.providers.len() as u16;
+    let shown: Vec<_> = app.providers.iter().enumerate().filter(|(_, p)| v.lists(p)).collect();
+    let n = shown.len() as u16;
     let inner = boxed(f, r, n + 11);
     let w = inner.width as usize;
-    f.render_widget(Paragraph::new(Span::styled("Provider and model", bold(TEXT))), Rect { height: 1, ..inner });
-    f.render_widget(Paragraph::new(Span::styled("Who answers in new sessions (and in this one while it's new).", fg(MUTED))), Rect { y: inner.y + 1, height: 1, ..inner });
+    let (title, about) = match &v.apps {
+        None => ("Provider and model", "Who answers in new sessions (and in this one while it's new)."),
+        Some(_) => ("Model for apps", "Who answers apps on this PC that ask through Relay."),
+    };
+    f.render_widget(Paragraph::new(Span::styled(title, bold(TEXT))), Rect { height: 1, ..inner });
+    f.render_widget(Paragraph::new(Span::styled(about, fg(MUTED))), Rect { y: inner.y + 1, height: 1, ..inner });
     let nw = app.providers.iter().map(|p| width(&p.name)).max().unwrap_or(8).min(24) + 2;
-    for (i, p) in app.providers.iter().enumerate() {
+    for (row, (i, p)) in shown.into_iter().enumerate() {
         let sel = i == v.sel;
         let c = if p.ready { TEXT } else { DIM };
         let desc_w = w.saturating_sub(nw + 2 + 26 + 14).max(10);
         row_line(
             f,
             inner,
-            inner.y + 3 + i as u16,
+            inner.y + 3 + row as u16,
             sel,
             vec![
                 Span::styled(pad(&p.name, nw), if sel { bold(ACCENT) } else { fg(c) }),

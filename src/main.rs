@@ -55,6 +55,11 @@ enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
+    /// The model that answers apps (the My Apps SDK): shows it and lets you pick another
+    Apps {
+        /// provider:model to change it to, without asking
+        model: Option<String>,
+    },
     /// One-shot question; the answer streams in (prompt from stdin if omitted)
     Ask {
         prompt: Vec<String>,
@@ -389,6 +394,9 @@ async fn main() -> Result<()> {
             for line in relay::install::add_answer(&paths) {
                 println!("{line}");
             }
+            if let Some(line) = relay::apps::add_route(&paths) {
+                println!("{line}");
+            }
             let exe = relay::install::install_bins(&paths)?;
             println!("binaries: {} (command: {})", exe.parent().unwrap().display(), relay::install::relay_cmd_path(&paths).display());
             match relay::userpath::add(exe.parent().unwrap()) {
@@ -508,6 +516,7 @@ fn is_client(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Providers
             | Cmd::Models { .. }
+            | Cmd::Apps { .. }
             | Cmd::Ask { .. }
             | Cmd::Run { .. }
             | Cmd::Tasks { .. }
@@ -532,6 +541,7 @@ async fn client_cmd(cmd: Cmd, paths: &Paths, json: bool) -> Result<()> {
         Cmd::Models { provider, refresh } => {
             cl::print(&c.call("models", j!({"provider": provider, "refresh": if refresh { Some(true) } else { None }})).await?, json, cl::fmt_models)
         }
+        Cmd::Apps { model } => relay::apps::command(&c, paths, model, json).await,
         Cmd::Ask { prompt, target, cwd, here: h } => {
             let cwd = if h { Some(here()) } else { cwd };
             cl::ask(&c, prompt_from(prompt)?, target.target(), cwd, json).await

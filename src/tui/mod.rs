@@ -141,6 +141,8 @@ pub struct Provider {
     pub sessions: bool,
     /// Takes slash commands (/clear, /compact ...) in a session.
     pub slash: bool,
+    /// Can answer apps: it has the answer-only mode.
+    pub answers: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -188,6 +190,15 @@ pub struct ProviderView {
     pub sel: usize,
     pub model: usize,
     pub test: Option<String>,
+    /// Picks the model that answers apps instead of the session's: what `[route.apps]` has now.
+    pub apps: Option<String>,
+}
+
+impl ProviderView {
+    /// Is this provider in the list?
+    pub fn lists(&self, p: &Provider) -> bool {
+        self.apps.is_none() || p.answers
+    }
 }
 
 pub struct TasksView {
@@ -215,6 +226,7 @@ pub const COMMANDS: &[Cmd] = &[
     Cmd { name: "/compact", about: "Sent to the session's CLI: compact the conversation" },
     Cmd { name: "/new", about: "New session (folder, provider, model) or resume one" },
     Cmd { name: "/provider", about: "Switch provider or model" },
+    Cmd { name: "/apps", about: "Switch the model that answers apps" },
     Cmd { name: "/git", about: "Branches, changes, log and worktrees of this folder" },
     Cmd { name: "/tasks", about: "Every task: status, log, cancel" },
     Cmd { name: "/run", about: "Start another session in this folder with this prompt" },
@@ -512,6 +524,7 @@ pub fn parse_providers(v: &Value) -> (Vec<Provider>, Vec<String>) {
                 state: state.into(),
                 sessions: p["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "sessions")),
                 slash: p["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "slash")),
+                answers: p["features"].as_array().is_some_and(|f| f.iter().any(|x| x == "answer")),
             }
         })
         .collect();
@@ -902,7 +915,12 @@ impl App {
                 // An open list keeps its row: one may have come or gone above it.
                 let at = |sel: usize| self.providers.get(sel).and_then(|p| ps.iter().position(|n| n.name == p.name)).unwrap_or(0);
                 match &mut self.overlay {
-                    Overlay::Provider(v) => v.sel = at(v.sel),
+                    Overlay::Provider(v) => {
+                        v.sel = at(v.sel);
+                        if !ps.get(v.sel).is_some_and(|p| v.lists(p)) {
+                            v.sel = ps.iter().position(|p| v.lists(p)).unwrap_or(usize::MAX);
+                        }
+                    }
                     Overlay::New(n) => n.provider = at(n.provider),
                     _ => {}
                 }
@@ -1234,8 +1252,32 @@ impl App {
     fn open_provider(&mut self) {
         let cur = self.shown_provider(self.session()).0;
         let sel = self.providers.iter().position(|p| p.name == cur).unwrap_or(0);
-        self.overlay = Overlay::Provider(ProviderView { sel, model: 0, test: None });
+        self.overlay = Overlay::Provider(ProviderView { sel, model: 0, test: None, apps: None });
         self.load_models_for_sel();
+    }
+
+    /// The same list for the model that answers apps, with the providers that can.
+    fn open_apps(&mut self) {
+        let Some(home) = self.client.home.clone() else { return self.error("only on the PC where Relay runs") };
+        let now = match crate::apps::current(&home) {
+            Ok(c) => c.into_iter().next().unwrap_or_default(),
+            Err(e) => return self.error(err_text(e)),
+        };
+        let name = now.split(':').next().unwrap_or("");
+        let Some(sel) = self.providers.iter().position(|p| p.answers && p.name == name).or_else(|| self.providers.iter().position(|p| p.answers)) else {
+            return self.error("no provider here can answer apps");
+        };
+        self.overlay = Overlay::Provider(ProviderView { sel, model: 0, test: None, apps: Some(now) });
+        self.load_models_for_sel();
+        self.refresh_models();
+    }
+
+    fn set_apps(&mut self, provider: String, model: Option<String>) {
+        let (Some(home), Some(model)) = (self.client.home.clone(), model) else { return self.error("its models aren't here yet, nothing was changed") };
+        match crate::apps::set(&home, &provider, &model) {
+            Ok(()) => self.info(format!("apps are answered by {provider} · {model}")),
+            Err(e) => self.error(err_text(e)),
+        }
     }
 
     /// Asks Relay again for the providers and every model, also of CLIs installed meanwhile: the list on screen changes
@@ -1283,7 +1325,9 @@ impl App {
         match &mut self.overlay {
             Overlay::Provider(v) => {
                 if let Some(p) = self.providers.get(v.sel) {
-                    v.model = pick(p, self.models.get(&p.name).map(Vec::as_slice).unwrap_or(&[]));
+                    let models = self.models.get(&p.name).map(Vec::as_slice).unwrap_or(&[]);
+                    let now = v.apps.as_ref().and_then(|a| models.iter().position(|m| *a == crate::apps::entry(&p.name, m)));
+                    v.model = now.unwrap_or_else(|| pick(p, models));
                 }
             }
             Overlay::New(n) => {
@@ -1459,6 +1503,7 @@ impl App {
                 self.open_provider();
                 self.refresh_models();
             }
+            "/apps" => self.open_apps(),
             "/git" => self.open_git(false),
             "/tasks" => self.open_tasks(),
             "/help" => self.overlay = Overlay::Help,
@@ -1777,16 +1822,17 @@ impl App {
             Overlay::None => {}
             Overlay::Help => close = true,
             Overlay::Provider(v) => {
-                let n = self.providers.len().max(1);
+                let shown: Vec<usize> = (0..self.providers.len()).filter(|i| v.lists(&self.providers[*i])).collect();
+                let step = |by: usize| shown.get((shown.iter().position(|i| *i == v.sel).unwrap_or(0) + by) % shown.len().max(1)).copied().unwrap_or(0);
                 match code {
                     KeyCode::Esc => close = true,
                     KeyCode::Up => {
-                        v.sel = (v.sel + n - 1) % n;
+                        v.sel = step(shown.len().max(1) - 1);
                         v.test = None;
                         after = Some(Box::new(|a| a.load_models_for_sel()));
                     }
                     KeyCode::Down => {
-                        v.sel = (v.sel + 1) % n;
+                        v.sel = step(1);
                         v.test = None;
                         after = Some(Box::new(|a| a.load_models_for_sel()));
                     }
@@ -1806,6 +1852,13 @@ impl App {
                                 };
                                 let _ = tx.send(msg);
                             });
+                        }
+                    }
+                    KeyCode::Enter if v.apps.is_some() => {
+                        if let Some(p) = self.providers.get(v.sel) {
+                            let (name, model) = (p.name.clone(), self.models.get(&p.name).and_then(|m| m.get(v.model).cloned()));
+                            after = Some(Box::new(move |a: &mut App| a.set_apps(name, model)));
+                            close = true;
                         }
                     }
                     KeyCode::Enter => {
@@ -2462,10 +2515,29 @@ mod tests {
         let s = shot("needs input", &mut app);
         assert!(s.contains("? Allow Bash: npm test?") && s.contains("y allow"), "{s}");
         app.selected = 2;
-        app.overlay = Overlay::Provider(ProviderView { sel: 0, model: 1, test: None });
+        app.overlay = Overlay::Provider(ProviderView { sel: 0, model: 1, test: None, apps: None });
         app.models.insert("claude".into(), vec!["claude-fable-5-2".into(), "claude-sonnet-5-5".into(), "claude-opus-5-5".into()]);
         let s = shot("provider", &mut app);
         assert!(s.contains("Provider and model") && s.contains("● claude-sonnet-5-5"), "{s}");
+        // the same list for apps, with only those that can answer them
+        let count = app.providers.len();
+        assert!(count > 1);
+        (0..count).for_each(|i| app.providers[i].answers = i == 0);
+        app.overlay = Overlay::Provider(ProviderView { sel: 0, model: 0, test: None, apps: Some("claude:claude-opus-5-5".into()) });
+        app.align_model();
+        let s = shot("apps", &mut app);
+        assert!(s.contains("Model for apps") && s.contains("● claude-opus-5-5"), "{s}");
+        assert!(!s.contains(&app.providers[1].description), "{s}");
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(&app.overlay, Overlay::Provider(v) if v.sel == 0), "nothing else to go to");
+        let home = Paths::at(std::env::temp_dir().join(format!("relay-tui-apps-{}", uuid::Uuid::new_v4())));
+        home.ensure().unwrap();
+        std::sync::Arc::get_mut(&mut app.client).unwrap().home = Some(home.clone());
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(crate::apps::current(&home).unwrap(), ["claude:claude-sonnet-5-5"]);
+        assert!(matches!(app.overlay, Overlay::None));
+        let _ = std::fs::remove_dir_all(&home.root);
         app.overlay = Overlay::Git(GitView {
             cwd: "C:\\Users\\A\\relay".into(),
             tab: GitTab::Branches,
@@ -2499,7 +2571,8 @@ mod tests {
         let overlays: Vec<fn(&mut App)> = vec![
             |a| a.overlay = Overlay::None,
             |a| a.overlay = Overlay::Help,
-            |a| a.overlay = Overlay::Provider(ProviderView { sel: 0, model: 0, test: Some("testing".into()) }),
+            |a| a.overlay = Overlay::Provider(ProviderView { sel: 0, model: 0, test: Some("testing".into()), apps: None }),
+            |a| a.overlay = Overlay::Provider(ProviderView { sel: 0, model: 0, test: None, apps: Some(String::new()) }),
             |a| a.overlay = Overlay::Tasks(TasksView { rows: vec![json!({"task_id": "t1", "state": "running", "prompt": "x"})], sel: 0, tail: vec!["a".into()] }),
             |a| a.overlay = Overlay::Git(GitView { cwd: "C:\\x".into(), tab: GitTab::Changes, sel: 0, detail: None, diff: Some(("f".into(), vec!["+a".into()], 0)), new_branch: None }),
             |a| a.overlay = Overlay::Git(GitView { cwd: "C:\\x".into(), tab: GitTab::Log, sel: 0, detail: Some(git::Detail::default()), diff: None, new_branch: Some("b".into()) }),

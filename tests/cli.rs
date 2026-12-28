@@ -68,3 +68,51 @@ async fn ask_run_continue_tasks() {
     let o = relay(&h, &["status", "nope"]).await;
     assert!(!o.ok && o.stderr.starts_with("relay: "), "{}", o.stderr);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_changes_who_answers_apps() {
+    let safe = |n: &str| {
+        let more = format!("[answer]\nrun = ['{}', \"--format\", \"jsonl\", \"--stdin-jsonl\", \"--mode\", \"answer\"]\n", fake());
+        json_provider(n, &[], &more).replacen("[models]\n", "[models]\nstatic = [\"m1\", \"m2\"]\n", 1)
+    };
+    let routes = "# mine\r\n[route.main] # first\r\nchain = [\"plain\"]\r\n";
+    let h = H::start(&[("safe", safe("safe")), ("plain", json_provider("plain", &[], ""))], routes).await;
+    wire(&h);
+    let file = h.app.paths.routes_toml();
+    let text = || std::fs::read_to_string(&file).unwrap();
+
+    let o = relay(&h, &["apps"]).await;
+    assert!(o.ok && o.stdout.starts_with("Apps have no model yet") && o.stdout.contains("  safe:m1\n") && !o.stdout.contains("plain"), "{}{}", o.stdout, o.stderr);
+    assert_eq!(text(), routes, "looking changes nothing");
+
+    let asked = async |h: &H| h.call("ask", serde_json::json!({"prompt": "ARGS", "route": "apps", "mode": "answer"})).await.1;
+    for m in ["m2", "m1"] {
+        let o = relay(&h, &["apps", &format!("safe:{m}")]).await;
+        assert!(o.ok && o.stdout.contains(&format!("safe:{m}")), "{}{}", o.stdout, o.stderr);
+        assert!(text().starts_with(routes), "{}", text());
+        let v = asked(&h).await;
+        assert!(v["model"] == m && v["provider"] == "safe" && v["mode"] == "answer", "the next question, without a restart: {v}");
+    }
+    let o = relay(&h, &["apps"]).await;
+    assert!(o.stdout.contains("safe:m1  (now)"), "{}", o.stdout);
+    let o = relay(&h, &["--json", "apps", "safe:m2"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert!(v["chain"][0] == "safe:m2" && v["changed"] == true && v["models"].as_array().unwrap().iter().any(|m| m["model"] == "m1"), "{v}");
+
+    let before = text();
+    for (bad, why) in [("safe:nope", "has no model 'nope'"), ("nobody:m1", "no provider 'nobody'"), ("plain:m1", "no answer-only mode"), ("safe", "give provider:model"), ("safe:", "give provider:model"), ("safe:*", "has no model"), ("2", "give provider:model")] {
+        let o = relay(&h, &["apps", bad]).await;
+        assert!(!o.ok && o.stderr.starts_with("relay: ") && o.stderr.contains(why), "{bad}: {}{}", o.stdout, o.stderr);
+        assert_eq!(text(), before, "{bad}");
+    }
+    // Two at once: one of them, whole.
+    let (a, b) = tokio::join!(relay(&h, &["apps", "safe:m1"]), relay(&h, &["apps", "safe:m2"]));
+    assert!(a.ok && b.ok && text().starts_with(routes) && text().matches("[route.apps]").count() == 1, "{}", text());
+
+    std::fs::write(&file, "[route.apps\n").unwrap();
+    let o = relay(&h, &["apps", "safe:m1"]).await;
+    assert!(!o.ok && o.stderr.contains("is broken") && text() == "[route.apps\n", "{}", o.stderr);
+    std::fs::remove_file(&file).unwrap();
+    let o = relay(&h, &["apps", "safe:m1"]).await;
+    assert!(o.ok && text().contains("[route.quick]") && asked(&h).await["model"] == "m1", "{}{}", o.stdout, o.stderr);
+}
