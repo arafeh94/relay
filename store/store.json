@@ -1,0 +1,18 @@
+{
+  "package": "com.arafeh.relay",
+  "name": "Relay",
+  "tagline": "One place for the AI tools on your PC",
+  "description": "Relay runs the AI command-line tools you already use, such as Claude Code and Codex, for your other apps and for you. Ask questions, start tasks and follow them in one screen. It uses the sign-ins you have, starts with Windows and works in the background. Your settings stay when you update or remove it.",
+  "category": "Tools",
+  "color": "#2F3A56",
+  "windows": {
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File setup/build.ps1",
+    "install": "setup",
+    "exe": "setup/out/RelaySetup.exe",
+    "path": "LocalAppData/Relay/app/Relay.exe",
+    "arguments": "/silent",
+    "uninstall": "Relay",
+    "version": "0.4.0",
+    "minOs": 18362
+  }
+}
