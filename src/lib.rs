@@ -8,6 +8,7 @@ pub mod brought;
 pub mod changes;
 pub mod cleanup;
 pub mod client;
+pub mod commands;
 pub mod copies;
 pub mod db;
 pub mod events;

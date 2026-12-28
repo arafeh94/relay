@@ -226,7 +226,7 @@ pub struct FollowArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StopAgentArgs {
-    /// The agent's id, as the ask's events have it.
+    /// The agent's (or the command's) id, as the ask's events have it.
     pub agent: String,
 }
 
@@ -237,7 +237,7 @@ pub struct AgentStop {
     task: String,
 }
 
-/// The agents of one ask that can be stopped, known to `stop_agent` while they run; gone with the ask.
+/// The agents and commands of one ask that can be stopped, known to `stop_agent` while they run; gone with the ask.
 pub struct Stops {
     app: Arc<App>,
     by: Option<String>,
@@ -258,7 +258,7 @@ impl Stops {
     pub fn on_agent(&self, event: &str) {
         let Ok(ev) = serde_json::from_str::<Value>(event) else { return };
         // One of the ask's team is a task of its own, stopped as that.
-        let Some(id) = ev["agent"].as_str().filter(|id| !crate::named::is_ask(id)) else { return };
+        let Some(id) = ev["agent"].as_str().or(ev["command"].as_str()).filter(|id| !crate::named::is_ask(id)) else { return };
         if let Some(task) = ev["stop"].as_str() {
             self.ids.lock().unwrap().push(id.into());
             self.app.agent_stops.lock().unwrap().insert(id.into(), AgentStop { by: self.by.clone(), lines: self.lines.clone(), task: task.into() });
@@ -341,7 +341,7 @@ impl Progress {
                 "text" => return count.push(text),
                 "step" if events => format!("\u{1e}{text}"),
                 "step" | "agent-step" if !events => format!("\u{1e}{}", run::plain_step(text)),
-                "agent" if events => format!("\u{1d}{text}"),
+                "agent" | "command" if events => format!("\u{1d}{text}"),
                 "said" | "session" | "job" if events => format!("\u{1d}{}", json!({stream: text})),
                 _ => return,
             };
@@ -670,7 +670,7 @@ impl RelayServer {
                 let live = run::Live { lines: events.then(|| stops.lines()), ..live };
                 let (tell, done) = (p.tell, p.done);
                 let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
-                    if stream == "agent" && events {
+                    if matches!(stream, "agent" | "command") && events {
                         stops.on_agent(text);
                     }
                     tell(stream, text)
@@ -699,14 +699,14 @@ impl RelayServer {
         self.follow_job(&a.job, progress, ctx.ct.clone(), wanted).await
     }
 
-    #[tool(description = "Stop one agent of an `ask` that is running, by the `agent` id its events gave (`events: true`). Only those whose start came with `stop`; the other agents and the answer go on.")]
+    #[tool(description = "Stop one agent, or one shell command, of an `ask` that is running, by the `agent` or `command` id its events gave (`events: true`). Only those whose start came with `stop`; the rest and the answer go on.")]
     async fn stop_agent(&self, Parameters(a): Parameters<StopAgentArgs>, Extension(parts): Extension<Parts>) -> Result<String, String> {
         let by = caller(&parts).map(|c| c.name);
         if crate::named::is_ask(&a.agent) {
             return if crate::named::stop(&self.app, &a.agent, by.as_deref()) { to_json(json!({"stopping": a.agent})) } else { Err("no such agent is running".into()) };
         }
         let line = self.app.agent_stops.lock().unwrap().get(&a.agent).filter(|s| s.by == by).map(|s| (s.lines.clone(), s.task.clone()));
-        let (lines, task) = line.ok_or("no such agent is running, or it can't be stopped on its own")?;
+        let (lines, task) = line.ok_or("no such agent or command is running, or it can't be stopped on its own")?;
         lines.send(crate::agents::stop_line(&task)).map_err(|_| "its answer is already ending".to_string())?;
         to_json(json!({"stopping": a.agent}))
     }

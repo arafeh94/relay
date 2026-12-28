@@ -240,6 +240,7 @@ struct OutState {
     holding: bool,
     structured: Option<Value>,
     agents: crate::agents::Agents,
+    commands: crate::commands::Commands,
     /// In mode "answer": the CLI may have no tools, and says so before anything it writes counts.
     only_answers: bool,
     /// It said so, or it is one that was checked for it.
@@ -287,6 +288,7 @@ impl OutState {
             held: String::new(),
             holding: false,
             agents: Default::default(),
+            commands: Default::default(),
             only_answers: p.only_answers,
             unarmed: p.only_answers && p.answer.as_ref().is_some_and(|a| !a.events.is_empty()),
             events: p.answer.as_ref().map(|a| fieldpath::specs(&a.events)).unwrap_or_default(),
@@ -667,7 +669,7 @@ impl Parser {
 
     /// Feed one stdout line (with or without its newline). Returns true on the
     /// `done` event. `log`/`on_session` may be None (e.g. replaying old output).
-    /// Its CLI takes a line that stops one of its agents.
+    /// Its CLI takes a line that stops one of its agents, or one command.
     pub fn can_stop_agents(&mut self, yes: bool) {
         self.st.agents.stoppable = yes;
     }
@@ -711,6 +713,10 @@ impl Parser {
                         }
                         for a in self.st.agents.on_event(&ev) {
                             emit("agent", &a.to_string());
+                        }
+                        let stoppable = self.st.agents.stoppable;
+                        if let Some(c) = self.st.commands.on_event(&ev, self.st.session_id.as_deref(), stoppable) {
+                            emit("command", &c.to_string());
                         }
                         return done;
                     }

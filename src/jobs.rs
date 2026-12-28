@@ -43,7 +43,7 @@ fn work_file(app: &App, id: &str) -> PathBuf {
     app.paths.task_dir(id).join("work.jsonl")
 }
 
-/// One thing that happened in a task: "text" it wrote, a "step" it took, "agent" news, what it "said", its "session",
+/// One thing that happened in a task: "text" it wrote, a "step" it took, "agent" and "command" news, what it "said", its "session",
 /// a new "turn". A line each, as `[kind, text]`.
 pub fn note(app: &App, id: &str, kind: &str, text: &str) {
     let _g = LOG.lock().unwrap_or_else(|e| e.into_inner());

@@ -302,6 +302,17 @@ fn main() {
             out(json!({"type": "system", "subtype": "task_notification", "tool_use_id": "t7", "task_id": "bg7", "status": "stopped", "summary": "Hang"}));
         }
     }
+    // A command that waits for input that never comes, until the client stops it.
+    if prompt.contains("STUCK_COMMAND") && stdin_lines.is_some() {
+        out(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "msg-c", "content": [{"type": "tool_use", "id": "c8", "name": "Bash", "input": {"command": "cat > /dev/null"}}]}}));
+        out(json!({"type": "system", "subtype": "task_started", "task_type": "local_bash", "task_id": "bg8", "tool_use_id": "c8", "description": "Wait"}));
+        let stdin = std::io::stdin();
+        if let Some(Ok(l)) = stdin.lock().lines().next() {
+            let v: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
+            answer = format!("{} {}", v["request"]["subtype"].as_str().unwrap_or("?"), v["request"]["task_id"].as_str().unwrap_or("?"));
+            out(json!({"type": "system", "subtype": "task_notification", "tool_use_id": "c8", "task_id": "bg8", "status": "stopped"}));
+        }
+    }
     if tool {
         out(json!({"type": "assistant", "session_id": session, "message": {"id": "msg-1", "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "a.txt"}}], "usage": {"input_tokens": 5, "cache_read_input_tokens": 100}}}));
     }

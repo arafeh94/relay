@@ -691,16 +691,16 @@ fn task_control(app: &Arc<App>, task: &str, p: &Provider, live: &Arc<Live>, dir:
     let step = crate::named::follow(app, task);
     let work = app.clone();
     let id = task.to_string();
-    // The agents its CLI starts itself can be stopped one by one.
+    // The agents its CLI starts itself, and its commands, can be stopped one by one.
     let caller = app.db.task_get(task).ok().flatten().and_then(|r| r.caller);
-    let stops = (crate::named::is_ask(task) && crate::named::team_of(app, task).is_none()).then(|| crate::tools::Stops::new(app, caller));
+    let stops = crate::named::is_ask(task).then(|| crate::tools::Stops::new(app, caller));
     let lines = stops.as_ref().map(|s| s.lines());
     let log: run::LogSink = Arc::new(move |stream: &str, text: &str| {
         let text = redact(text);
-        if matches!(stream, "text" | "step" | "agent-step" | "agent" | "said") {
+        if matches!(stream, "text" | "step" | "agent-step" | "agent" | "said") || (stream == "command" && stops.is_some()) {
             crate::jobs::note(&work, &id, stream, &text);
         }
-        if let ("agent", Some(s)) = (stream, &stops) {
+        if let ("agent" | "command", Some(s)) = (stream, &stops) {
             s.on_agent(&text);
         }
         let out = match stream {

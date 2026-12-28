@@ -318,7 +318,9 @@ Pass `events: true` too for what happens around the text: messages marked with a
 `{"session"}` comes as soon as the session is known (carry it on even after a cancel), `{"said"}` is a sentence the model
 writes while it works, and `{"agent": id, ...}` follows each agent: `state` "running" with its `title`, each `step`, then
 `state` "done", "failed" or "stopped" with its `report`, `ms` and `tokens` (a
-report may follow in a message of its own). A step that says what it's for has that first, then U+001F and what it runs:
+report may follow in a message of its own). `{"command": id, ...}` follows a shell command of the model's own once it
+runs for a few seconds: `state` "running" with its `step` (the words of the step it is), `stop` and `log` (the file its
+output goes to meanwhile, or null), then "done", "failed" or "stopped". A step that says what it's for has that first, then U+001F and what it runs:
 `Check the Dockerfile\u001fRunning git log -1`.
 
 `btw: "<session>"` (with its `provider` and `cwd`) asks a side question: it is answered from a copy of that session, even
@@ -362,8 +364,9 @@ for the others the call runs without, and the result's `agents` is null.
 Claude Code, Ori and Codex keep to the limit themselves. OpenCode and Antigravity have no setting for it, so say it in
 the prompt too. DeepCode and plain Ollama models have no agents.
 
-`stop_agent` stops one agent of a running `ask` by the id in its events (Rust runtime); the other agents and the answer
-go on. It works for agents whose start event has `stop`: those of Claude Code and the CLIs that speak as it does.
+`stop_agent` stops one agent, or one shell command, of a running `ask` by the id in its events (Rust runtime); the rest
+and the answer go on, and the model hears that its command was stopped. It works for those whose start event has `stop`:
+those of Claude Code and the CLIs that speak as it does.
 
 ### Named agents
 
