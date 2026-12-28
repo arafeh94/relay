@@ -38,6 +38,7 @@ struct Setup {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).map(|a| a.trim_start_matches(['/', '-']).to_lowercase()).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
+    win::keep_pipes();
     let s = Setup::new(has("headless"));
     let quiet = has("silent") || s.headless;
     let r = if has("finish") {

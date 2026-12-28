@@ -188,6 +188,17 @@ pub fn ask_yes(text: &str) -> bool {
     unsafe { MessageBoxW(None, &HSTRING::from(text), windows::core::w!("Relay"), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES }
 }
 
+/// Relay's service, which this starts, would else hold the pipes this program got: whoever reads them to the end would wait for ever.
+pub fn keep_pipes() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation};
+    for h in [std::io::stdin().as_raw_handle(), std::io::stdout().as_raw_handle(), std::io::stderr().as_raw_handle()] {
+        if !h.is_null() {
+            let _ = unsafe { SetHandleInformation(HANDLE(h), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) };
+        }
+    }
+}
+
 /// The right to change Relay's files. Given back when dropped: a message that waits for a click must not keep it.
 pub struct Alone(Option<windows::Win32::Foundation::HANDLE>);
 
