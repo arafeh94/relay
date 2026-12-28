@@ -1,0 +1,49 @@
+# --standalone: a private OpenCode server that reads OPENCODE_CONFIG_CONTENT below
+# (the shared background service would ignore it).
+# Template: OpenCode agent on this PC, model served by Ollama (OpenAI-compatible API).
+name    = "opencode-ollama"
+description = "OpenCode agent with an Ollama model"
+run     = ["opencode", "run", "--standalone", "--format", "json"]
+prompt  = "stdin"
+# endpoint = "http://127.0.0.1:11434"
+timeout_s   = 3600
+concurrency = 1
+
+[env]
+OPENCODE_CONFIG_CONTENT = '{"provider":{"ollama":{"npm":"@ai-sdk/openai-compatible","name":"Ollama","options":{"baseURL":"{endpoint}/v1"},"models":{"{model}":{}}}}}'
+
+[model]
+args = ["-m", "ollama/{model}"]
+
+[models]
+url     = "{endpoint}/api/tags"
+parse   = "json:models[].name"
+exclude = "embed"
+
+[check]
+url = "{endpoint}/api/version"
+timeout_s = 3
+
+[output]
+format     = "jsonl"
+text       = "type=text:part.text"
+text_last  = true
+stream     = "type=text:part.text"
+session    = "sessionID"
+tokens_in  = ["type=step_finish:part.tokens.input", "type=step_finish:part.tokens.cache.read"]
+tokens_out = "type=step_finish:part.tokens.output"
+error      = "type=error"
+error_text = ["type=error:error.message", "type=error:error.data.message"]
+tool       = "type=tool_use"
+
+[permissions]
+max      = "allow"
+readonly = ["--agent", "plan"]
+auto     = ["--auto"]
+allow    = ["--auto"]
+
+[resume]
+args = ["-s", "{session}"]
+
+[context]
+window = 32768

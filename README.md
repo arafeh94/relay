@@ -189,10 +189,6 @@ nothing added to `run` comes along. `providers` lists "answer" among the feature
 route skips it, and nothing falls back to another mode. The CLI has to report, when it starts, that it has no tool and no
 MCP server, as Claude Code does; if it doesn't, Relay stops it and gives no answer (`not_answer_only`).
 
-`relay install` keeps the provider files you have, but adds this section to those from before the mode, as long as they
-still run their CLI the way Relay's own file does. Nothing else in them changes, the file as it was stays next to it
-(`claude.toml.bak-<date>`), and a file with an `[answer]` section is never touched.
-
 Relay reads `attachments` itself and hands over text and pictures, so they work too. `cwd`, `session`, `btw`, `agents`,
 `team`, `questions`, `isolate` and `job` are refused with this mode. The model can still be talked into a wrong or odd
 answer: treat what it writes as text, never as a command.
@@ -215,6 +211,47 @@ benches the provider, no other failure does. An answer that doesn't fit the `sch
 other tool or mode, no `/events` or `/admin`, and no attachment by `path`, which could name any file on this PC. It
 attaches a picture as data: `{"data": "<base64>", "media_type": "image/png"}` (png, jpeg, gif or webp; at most 5, 5 MB
 each and 10 MB together). Any key can send pictures so, in every mode of a plain `ask`.
+
+## What a caller brings
+
+Relay's own provider files know no app. An app that needs its own tools in a request sends them with it, in `ask`,
+`run_task`, `resume_session` or `continue_task`:
+
+```json
+{
+  "prompt": "...",
+  "mcp_servers": {
+    "mine":      {"url": "http://127.0.0.1:5000/mcp", "headers": {"Authorization": "Bearer <key>"},
+                  "modes": ["ask", "auto", "allow"], "allow": true},
+    "mine_read": {"url": "http://127.0.0.1:5000/mcp/read", "headers": {"Authorization": "Bearer <key>"},
+                  "modes": ["readonly"], "allow": ["find", "get"]}
+  },
+  "tools": ["Read", "Grep"],
+  "clean": true,
+  "optional": ["mcp_servers"]
+}
+```
+
+- `mcp_servers`: MCP servers for this run. Only what you send is there; send none, and there are none. `modes`: only when
+  the run really has one of these modes (a provider's `max` can lower the one you asked for); left out: always. `allow`:
+  its tools that run without asking, `true` for all of them; the others go by the mode, so in `readonly` they are refused.
+  `deny`: its tools the model doesn't get. The model sees all of a server's tools in every request: bring small servers.
+- `tools`: only these of the CLI's built-in tools, `[]` for none. It can only take tools away from what the mode has.
+- `clean`: without the user's CLAUDE.md, memory, skills, hooks, plugins and settings. Default false. A sign-in that is in
+  the user's `settings.json` is one of those settings.
+- `optional`: which of the three you can do without. A provider that can't do one that isn't here is passed over in a
+  route, and refuses when you name it: `no_mcp_servers`, `no_tools_limit` or `no_clean_run`.
+
+The result says what the run had: `mcp_servers` (names), `tools` and `clean`. A Relay from before this ignores the fields
+and has none of these keys in its result. `providers` lists "mcp_servers", "tools" and "clean" among the features of those
+that can: `claude`, and the other two that run Claude Code, as the `[caller]` section of their files says.
+
+Servers are reached over `https://`, or `http://` on this PC. One that is started by a command isn't taken: the command
+would run as you in every mode, also in `readonly`. The headers go to the CLI in a file of the run, not on its command
+line, and that file is deleted when the run ends. They are never written to relay.db, a log or a transcript. A task's next
+turn has them again as long as Relay runs; after a restart, `continue_task` needs `mcp_servers` once more (a turn that was
+running goes on with them). A schedule can't bring servers, nor can an agent; the tasks an agent starts keep its `tools`
+and `clean`. Named agents (`team`) get the ask's servers, each for its own mode.
 
 ## The model for apps
 
@@ -379,6 +416,23 @@ other values replace the base's. `{home}` is the user's home folder.
 
 Routes (`routes.toml`) are fallback chains: `provider[:model-glob]`.
 
+### After an update
+
+`relay install` also brings provider files up to date:
+
+- One that is still as some earlier Relay shipped it becomes today's.
+- In one you edited, only what is still Relay's changes. Your values, additions to `run` and comments stay, and the report
+  names what you have differently from today's.
+- One that starts its CLI in another way, or can't be read, is left alone, and the report says so. A file with `extends`
+  isn't touched: it follows the file it builds on. Nor are `relay.toml` and `routes.toml`.
+
+The file as it was stays next to it (`claude.toml.bak-<date>`).
+
+Since this version `claude` runs with `--strict-mcp-config`: your own MCP servers and claude.ai connectors are no longer in
+every request, where they cost tokens and could be used by whoever asks. To have one in all of them, add it to `run`:
+`"--mcp-config", "C:/path/to/mine.json"`. In `readonly` it can run git commands that only read, and it no longer reads your
+settings or gets CLAUDE.md by itself.
+
 ## Tools
 
 | Area | Tools |
@@ -446,6 +500,9 @@ CI ([`ci.yml`](.github/workflows/ci.yml)) runs all of them (but `live_`) on ever
 
 A change to behaviour comes with a test: in `tests/`, and in the [conformance suite](conformance/) when it shows from
 the outside.
+
+Before changing a file in `starters/` that a release has shipped, copy it to `starters/shipped/<that release>/` and name it in
+`src/refresh.rs`: `relay install` knows an unedited file of that release by it.
 
 ## Code signing policy
 

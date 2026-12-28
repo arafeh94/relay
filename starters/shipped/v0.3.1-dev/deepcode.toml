@@ -1,0 +1,47 @@
+# DeepCode: plain text output; model and key come from ~/.deepcode/settings.json.
+name    = "deepcode"
+description = "DeepCode CLI (DeepSeek)"
+run     = ["deepcode", "-x", "-p", "{prompt}", "{args}"]
+prompt  = "arg"
+timeout_s   = 1800
+concurrency = 2
+version = ["deepcode", "--version"]
+
+[model]
+default = "deepseek-flash"
+
+[output]
+format = "text"
+# DeepCode prints no session id; it is the newest session file the run wrote
+# (folders are named <folder name>-<hash>, older ones the full path).
+session_file = "~/.deepcode/projects/*{cwd_name}*/*.jsonl"
+
+# No permission flags: it runs with full access (user's decision: auto = allow).
+[permissions]
+max   = "allow"
+auto  = []
+allow = []
+
+[resume]
+args = ["-r", "{session}"]
+
+[continue]
+args = ["-l"]
+
+[btw]
+args = ["-f", "{session}"]
+
+[limits]
+patterns = ["rate.?limit", "\\b429\\b", "\\b402\\b", "insufficient balance", "quota"]
+
+[sessions]
+source = "files"
+parser = "deepcode-jsonl"
+
+[transcript]
+source = "files"
+parser = "deepcode-jsonl"
+
+[team]
+# DeepCode takes no MCP server for one run: its agents use the `relay team` command in their shell.
+shell = true

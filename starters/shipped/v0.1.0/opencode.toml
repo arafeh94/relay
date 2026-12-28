@@ -1,0 +1,83 @@
+# OpenCode. `run` talks to OpenCode's background service; the prompt goes on stdin.
+name    = "opencode"
+description = "OpenCode (any of its providers; free models first)"
+run     = ["opencode", "run", "--format", "json"]
+prompt  = "stdin"
+timeout_s   = 1800
+concurrency = 1
+version = ["opencode", "--version"]
+
+[model]
+args    = ["-m", "{model}"]
+default = "opencode/deepseek-v4.1-flash-free"
+
+[models]
+run   = ["opencode", "models"]
+parse = "lines"
+free  = "-free$|:free$"
+refresh_h = 6
+
+[output]
+format     = "jsonl"
+text       = "type=text:part.text"
+text_last  = true
+stream     = "type=text:part.text"
+session    = "sessionID"
+tokens_in  = ["type=step_finish:part.tokens.input", "type=step_finish:part.tokens.cache.read",
+              "type=step_finish:part.tokens.cache.write"]
+tokens_out = "type=step_finish:part.tokens.output"
+context    = ["type=step_finish:part.tokens.input", "type=step_finish:part.tokens.cache.read",
+              "type=step_finish:part.tokens.cache.write"]
+error      = "type=error"
+error_text = ["type=error:error.message", "type=error:error.data.message", "type=error:error.name"]
+tool       = "type=tool_use"
+
+# OpenCode has no real auto mode: auto and allow both auto-approve (user's decision).
+# It has no ask flag, so `ask` falls to the stricter read-only plan agent.
+[permissions]
+max      = "allow"
+readonly = ["--agent", "plan"]
+auto     = ["--auto"]
+allow    = ["--auto"]
+
+[resume]
+args = ["-s", "{session}"]
+
+[continue]
+args = ["-c"]
+
+[btw]
+args = ["-s", "{session}", "--fork", "--agent", "plan"]
+
+[steer]
+mode = "queue"
+
+[attach]
+images     = "args"
+image_args = ["-f", "{path}"]
+files      = "inline"
+
+[usage]
+run   = ["opencode", "stats", "--json"]
+parse = "opencode-stats"
+
+[limits]
+patterns = ["rate.?limit", "\\b429\\b", "\\b402\\b", "quota", "free.?limit", "insufficient"]
+reset    = "(?:retry|try again|resets?) (?:after|in|at) ([^.\\n\"]+)"
+
+[sessions]
+source = "command"
+parser = "opencode-cli"
+
+[transcript]
+source = "command"
+parser = "opencode-cli"
+
+[extras]
+run = ["opencode", "mcp", "list"]
+
+[cancel]
+run = ["opencode", "api", "post", "/api/session/{session}/interrupt"]
+
+[context]
+window = 128000

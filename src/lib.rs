@@ -25,6 +25,7 @@ pub mod paths;
 pub mod perms;
 pub mod portowner;
 pub mod provider;
+pub mod refresh;
 pub mod run;
 pub mod secrets;
 pub mod server;

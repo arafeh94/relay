@@ -391,7 +391,7 @@ async fn main() -> Result<()> {
             for line in relay::install::init_data(&paths)? {
                 println!("{line}");
             }
-            for line in relay::install::add_answer(&paths) {
+            for line in relay::refresh::run(&paths) {
                 println!("{line}");
             }
             if let Some(line) = relay::apps::add_route(&paths) {

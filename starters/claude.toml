@@ -1,8 +1,10 @@
 # Claude Code (headless). Prompt and steering go in as stream-json on stdin.
+# `--strict-mcp-config`: none of the user's own MCP servers and connectors. Each costs every request its tools, and lets
+# whoever asks reach what it reaches. An app brings the ones it needs ([caller]).
 name    = "claude"
 description = "Claude Code with your Claude sign-in"
 run     = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-           "--verbose", "--include-partial-messages"]
+           "--verbose", "--include-partial-messages", "--strict-mcp-config"]
 prompt  = "stdin-jsonl"
 timeout_s   = 1800
 concurrency = 4
@@ -31,12 +33,19 @@ error      = "is_error"
 error_text = "type=result:result"
 tool       = "message.content[].type=tool_use"
 
+# The tools are listed because Claude Code's others (worktrees, schedules, notebooks) are no use to a run without a person
+# and cost every request about 20 KB. Skill keeps the user's skills; PowerShell is for a PC without Git Bash. ToolSearch
+# lets the model look up MCP tools when it needs them: without it a task carries all of Relay's own, 37 KB, in every request.
+# readonly: in "default" nobody grants a permission, so the shell runs only what Claude Code knows to only read (git log,
+# git diff). A rule of the user's or the project's own that allows more would open it: `--setting-sources ""` leaves
+# those out, and CLAUDE.md with them, which is why the prompt names it. The short prompt is in place of Claude Code's own.
 [permissions]
 max      = "auto"
-readonly = ["--tools", "Read,Grep,Glob"]
-ask      = ["--permission-mode", "default"]
-auto     = ["--permission-mode", "auto"]
-allow    = ["--permission-mode", "bypassPermissions"]
+readonly = ["--tools", "Read,Grep,Glob,Bash,ToolSearch", "--permission-mode", "default", "--setting-sources", "",
+            "--system-prompt", "You answer one request on a developer's PC. Do exactly what the message asks, in the form it asks for. Look things up with your tools when the answer needs it: files and git in the current folder, and any other tools you were given. A CLAUDE.md or AGENTS.md in the folder has the project's rules: read it when they matter. You can only read: never try to change anything. Be brief and accurate, and never invent facts."]
+ask      = ["--permission-mode", "default", "--tools", "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,TodoWrite,Skill,PowerShell,ToolSearch"]
+auto     = ["--permission-mode", "auto", "--tools", "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,TodoWrite,Skill,PowerShell,ToolSearch"]
+allow    = ["--permission-mode", "bypassPermissions", "--tools", "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch,TodoWrite,Skill,PowerShell,ToolSearch"]
 
 # `ask` with mode "answer": the prompt may hold a stranger's text, so the model gets it and nothing else. A whole command,
 # so nothing added to `run` above comes along. Checked against Claude Code 2.1.358:
@@ -92,12 +101,25 @@ result = "type=result:structured_output"
 [agents]
 # Claude Code's own agents, for an ask that says how many may run at once. It waits for them (none in the background,
 # where `claude -p` would leave them behind), and they start none of their own.
-readonly = ["--tools", "Agent"]
+args     = ["--tools", "Agent"]
 env      = { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = "{agents}", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH = "1", MCP_TOOL_TIMEOUT = "86400000", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT = "86400000" }
 off      = ["--disallowedTools", "Agent"]
 # An ask with a named team (`ask`'s `team`): Claude leads, and gives its agents their parts with Relay's `assign`, which
 # waits for them however long they take.
 team     = ["--mcp-config", "{relay_mcp_config}", "--allowedTools", "mcp__relay__assign,mcp__relay__message,mcp__relay__team"]
+
+# What an app brings with its own request (`mcp_servers`, `tools`, `clean`): see "What a caller brings" in the README.
+# Claude Code takes `--mcp-config` as often as it is given; `{path}` is the file with the caller's servers.
+[caller]
+mcp       = ["--mcp-config", "{path}"]
+allow     = "--allowedTools"
+deny      = "--disallowedTools"
+tools     = "--tools"
+tools_keep = ["ToolSearch"]
+# As `--safe-mode`, but that one drops the servers it is given too.
+clean     = ["--setting-sources", "", "--disable-slash-commands", "--no-chrome"]
+clean_env = { CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1" }
+not_with  = ["--safe-mode"]
 
 [auth]
 run        = ["claude", "auth", "status"]

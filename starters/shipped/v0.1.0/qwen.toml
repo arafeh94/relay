@@ -1,0 +1,64 @@
+# Qwen Code (headless `qwen -p`). Claude-Code-style stream-json out.
+# Written from the Qwen Code 0.29.2 docs and source; not yet run against the real CLI.
+# A second account: extends = "qwen" with [env] QWEN_HOME = "{home}/.qwen-<name>".
+name    = "qwen"
+description = "Qwen Code with a Qwen subscription, ModelStudio plan or API key"
+run     = ["qwen", "--output-format", "stream-json", "--include-partial-messages", "{args}", "--prompt", "{prompt}"]
+prompt  = "arg"
+timeout_s   = 1800
+concurrency = 4
+version = ["qwen", "--version"]
+
+# No default here: Qwen Code picks the one for its sign-in.
+[model]
+args = ["--model", "{model}"]
+
+# Qwen Code has no command that lists models.
+[models]
+static = ["coder-model", "qwen3.8-max", "qwen3.7-max", "qwen3.7-plus", "qwen3-coder-plus", "qwen3-coder-next"]
+
+[output]
+format     = "jsonl"
+done       = "type=result"
+text       = "type=result:result"
+stream     = "event.delta.text"
+session    = "session_id"
+model      = "type=system:model"
+# input_tokens already includes cached tokens: don't add cache_read_input_tokens.
+tokens_in  = "type=result:usage.input_tokens"
+tokens_out = "type=result:usage.output_tokens"
+context    = "type=result:usage.input_tokens"
+error      = "type=result:is_error"
+error_text = "type=result:error.message"
+tool       = "message.content[].type=tool_use"
+
+# Headless Qwen can't ask for approval (and drops shell/edit tools in default
+# and auto modes), so there is no `ask`.
+[permissions]
+max      = "auto"
+readonly = ["--approval-mode", "plan"]
+auto     = ["--approval-mode", "auto-edit"]
+allow    = ["--approval-mode", "yolo"]
+
+[resume]
+args = ["--resume", "{session}"]
+
+[continue]
+args = ["--continue"]
+
+[btw]
+args = ["--resume", "{session}", "--fork-session"]
+
+[schema]
+args   = ["--json-schema", "{schema_json}"]
+result = "type=result:structured_result"
+
+[attach]
+files = "inline"
+
+[limits]
+patterns = ["used up your", "rate limiting", "too many requests", "\\b429\\b", "insufficient_quota", "AllocationQuota", "free tier has been discontinued"]
+reset    = "reset in ([^.\\n\"]+)"
+
+[extras]
+run = ["qwen", "mcp", "list"]

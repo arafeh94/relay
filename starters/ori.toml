@@ -2,7 +2,7 @@
 name    = "ori"
 description = "Claude Code on OpenRouter models via Ori (free models first)"
 run     = ["ori", "claude", "--model", "{model}", "--", "-p", "--input-format", "stream-json",
-           "--output-format", "stream-json", "--verbose", "--include-partial-messages", "{args}"]
+           "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--strict-mcp-config", "{args}"]
 prompt  = "stdin-jsonl"
 timeout_s   = 1800
 concurrency = 2
@@ -90,3 +90,16 @@ compact = "/compact"
 readonly = ["--tools", "Agent"]
 env      = { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = "{agents}", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1", CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH = "1" }
 off      = ["--disallowedTools", "Agent"]
+
+# What an app brings with its own request (`mcp_servers`, `tools`, `clean`): see "What a caller brings" in the README.
+# Claude Code takes `--mcp-config` as often as it is given; `{path}` is the file with the caller's servers.
+[caller]
+mcp       = ["--mcp-config", "{path}"]
+allow     = "--allowedTools"
+deny      = "--disallowedTools"
+tools     = "--tools"
+tools_keep = ["ToolSearch"]
+# As `--safe-mode`, but that one drops the servers it is given too.
+clean     = ["--setting-sources", "", "--disable-slash-commands", "--no-chrome"]
+clean_env = { CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1" }
+not_with  = ["--safe-mode"]
