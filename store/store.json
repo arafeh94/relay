@@ -12,7 +12,7 @@
     "path": "LocalAppData/Relay/app/Relay.exe",
     "arguments": "/silent",
     "uninstall": "Relay",
-    "version": "0.5.0",
+    "version": "0.5.1",
     "minOs": 18362
   }
 }
