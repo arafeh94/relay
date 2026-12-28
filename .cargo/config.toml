@@ -1,0 +1,4 @@
+# The Visual C++ runtime goes into the programs: a PC without VCRUNTIME140.dll (a fresh Windows) can't start them otherwise.
+# setup/build.ps1 sets its own flags, which replace these, and has this one too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

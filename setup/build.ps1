@@ -12,7 +12,7 @@ if ($store -ne $version) { throw "store\store.json has version $store, Cargo.tom
 
 function Build([string]$Folder, [string[]]$More) {
     # Paths of this PC would otherwise be in the program, with the user's name in them.
-    $env:CARGO_ENCODED_RUSTFLAGS = (@("$env:USERPROFILE=home", "$env:USERPROFILE\.cargo=cargo", "$repo=relay") | ForEach-Object { "--remap-path-prefix=$_" }) -join [char]0x1f
+    $env:CARGO_ENCODED_RUSTFLAGS = (@("$env:USERPROFILE=home", "$env:USERPROFILE\.cargo=cargo", "$repo=relay") | ForEach-Object { "--remap-path-prefix=$_" }) + '-Ctarget-feature=+crt-static' -join [char]0x1f
     $env:CFLAGS = "/d1trimfile:$env:USERPROFILE\" # the same for the C code in it
     Push-Location $Folder
     try { cmd /d /c "cargo build --release --locked $More 2>&1"; if ($LASTEXITCODE) { throw "cargo build failed in $Folder" } } finally { Pop-Location; $env:CARGO_ENCODED_RUSTFLAGS = $null; $env:CFLAGS = $null }
@@ -23,10 +23,11 @@ $target = if ($Test) { "$here\target\test" } else { "$here\target" }
 Build $here $(if ($Test) { @('--features', 'test', '--target-dir', "`"$target`"") } else { @() })
 $own = "$target\release"
 
-foreach ($f in "$From\relay.exe", "$From\relayw.exe", "$own\Relay.exe") {
+foreach ($f in "$From\relay.exe", "$From\relayw.exe", "$own\Relay.exe", "$own\RelaySetup.exe") {
     if (-not (Test-Path -LiteralPath $f)) { throw "$f is missing" }
     $v = (Get-Item -LiteralPath $f).VersionInfo.FileVersion
     if ($v -ne $version) { throw "$f has version $v, Cargo.toml says $version" }
+    if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)) -match 'VCRUNTIME140') { throw "$f needs VCRUNTIME140.dll, which a fresh Windows doesn't have" }
 }
 
 # What src/main.rs unpacks: each program with its name and length, together in one gzip, behind RelaySetup.exe.
